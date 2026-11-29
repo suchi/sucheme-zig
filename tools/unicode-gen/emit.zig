@@ -72,6 +72,35 @@ pub fn lookup(comptime T: type, t: TwoStage(T), cp: u21) T {
 pub fn render(gpa: std.mem.Allocator, d: ucd.Data) ![]u8 {
     const raw = try renderRaw(gpa, d);
     defer gpa.free(raw);
+    return format(gpa, raw);
+}
+
+/// Renders the whole of src/unicode/width_tables.zig.
+///
+/// 幅の表は、WASM に載らないように、`render` の表とは別のファイルに出す(docs/plans/0031-phase9-stage7-followups.md の決定2)。
+pub fn renderWidth(gpa: std.mem.Allocator, d: ucd.Data) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.print(
+        \\//! Generated East Asian width table. Do not edit by hand.
+        \\//!
+        \\//! 生成元: Unicode Character Database {s}
+        \\//! 入力: UnicodeData.txt, EastAsianWidth.txt
+        \\//! 生成: tools/unicode-gen。取得元と版の固定は tools/unicode-gen/ucd/SOURCE.md にある。
+        \\//! 引く関数は props.zig の `displayWidth` に置く。値は表示の桁数で、0、1、2 のいずれか。
+        \\
+        \\
+    , .{d.version});
+    try w.print("pub const block_shift = {d};\n\n", .{block_shift});
+    try twoStage(u8, gpa, w, "width", d.width);
+    const text = std.mem.trimEnd(u8, aw.written(), "\n");
+    const raw = try std.mem.concat(gpa, u8, &.{ text, "\n" });
+    defer gpa.free(raw);
+    return format(gpa, raw);
+}
+
+fn format(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
     const source = try gpa.dupeSentinel(u8, raw, 0);
     defer gpa.free(source);
     var tree = try std.zig.Ast.parse(gpa, source, .{});
@@ -197,6 +226,8 @@ fn emptyData(gpa: std.mem.Allocator) !ucd.Data {
     @memset(lower, 0);
     const fold = try gpa.alloc(i32, ucd.code_point_count);
     @memset(fold, 0);
+    const width = try gpa.alloc(u8, ucd.code_point_count);
+    @memset(width, 1);
     return .{
         .version = "99.0.0",
         .flags = flags,
@@ -207,6 +238,7 @@ fn emptyData(gpa: std.mem.Allocator) !ucd.Data {
         .full_upper = &.{.{ .cp = 0xDF, .len = 2, .out = .{ 0x53, 0x53, 0 } }},
         .full_lower = &.{},
         .full_fold = &.{},
+        .width = width,
     };
 }
 
@@ -230,6 +262,38 @@ test "render is stable and already formatted" {
     var tree = try std.zig.Ast.parse(arena, source, .{});
     try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
     try std.testing.expectEqualStrings(first, try tree.renderAlloc(arena));
+}
+
+test "renderWidth is stable, already formatted, and returns every width" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var d = try emptyData(arena);
+    d.width[0x00] = 0;
+    d.width[0x4E00] = 2;
+    d.width[0x10FFFF] = 0;
+
+    const first = try renderWidth(arena, d);
+    const second = try renderWidth(arena, d);
+    try std.testing.expectEqualStrings(first, second);
+    try std.testing.expect(std.mem.indexOf(u8, first, "Unicode Character Database 99.0.0") != null);
+    // 属性や写像の表は、このファイルに入らない。
+    try std.testing.expect(std.mem.indexOf(u8, first, "flags_stage") == null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "full_upper") == null);
+
+    const source = try arena.dupeSentinel(u8, first, 0);
+    var tree = try std.zig.Ast.parse(arena, source, .{});
+    try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
+    try std.testing.expectEqualStrings(first, try tree.renderAlloc(arena));
+
+    const stage1 = try readArray(u16, arena, first, "width_stage1");
+    const stage2 = try readArray(u8, arena, first, "width_stage2");
+    try std.testing.expectEqual(ucd.code_point_count >> block_shift, stage1.len);
+    const probes = [_]u21{ 0x00, 0x01, 0x4DFF, 0x4E00, 0x4E01, 0xFFFF, 0x10FFFE, 0x10FFFF };
+    for (probes) |cp| {
+        const got = stage2[@as(usize, stage1[cp >> block_shift]) * block_size + (cp & (block_size - 1))];
+        try std.testing.expectEqual(d.width[cp], got);
+    }
 }
 
 /// Reads the integers of `pub const <name> = [_]...{ ... };` from rendered source.
