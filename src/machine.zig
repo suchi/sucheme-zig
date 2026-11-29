@@ -128,8 +128,9 @@ pub const Machine = struct {
     /// (空の継続と空の列)へ脱出する。脱出は継続の起動と同じく巻き戻しの経路を通り、
     /// 途中の `dynamic-wind` の `after` をすべて呼ぶ。着いたら、送出された値を `ctx.raised`
     /// に置いて `error.Raised` を返す(docs/design/runtime.md の未処理例外)。
-    /// `begin` と、完了まで続ける `step` である。割り込みの要求は見ない(ネイティブの挙動と
-    /// 周回の費用を変えない。入れ子の実行も、これを通る)。
+    /// `begin` と、完了まで続ける `step` である。割り込みの要求は見ない(ファイルの実行と
+    /// 入れ子の実行は、これを通る。見る側は、`stepEval` が使う `stepCounting` で、対話の REPL と
+    /// WASM がそちらを通る。ADR-0053 の決定5、ADR-0057)。
     pub fn run(self: *Machine, root: *const Node) Error!Value {
         self.begin(root);
         var budget: u64 = std.math.maxInt(u64);
