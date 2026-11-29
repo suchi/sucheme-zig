@@ -363,6 +363,38 @@ const LabelToken = struct {
     const Kind = enum { define, reference };
 };
 
+/// What a `Reader` has open, and where it can read on from.
+///
+/// `Reader.next` は、これを呼び出しごとに作って捨てる。`Incremental` は、`Incomplete` で止まった
+/// あとも持ち続け、入力が伸びたときに、止まった所から読み続ける。
+const ResumeState = struct {
+    /// What is open: the frames of the lists, vectors and abbreviations not yet finished.
+    open: std.ArrayList(Frame) = .empty,
+    /// The labels of the outermost datum being read.
+    labels: Labels = .{},
+    /// Where the last call of `nextFrom` can be resumed: a place where `open` and `labels` are as
+    /// they are now, and where nothing before it is looked at again.
+    mark: usize = 0,
+    /// `Reader.fold_case` at `mark`.
+    /// 再開は `mark` より後の指令を読み直すので、読み手が止まったときの値でなく、`mark` の
+    /// 時点の値に戻す。
+    fold_case: bool = false,
+
+    /// Gives back the sequences the open frames hold, and their charge to `heap`.
+    fn deinit(self: *ResumeState, heap: *Heap, backing: std.mem.Allocator) void {
+        var charged: heap_mod.Charged = .{ .heap = heap, .backing = backing };
+        const work = charged.allocator();
+        for (self.open.items) |*frame| switch (frame.*) {
+            .list => |*l| l.items.deinit(work),
+            .vector => |*items| items.deinit(work),
+            .bytevector => |*bytes| bytes.deinit(work),
+            else => {},
+        };
+        self.open.deinit(work);
+        self.* = .{};
+    }
+};
+
 pub const Reader = struct {
     src: []const u8,
     pos: usize = 0,
@@ -389,6 +421,18 @@ pub const Reader = struct {
     /// データは `sink` に確保する。`scratch` は、データを読んでいる間に開いているものを
     /// 持ち、呼び出し側がまとめて解放する。
     pub fn next(self: *Reader, scratch: std.mem.Allocator, sink: Sink) Error!?Value {
+        var state: ResumeState = .{};
+        defer state.deinit(sink.heap, scratch);
+        return self.nextFrom(&state, scratch, sink);
+    }
+
+    /// `next` that keeps what is open in `state`, so that a call that stops with `Incomplete` can be
+    /// followed by one that reads on from `state.mark`, when the input has only grown after it.
+    ///
+    /// 呼び出し側は、再開のたびに `pos` を `state.mark` に、`fold_case` を `state.fold_case` に戻す。
+    /// `state` が持つ枠の並びは、呼び出しをまたいで生きるので、`scratch` と `sink` の
+    /// ヒープも同じものを渡し続ける。
+    fn nextFrom(self: *Reader, state: *ResumeState, scratch: std.mem.Allocator, sink: Sink) Error!?Value {
         // Why: 未閉じの括弧ごとの枠(`open`)と、枠の中の要素の並びは、入れ子の深さと要素の数に
         // 比例して伸びる作業領域で、ヒープの外にある。閉じていない `(` だけが続くファイルでは、
         // ファイルの大きさの約 110 倍になった(docs/design/open-questions.md)。そこで
@@ -406,31 +450,29 @@ pub const Reader = struct {
             heap.external_refused = was_refused;
         }
         var charged: heap_mod.Charged = .{ .heap = heap, .backing = scratch };
-        return self.nextCharged(scratch, charged.allocator(), sink) catch |e| switch (e) {
+        return self.nextCharged(state, scratch, charged.allocator(), sink) catch |e| switch (e) {
             error.OutOfMemory => if (heap.external_refused) error.HeapLimit else error.OutOfMemory,
             else => e,
         };
     }
 
     /// `next` with the frames of what is open allocated from `work`.
-    fn nextCharged(self: *Reader, scratch: std.mem.Allocator, work: std.mem.Allocator, sink: Sink) Error!?Value {
-        var open: std.ArrayList(Frame) = .empty;
-        // 戻るときに、開いたままの枠が持つ並びを手放し、計上を戻す。
-        defer {
-            for (open.items) |*frame| switch (frame.*) {
-                .list => |*l| l.items.deinit(work),
-                .vector => |*items| items.deinit(work),
-                .bytevector => |*bytes| bytes.deinit(work),
-                else => {},
-            };
-            open.deinit(work);
-        }
-        // ラベルの範囲は最も外側のデータなので、データごとに表を作る(R7RS 2.4)。
-        var labels: Labels = .{};
+    fn nextCharged(self: *Reader, state: *ResumeState, scratch: std.mem.Allocator, work: std.mem.Allocator, sink: Sink) Error!?Value {
+        const open = &state.open;
+        // ラベルの範囲は最も外側のデータなので、最も外側のデータを返すたびに表を空にする(R7RS 2.4)。
+        const labels = &state.labels;
         while (true) {
+            // 周の先頭が再開の位置である。`Incomplete` で戻るとき、この周で変えたのは位置と
+            // 畳み込みの状態だけで、`open` と `labels` は周の先頭のままである(文字列、文字、
+            // 縦棒の識別子、ブロックコメントは、読み終えるまで何も足さない)。
+            state.mark = self.pos;
+            state.fold_case = self.fold_case;
             try self.skipAtmosphere();
             if (self.pos == self.src.len) {
                 if (open.items.len == 0) return null;
+                // 空白とコメントと指令を読み終えた位置から再開する。
+                state.mark = self.pos;
+                state.fold_case = self.fold_case;
                 return error.Incomplete;
             }
             var datum: Value = switch (self.src[self.pos]) {
@@ -555,6 +597,9 @@ pub const Reader = struct {
                 // 循環は、読み終える前のラベルへの参照(目印)からしか生まれないので、目印を
                 // 置いたデータだけを検査する。
                 if (self.code and labels.by_placeholder.count() != 0) try checkNotCircularCode(scratch, sink.heap, datum);
+                // 表は `scratch` にあるので、捨てるだけでよい。次のデータは番号 0 から数え直す。
+                // 循環の検査より前に空にしてはならない(検査が目印を引く)。
+                labels.* = .{};
                 return datum;
             }
             switch (open.items[open.items.len - 1]) {
@@ -774,150 +819,265 @@ pub fn isIncomplete(gpa: std.mem.Allocator, source: []const u8) error{OutOfMemor
     }
 }
 
+/// `isIncomplete` for a text that grows, which reads only what was added since the last call.
+///
+/// REPL は継続行を足すたびに保留の全体を渡し直す。`isIncomplete` は毎回、先頭から読み直すので、
+/// 保留の長さの2乗の費用がかかる。これは、`Incomplete` で止まった所(開いている枠、ラベルの
+/// 表、畳み込みの状態)を持ち続け、前回の入力の先頭が今回の入力の先頭と同じなら、止まった所から
+/// 読み続ける。同じでなければ(`rich` が途中を書き換えたとき)、捨てて先頭から読む。
+/// 判定は `isIncomplete` と同じである。照合は、このファイルのテストが行う(判定表と乱数)。
+///
+/// 末尾が改行でない入力は、`isIncomplete` に任せる。REPL と `rich` は、どちらも改行を足して
+/// 渡す。改行が無いと、`,@` のような、次の1文字で決まるトークンが、後の追記で変わる。
+/// 閉じていない文字列とブロックコメントと縦棒の識別子は、そのトークンの先頭から読み直す。
+pub const Incremental = struct {
+    gpa: std.mem.Allocator,
+    /// Whether `arena`, `heap`, `charged`, `state` and `reader` are in use.
+    live: bool = false,
+    arena: std.heap.ArenaAllocator = undefined,
+    heap: Heap = undefined,
+    reader: Reader = undefined,
+    state: ResumeState = .{},
+    /// The start of the last text, as far as a resume depends on it: up to `state.mark` and the one
+    /// byte after it, which the token before `mark` was read against.
+    /// `Reader` は、トークンの終わりを次の1文字(区切り文字か否か)で決める。その1文字が変わると
+    /// 読み終えたトークンが変わる(`a ` を `` a` `` に書き換えるなど)ので、それも照合する。
+    seen: std.ArrayList(u8) = .empty,
+    /// How many calls of `check` read on from where the last one stopped.
+    resumes: usize = 0,
+
+    pub fn init(gpa: std.mem.Allocator) Incremental {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *Incremental) void {
+        self.reset();
+        self.seen.deinit(self.gpa);
+    }
+
+    /// Whether `text` ends inside a datum that more input could finish, as `isIncomplete` says.
+    /// 確保に失敗したら、持っている状態を捨てて `error.OutOfMemory` を返す。
+    pub fn check(self: *Incremental, text: []const u8) error{OutOfMemory}!bool {
+        if (text.len == 0 or text[text.len - 1] != '\n') {
+            self.reset();
+            return isIncomplete(self.gpa, text);
+        }
+        const resumable = self.live and std.mem.startsWith(u8, text, self.seen.items);
+        if (!resumable) {
+            self.reset();
+            self.start();
+        } else {
+            self.resumes += 1;
+        }
+        // 前の入力の先頭が同じなら、`mark` までは前回の判定で妥当と確かめてある。
+        // `mark` は、どの文字の途中でもない(トークンの境界である)。
+        const fresh_from = if (resumable) self.state.mark else 0;
+        if (!std.unicode.utf8ValidateSlice(text[fresh_from..])) {
+            self.reset();
+            return false;
+        }
+        self.reader.src = text;
+        self.reader.pos = self.state.mark;
+        self.reader.fold_case = self.state.fold_case;
+        const sink: Sink = .{ .heap = &self.heap };
+        while (true) {
+            const datum = self.reader.nextFrom(&self.state, self.arena.allocator(), sink) catch |e| switch (e) {
+                error.Incomplete => {
+                    self.remember(text) catch |oom| {
+                        self.reset();
+                        return oom;
+                    };
+                    return true;
+                },
+                error.OutOfMemory => {
+                    self.reset();
+                    return error.OutOfMemory;
+                },
+                else => {
+                    self.reset();
+                    return false;
+                },
+            };
+            if (datum == null) {
+                self.reset();
+                return false;
+            }
+        }
+    }
+
+    fn start(self: *Incremental) void {
+        self.arena = .init(self.gpa);
+        self.heap = .init(self.gpa, .{});
+        self.reader = .init("");
+        self.state = .{};
+        self.seen.clearRetainingCapacity();
+        self.live = true;
+    }
+
+    /// Drops what is held, so that the next `check` reads from the start.
+    fn reset(self: *Incremental) void {
+        if (!self.live) return;
+        self.state.deinit(&self.heap, self.arena.allocator());
+        self.heap.deinit();
+        self.arena.deinit();
+        self.seen.clearRetainingCapacity();
+        self.live = false;
+    }
+
+    /// Keeps the bytes of `text` that the next resume must find again.
+    /// `mark` は前回より後ろにしか進まないので、足すのは、新しく読んだ分だけである。
+    fn remember(self: *Incremental, text: []const u8) error{OutOfMemory}!void {
+        const end = @min(self.state.mark + 1, text.len);
+        try self.seen.appendSlice(self.gpa, text[self.seen.items.len..end]);
+    }
+};
+
 /// One row of the judgement table: an input, and whether it asks for more.
 ///
 /// 判定表のテストが使う。
 const Judgement = struct { []const u8, bool };
 
-test "isIncomplete asks for more input only for an unfinished datum" {
-    const table = [_]Judgement{
-        // リストかベクタが閉じていない。
-        .{ "(+ 1", true },
-        .{ "(a (b)", true },
-        .{ "#(1 2", true },
-        .{ "(", true },
-        .{ "#(", true },
-        .{ "((a) (b", true },
-        // `'` のあとにデータが無い。
-        .{ "'", true },
-        .{ "(a '", true },
-        .{ "''", true },
-        // `` ` `` と `,` と `,@` も同じである。
-        .{ "`", true },
-        .{ ",", true },
-        .{ ",@", true },
-        .{ "(a ,@", true },
-        .{ "`,", true },
-        .{ "(a) `b ,", true },
-        // 文字列が閉じていない。エスケープの途中も含む。
-        .{ "\"abc", true },
-        // 単独の `isIncomplete` の判定である。REPL は保留に `\n` を足す。`\` + 改行は行継続で、
-        // 文字列はまだ閉じていないので、REPL でも継続行になる。`\x41` + 改行は不正なエスケープ
-        // なので、REPL では継続行にならない。
-        .{ "\"a\\", true },
-        .{ "\"a\\\n", true },
-        .{ "\"a\\  \n  b", true },
-        .{ "\"a\\x41", true },
-        .{ "\"a\\\"", true },
-        .{ "\"a\nb", true },
-        // 文字の本体が無い。次の2行も単独の判定で、REPL では `\n` が文字の本体になる。
-        // 最上位の `#\` は `#\newline` として完結する。`(a #\` は文字が完結したうえで、
-        // リストが閉じていないので、REPL でも継続行になる。
-        .{ "#\\", true },
-        .{ "(a #\\", true },
-        // ドットのあとのデータが無い。
-        .{ "(a . ", true },
-        .{ "(a . b", true },
-        // 閉じた式のあとに、閉じていない式が続く。
-        .{ "1 (a", true },
-        .{ "(a) 'b '", true },
-        // コメントの中の `)` は数えないので、閉じていない。
-        .{ "(a ; )\n", true },
-        .{ "(a ; )", true },
-        .{ "(+ 1 2 ;)\n", true },
-        .{ "'; a", true },
-        .{ "(1 . ; c", true },
-        .{ "#(1 ; )\n", true },
-        // 区切り文字の `;` がトークンを終わらせても、リストは閉じていない。
-        .{ "(a;b\n", true },
+/// The judgement table: `isIncomplete` and `Incremental` are tested against it.
+const judgement_table = [_]Judgement{
+    // リストかベクタが閉じていない。
+    .{ "(+ 1", true },
+    .{ "(a (b)", true },
+    .{ "#(1 2", true },
+    .{ "(", true },
+    .{ "#(", true },
+    .{ "((a) (b", true },
+    // `'` のあとにデータが無い。
+    .{ "'", true },
+    .{ "(a '", true },
+    .{ "''", true },
+    // `` ` `` と `,` と `,@` も同じである。
+    .{ "`", true },
+    .{ ",", true },
+    .{ ",@", true },
+    .{ "(a ,@", true },
+    .{ "`,", true },
+    .{ "(a) `b ,", true },
+    // 文字列が閉じていない。エスケープの途中も含む。
+    .{ "\"abc", true },
+    // 単独の `isIncomplete` の判定である。REPL は保留に `\n` を足す。`\` + 改行は行継続で、
+    // 文字列はまだ閉じていないので、REPL でも継続行になる。`\x41` + 改行は不正なエスケープ
+    // なので、REPL では継続行にならない。
+    .{ "\"a\\", true },
+    .{ "\"a\\\n", true },
+    .{ "\"a\\  \n  b", true },
+    .{ "\"a\\x41", true },
+    .{ "\"a\\\"", true },
+    .{ "\"a\nb", true },
+    // 文字の本体が無い。次の2行も単独の判定で、REPL では `\n` が文字の本体になる。
+    // 最上位の `#\` は `#\newline` として完結する。`(a #\` は文字が完結したうえで、
+    // リストが閉じていないので、REPL でも継続行になる。
+    .{ "#\\", true },
+    .{ "(a #\\", true },
+    // ドットのあとのデータが無い。
+    .{ "(a . ", true },
+    .{ "(a . b", true },
+    // 閉じた式のあとに、閉じていない式が続く。
+    .{ "1 (a", true },
+    .{ "(a) 'b '", true },
+    // コメントの中の `)` は数えないので、閉じていない。
+    .{ "(a ; )\n", true },
+    .{ "(a ; )", true },
+    .{ "(+ 1 2 ;)\n", true },
+    .{ "'; a", true },
+    .{ "(1 . ; c", true },
+    .{ "#(1 ; )\n", true },
+    // 区切り文字の `;` がトークンを終わらせても、リストは閉じていない。
+    .{ "(a;b\n", true },
 
-        // 閉じた式は完結している。
-        .{ "(+ 1 2)", false },
-        .{ "1", false },
-        .{ "1 2", false },
-        .{ "(a (b) c)", false },
-        .{ "#(1 2)", false },
-        .{ "'a", false },
-        .{ "'(a b)", false },
-        .{ "(a . b)", false },
-        .{ "abc", false },
-        .{ "\"abc\"", false },
-        .{ "\"a\\\"\"", false },
-        .{ "\"a\nb\"", false },
-        .{ "#\\a", false },
-        .{ "#\\space", false },
-        // 文字列、文字、コメントの中の括弧は、何も開かず閉じない。
-        .{ "\"(\"", false },
-        .{ "\")\"", false },
-        .{ "#\\(", false },
-        .{ "#\\)", false },
-        .{ "(a #\\()", false },
-        .{ "(a \"(\")", false },
-        .{ "(a #\\( 1", true },
-        .{ "(a) ; (", false },
-        .{ "(a ; (\n)", false },
-        .{ "\"a;b\"", false },
-        // 構文エラーは、続けても直らないので完結とする。
-        .{ ")", false },
-        .{ "(a))", false },
-        .{ "(a . )", false },
-        .{ "(a . b c)", false },
-        .{ "#z", false },
-        .{ "')", false },
-        .{ "(a ')", false },
-        .{ "`)", false },
-        .{ "(a ,@)", false },
-        .{ ",.", false },
-        .{ ", @x", false },
-        .{ "#(1 . 2)", false },
-        .{ "#\\spa", false },
-        .{ "\"\\q\"", false },
-        .{ "9223372036854775808", false },
-        // 構文エラーのあとに閉じていない式があっても、先のエラーで完結とする。
-        .{ ") (a", false },
-        .{ "(a . ) (b", false },
-        // ブロックコメントが閉じていないか、データコメントのデータが無い。
-        .{ "#| x", true },
-        .{ "#|", true },
-        .{ "#| #| x |#", true },
-        .{ "(a #;1", true },
-        .{ "#;", true },
-        .{ "(a #;", true },
-        // 閉じたブロックコメントと、データを捨て終えたデータコメントは、完結している。
-        .{ "#| ( |#", false },
-        .{ "#;1", false },
-        .{ "#;(a) b", false },
-        .{ "(a #;)", false },
-        // ラベルの付くデータが無いか、閉じていない。未定義のラベルの参照は誤りで、完結している。
-        .{ "#0=", true },
-        .{ "#0=(a", true },
-        .{ "(#0=a #0#)", false },
-        .{ "#0#", false },
-        // 縦棒の識別子が閉じていない。閉じたものと、エスケープの誤りは完結している。
-        .{ "|abc", true },
-        .{ "(a |b c", true },
-        .{ "|a b|", false },
-        .{ "(a |b) c|", true },
-        .{ "|\\q|", false },
-        // 指令はコメントと同じく、それだけでは何も開かない。
-        .{ "#!fold-case", false },
-        .{ "#!fold-case (a", true },
-        .{ "#!fold-casex", false },
-        // 何も無い入力。
-        .{ "", false },
-        .{ "  ", false },
-        .{ "\n", false },
-        .{ "\n\n", false },
-        .{ "; コメント", false },
-        .{ "; コメント\n", false },
-        .{ ";\n;\n", false },
-        .{ "  ;a\n\n;b", false },
-        // 不正な UTF-8 は、続けても直らない。報告は evalPrint に任せる。
-        .{ "\xff", false },
-        .{ "(a \xff", false },
-        .{ "\"\xc3", false },
-    };
-    for (table) |row| {
+    // 閉じた式は完結している。
+    .{ "(+ 1 2)", false },
+    .{ "1", false },
+    .{ "1 2", false },
+    .{ "(a (b) c)", false },
+    .{ "#(1 2)", false },
+    .{ "'a", false },
+    .{ "'(a b)", false },
+    .{ "(a . b)", false },
+    .{ "abc", false },
+    .{ "\"abc\"", false },
+    .{ "\"a\\\"\"", false },
+    .{ "\"a\nb\"", false },
+    .{ "#\\a", false },
+    .{ "#\\space", false },
+    // 文字列、文字、コメントの中の括弧は、何も開かず閉じない。
+    .{ "\"(\"", false },
+    .{ "\")\"", false },
+    .{ "#\\(", false },
+    .{ "#\\)", false },
+    .{ "(a #\\()", false },
+    .{ "(a \"(\")", false },
+    .{ "(a #\\( 1", true },
+    .{ "(a) ; (", false },
+    .{ "(a ; (\n)", false },
+    .{ "\"a;b\"", false },
+    // 構文エラーは、続けても直らないので完結とする。
+    .{ ")", false },
+    .{ "(a))", false },
+    .{ "(a . )", false },
+    .{ "(a . b c)", false },
+    .{ "#z", false },
+    .{ "')", false },
+    .{ "(a ')", false },
+    .{ "`)", false },
+    .{ "(a ,@)", false },
+    .{ ",.", false },
+    .{ ", @x", false },
+    .{ "#(1 . 2)", false },
+    .{ "#\\spa", false },
+    .{ "\"\\q\"", false },
+    .{ "9223372036854775808", false },
+    // 構文エラーのあとに閉じていない式があっても、先のエラーで完結とする。
+    .{ ") (a", false },
+    .{ "(a . ) (b", false },
+    // ブロックコメントが閉じていないか、データコメントのデータが無い。
+    .{ "#| x", true },
+    .{ "#|", true },
+    .{ "#| #| x |#", true },
+    .{ "(a #;1", true },
+    .{ "#;", true },
+    .{ "(a #;", true },
+    // 閉じたブロックコメントと、データを捨て終えたデータコメントは、完結している。
+    .{ "#| ( |#", false },
+    .{ "#;1", false },
+    .{ "#;(a) b", false },
+    .{ "(a #;)", false },
+    // ラベルの付くデータが無いか、閉じていない。未定義のラベルの参照は誤りで、完結している。
+    .{ "#0=", true },
+    .{ "#0=(a", true },
+    .{ "(#0=a #0#)", false },
+    .{ "#0#", false },
+    // 縦棒の識別子が閉じていない。閉じたものと、エスケープの誤りは完結している。
+    .{ "|abc", true },
+    .{ "(a |b c", true },
+    .{ "|a b|", false },
+    .{ "(a |b) c|", true },
+    .{ "|\\q|", false },
+    // 指令はコメントと同じく、それだけでは何も開かない。
+    .{ "#!fold-case", false },
+    .{ "#!fold-case (a", true },
+    .{ "#!fold-casex", false },
+    // 何も無い入力。
+    .{ "", false },
+    .{ "  ", false },
+    .{ "\n", false },
+    .{ "\n\n", false },
+    .{ "; コメント", false },
+    .{ "; コメント\n", false },
+    .{ ";\n;\n", false },
+    .{ "  ;a\n\n;b", false },
+    // 不正な UTF-8 は、続けても直らない。報告は evalPrint に任せる。
+    .{ "\xff", false },
+    .{ "(a \xff", false },
+    .{ "\"\xc3", false },
+};
+
+test "isIncomplete asks for more input only for an unfinished datum" {
+    for (judgement_table) |row| {
         const source, const expected = row;
         std.testing.expectEqual(expected, try isIncomplete(std.testing.allocator, source)) catch |e| {
             std.debug.print("isIncomplete({f}) should be {}\n", .{ std.zig.fmtString(source), expected });
@@ -950,6 +1110,210 @@ test "isIncomplete tells a line that a later line can finish from one it cannot"
         const expected = i + 1 < lines.len;
         try std.testing.expectEqual(expected, try isIncomplete(std.testing.allocator, buf[0..len]));
     }
+}
+
+/// Checks that `inc` says what `isIncomplete` says of `text`.
+fn expectSameJudgement(inc: *Incremental, text: []const u8) !void {
+    const expected = try isIncomplete(std.testing.allocator, text);
+    std.testing.expectEqual(expected, try inc.check(text)) catch |e| {
+        std.debug.print("Incremental.check({f}) should be {}\n", .{ std.zig.fmtString(text), expected });
+        return e;
+    };
+}
+
+test "Incremental judges every row of the table as isIncomplete does, from a fresh state and from a grown one" {
+    const gpa = std.testing.allocator;
+    var grown: Incremental = .init(gpa);
+    defer grown.deinit();
+    var buf: [256]u8 = undefined;
+    for (judgement_table) |row| {
+        const source, _ = row;
+        // 改行を足した全体(REPL と `rich` が渡す形)と、足さない形(`isIncomplete` に任せる)。
+        var fresh: Incremental = .init(gpa);
+        defer fresh.deinit();
+        @memcpy(buf[0..source.len], source);
+        buf[source.len] = '\n';
+        try expectSameJudgement(&fresh, buf[0 .. source.len + 1]);
+        try expectSameJudgement(&fresh, source);
+        // 同じ状態を使い続けて、行の途中の各位置で切った先頭 + 改行を、順に渡す。伸びる所も、
+        // 縮む所も、途中を別の字に替える所も出る。
+        for (0..source.len + 1) |cut| {
+            @memcpy(buf[0..cut], source[0..cut]);
+            buf[cut] = '\n';
+            try expectSameJudgement(&grown, buf[0 .. cut + 1]);
+        }
+    }
+}
+
+test "Incremental reads on from where it stopped when the text only grew" {
+    const gpa = std.testing.allocator;
+    var inc: Incremental = .init(gpa);
+    defer inc.deinit();
+    const lines = [_][]const u8{ "(define (f x)\n", "  (let ((y 1)\n", "        (z \"a\\\n", "b\"))\n", "    #(1 2 #;3\n", "      ,@x)\n", "  (+ x y z)))\n" };
+    var buf: [256]u8 = undefined;
+    var len: usize = 0;
+    for (lines, 0..) |line, i| {
+        @memcpy(buf[len..][0..line.len], line);
+        len += line.len;
+        try expectSameJudgement(&inc, buf[0..len]);
+        try std.testing.expectEqual(i, inc.resumes);
+        // 前回の位置から先を読む。止まった所が、保留の末尾を超えない。
+        if (i + 1 < lines.len) try std.testing.expect(inc.state.mark <= len);
+    }
+    // 閉じたので、状態は捨てた。
+    try std.testing.expect(!inc.live);
+    // 閉じたあとの次の行は、先頭から読む。
+    try expectSameJudgement(&inc, "(a\n");
+    try std.testing.expectEqual(lines.len - 1, inc.resumes);
+    try std.testing.expect(inc.live);
+}
+
+test "Incremental starts over when the start of the text changed" {
+    var inc: Incremental = .init(std.testing.allocator);
+    defer inc.deinit();
+    try expectSameJudgement(&inc, "(a (b c\n");
+    try expectSameJudgement(&inc, "(a (b c\nd\n");
+    try std.testing.expectEqual(@as(usize, 1), inc.resumes);
+    // 読み終えた所より前を書き換えた(末尾の改行も、読み終えた所に含まれる)。
+    try expectSameJudgement(&inc, "(a b c d\n");
+    try std.testing.expectEqual(@as(usize, 1), inc.resumes);
+    try expectSameJudgement(&inc, "(a b c d\ne\n");
+    try std.testing.expectEqual(@as(usize, 2), inc.resumes);
+    // 捨てて空から始める。
+    try expectSameJudgement(&inc, "\n");
+    try expectSameJudgement(&inc, "(x\n");
+    try std.testing.expectEqual(@as(usize, 2), inc.resumes);
+}
+
+test "Incremental compares the byte after the place it stopped, which ended the token before it" {
+    var inc: Incremental = .init(std.testing.allocator);
+    defer inc.deinit();
+    // 1回目は、`a` を空白が終え、`#|` が閉じない。2回目は、`a` に `` ` `` が続いて1つの識別子になり、
+    // 閉じる。止まった所までの `a` だけを照合すると、古い状態から読み続けて、真と誤る。
+    try std.testing.expect(try inc.check("a #| \n"));
+    try std.testing.expect(!try inc.check("a`\n"));
+    try expectSameJudgement(&inc, "a #| \n");
+    try expectSameJudgement(&inc, "a`\n");
+}
+
+test "Incremental counts the labels of each outermost datum from the start" {
+    var inc: Incremental = .init(std.testing.allocator);
+    defer inc.deinit();
+    // 同じ番号を、別のデータで定義できる。表を空にしないと、2つ目が重複の誤りで、偽になる。
+    try std.testing.expect(try inc.check("#0=a #0=(b\n"));
+    try std.testing.expect(try inc.check("#0=a #0=(b #0#\n"));
+    try std.testing.expect(!try inc.check("#0=a #0=(b #0#)\n"));
+    // 読み続けるときも、前のデータの定義が残らない。
+    try std.testing.expect(try inc.check("#0=a #0=(b\n"));
+    try std.testing.expect(try inc.check("#0=a #0=(b #1=c #1#\n"));
+}
+
+test "Incremental restores the case folding of the place it stopped" {
+    var inc: Incremental = .init(std.testing.allocator);
+    defer inc.deinit();
+    // 1回目は、指令が畳み込みを入れ、`#|` が閉じない。2回目は、指令が無い。読み続けるときに、
+    // 1回目の畳み込みを残すと、`#\SPACE` が読めて、真と誤る。畳み込まない読み手では、不正な文字で偽である。
+    try std.testing.expect(try inc.check("#!fold-case #| x\n"));
+    try std.testing.expect(!try inc.check("#| c |# #\\SPACE (\n"));
+    // 指令が止まった所より前にあるときは、その畳み込みで読み続ける。
+    try std.testing.expect(try inc.check("#!fold-case (a\n"));
+    try std.testing.expect(try inc.check("#!fold-case (a #\\SPACE\n"));
+    try std.testing.expect(!try inc.check("#!fold-case (a #\\SPACE)\n"));
+    try std.testing.expect(try inc.check("#!no-fold-case (a\n"));
+    try std.testing.expect(!try inc.check("#!no-fold-case (a #\\SPACE)\n"));
+}
+
+/// A piece of text for the random test of `Incremental`.
+const random_parts = [_][]const u8{
+    "(",               ")",   "#(",  "#u8(", "'",        "`",      ",",   ",@",
+    "#;",              "#0=", "#0#", "#1=",  "#1#",      "#|",     "|#",  "#!fold-case ",
+    "#!no-fold-case ", "\"",  "\\",  "#\\",  "#\\SPACE", "#\\x41", "|",   ";",
+    "a",               "B",   "1",   " ",    "\n",       ".",      "a\n", "(a b)\n",
+};
+
+fn composeRandom(random: std.Random, buffer: []u8, len: *usize, parts: usize) void {
+    for (0..parts) |_| {
+        const part = random_parts[random.uintLessThan(usize, random_parts.len)];
+        if (len.* + part.len > buffer.len) return;
+        @memcpy(buffer[len.*..][0..part.len], part);
+        len.* += part.len;
+    }
+}
+
+test "Incremental agrees with isIncomplete on random texts that grow, are cut and rewritten, and start over" {
+    const gpa = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x9f2);
+    const random = prng.random();
+    var inc: Incremental = .init(gpa);
+    defer inc.deinit();
+    var buf: [512]u8 = undefined;
+    var len: usize = 0;
+    const rounds: usize = if (tier.slow_enabled) 200_000 else 20_000;
+    for (0..rounds) |_| {
+        switch (random.uintLessThan(u8, 10)) {
+            // 追記(`dumb` の保留と、`rich` の末尾への入力)。
+            0...5 => composeRandom(random, &buf, &len, 1 + random.uintLessThan(usize, 3)),
+            // 途中まで切り詰めて、書き直す(`rich` の編集)。
+            6...8 => {
+                len = random.uintLessThan(usize, len + 1);
+                composeRandom(random, &buf, &len, random.uintLessThan(usize, 3));
+            },
+            // 捨てて空から始める。
+            else => {
+                len = 0;
+                composeRandom(random, &buf, &len, random.uintLessThan(usize, 4));
+            },
+        }
+        // 末尾が改行でない形は、`isIncomplete` に任せる経路なので、改行を足した形で照合する。
+        if (len == buf.len) len -= 1;
+        buf[len] = '\n';
+        const text = buf[0 .. len + 1];
+        const expected = try isIncomplete(gpa, text);
+        std.testing.expectEqual(expected, try inc.check(text)) catch |e| {
+            std.debug.print("Incremental.check({f}) should be {}\n", .{ std.zig.fmtString(text), expected });
+            return e;
+        };
+        // 完結したら、REPL は保留を捨てる。
+        if (!expected and random.boolean()) len = 0;
+    }
+}
+
+test "Incremental gives back what it takes, and reports running out of memory" {
+    const run = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var inc: Incremental = .init(gpa);
+            defer inc.deinit();
+            // 開いた枠と、ラベルと、閉じていない文字列を持つ状態を作り、足し、閉じる。
+            _ = try inc.check("(a #(1 2 #0=(b \"c\n");
+            _ = try inc.check("(a #(1 2 #0=(b \"c\n d\" #0#)\n");
+            _ = try inc.check("(a #(1 2 #0=(b \"c\n d\" #0#)))\n");
+            _ = try inc.check("#| x\n");
+            _ = try inc.check("(a b c\n");
+            _ = try inc.check("(a b c d\n");
+            _ = try inc.check("(a b\n");
+        }
+    }.run;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, run, .{});
+}
+
+test "Incremental reads a long pending text without reading it again for every line" {
+    const gpa = std.testing.allocator;
+    var inc: Incremental = .init(gpa);
+    defer inc.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, "(define (broken x)\n");
+    const lines: usize = if (tier.slow_enabled) 2200 else 300;
+    var line_buf: [64]u8 = undefined;
+    for (0..lines) |i| {
+        try std.testing.expect(try inc.check(text.items));
+        const line = try std.fmt.bufPrint(&line_buf, "(define (f{d} x) (+ x {d}))\n", .{ i, i });
+        try text.appendSlice(gpa, line);
+    }
+    try std.testing.expectEqual(lines - 1, inc.resumes);
+    try expectSameJudgement(&inc, text.items);
+    try text.appendSlice(gpa, ")\n");
+    try std.testing.expect(!try inc.check(text.items));
 }
 
 /// The pairs of `items` ending in `tail`, allocated in `sink`.
