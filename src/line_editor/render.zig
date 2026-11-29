@@ -442,6 +442,23 @@ test "the sequence of a first draw: clear, text, then the cursor" {
     try testing.expectEqualStrings("\r\x1b[Jabc\r", aw.written());
 }
 
+test "with the real width table, wide characters take two columns and combining ones none (9a-2)" {
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    // 全角の2文字は4桁。カーソルは、プロンプトの2桁と合わせて6桁目に出る。
+    _ = try render(&aw.writer, .{ .prompt = "> ", .text = "あい", .cursor = 6, .cols = 80 }, .{});
+    try testing.expectEqualStrings("\r\x1b[J> あい\r\x1b[6C", aw.written());
+    // 結合文字は桁を進めない。
+    aw.clearRetainingCapacity();
+    _ = try render(&aw.writer, .{ .prompt = "> ", .text = "e\u{301}x", .cursor = 4, .cols = 80 }, .{});
+    try testing.expectEqualStrings("\r\x1b[J> e\u{301}x\r\x1b[4C", aw.written());
+    // 全角は、行末に収まらなければ、次の行へ送る(cols 5: 「> あい」は 6 桁なので、「い」は次の行)。
+    aw.clearRetainingCapacity();
+    const st = try render(&aw.writer, .{ .prompt = "> ", .text = "あい", .cursor = 6, .cols = 5 }, .{});
+    try testing.expectEqualStrings("\r\x1b[J> あ\r\nい\r\x1b[2C", aw.written());
+    try testing.expectEqual(@as(usize, 1), st.cursor_row);
+}
+
 test "a line longer than the width wraps onto the next row" {
     // cols 10: "> " + "abcdefgh" で 10 桁を埋め、残りは次の行。
     try draw(10, "> ", "abcdefghijkl", 12, &.{ "> abcdefgh", "ijkl" }, 1, 4);
