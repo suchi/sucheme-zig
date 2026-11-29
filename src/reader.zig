@@ -379,6 +379,12 @@ const ResumeState = struct {
     /// 再開は `mark` より後の指令を読み直すので、読み手が止まったときの値でなく、`mark` の
     /// 時点の値に戻す。
     fold_case: bool = false,
+    /// Whether the last call stopped with a token that reached the end of the input, so that
+    /// `mark` cannot be trusted: the token might read differently with more input after it.
+    /// 末尾の改行は、ふつうは区切り文字として、トークンの終わりを決める。文字リテラル
+    /// `#\` + 改行は、その改行を文字の本体として読み、トークンの終わりが入力の終わりに接する。
+    /// 続きが `#\<改行>#u8(` のように付くと、1つの不正な文字名になる。
+    unstable: bool = false,
 
     /// Gives back the sequences the open frames hold, and their charge to `heap`.
     fn deinit(self: *ResumeState, heap: *Heap, backing: std.mem.Allocator) void {
@@ -461,7 +467,13 @@ pub const Reader = struct {
         const open = &state.open;
         // ラベルの範囲は最も外側のデータなので、最も外側のデータを返すたびに表を空にする(R7RS 2.4)。
         const labels = &state.labels;
+        state.unstable = false;
+        var started = false;
         while (true) {
+            // 前の周が、入力の終わりまでを1つのトークンとして読んだ。末尾の改行は、区切り文字として
+            // トークンを終わらせるはずだが、文字リテラルの本体になると、そうならない。
+            if (started and self.pos == self.src.len) state.unstable = true;
+            started = true;
             // 周の先頭が再開の位置である。`Incomplete` で戻るとき、この周で変えたのは位置と
             // 畳み込みの状態だけで、`open` と `labels` は周の先頭のままである(文字列、文字、
             // 縦棒の識別子、ブロックコメントは、読み終えるまで何も足さない)。
@@ -883,6 +895,11 @@ pub const Incremental = struct {
         while (true) {
             const datum = self.reader.nextFrom(&self.state, self.arena.allocator(), sink) catch |e| switch (e) {
                 error.Incomplete => {
+                    // 止まった所が信用できないときは、持ち越さない。次の回は、先頭から読む。
+                    if (self.state.unstable) {
+                        self.reset();
+                        return true;
+                    }
                     self.remember(text) catch |oom| {
                         self.reset();
                         return oom;
@@ -1172,7 +1189,12 @@ test "Incremental starts over when the start of the text changed" {
     var inc: Incremental = .init(std.testing.allocator);
     defer inc.deinit();
     try expectSameJudgement(&inc, "(a (b c\n");
+    // 空白を読み終えた、入力の終わりから読み続ける。それより手前に戻ると、読み直す範囲が広がる
+    // だけで判定は変わらないので、判定の照合では見つからない。
+    try std.testing.expectEqual(@as(usize, 8), inc.state.mark);
+    try std.testing.expectEqual(@as(usize, 2), inc.state.open.items.len);
     try expectSameJudgement(&inc, "(a (b c\nd\n");
+    try std.testing.expectEqual(@as(usize, 10), inc.state.mark);
     try std.testing.expectEqual(@as(usize, 1), inc.resumes);
     // 読み終えた所より前を書き換えた(末尾の改行も、読み終えた所に含まれる)。
     try expectSameJudgement(&inc, "(a b c d\n");
@@ -1194,6 +1216,23 @@ test "Incremental compares the byte after the place it stopped, which ended the 
     try std.testing.expect(!try inc.check("a`\n"));
     try expectSameJudgement(&inc, "a #| \n");
     try expectSameJudgement(&inc, "a`\n");
+}
+
+test "Incremental does not carry over a token that ended at the end of the text" {
+    var inc: Incremental = .init(std.testing.allocator);
+    defer inc.deinit();
+    // 末尾の改行が `#\` の文字の本体になる。1回目は、リストが閉じていないだけで、続きを求める。
+    // 2回目は、続きの `#u8(` が、文字の名前の続きとして読まれ、不正なトークンで完結する。
+    // 1回目の状態を持ち越すと、文字を読み終えたものとして読み続け、真と誤る。
+    try std.testing.expect(try inc.check("(a #\\\n"));
+    try std.testing.expect(!inc.live);
+    try std.testing.expect(!try inc.check("(a #\\\n#u8(\n"));
+    // 同じ形が、先頭の略記とデータコメントに続くとき(乱数のテストが見つけた形)。
+    try std.testing.expect(try inc.check("'#;#;#\\\n"));
+    try std.testing.expect(!try inc.check("'#;#;#\\\n#u8(\n"));
+    // 末尾の改行が文字の本体でなければ、持ち越す。
+    try std.testing.expect(try inc.check("(a #\\x\n"));
+    try std.testing.expect(inc.live);
 }
 
 test "Incremental counts the labels of each outermost datum from the start" {
@@ -1246,13 +1285,17 @@ test "Incremental agrees with isIncomplete on random texts that grow, are cut an
     const random = prng.random();
     var inc: Incremental = .init(gpa);
     defer inc.deinit();
-    var buf: [512]u8 = undefined;
+    var buf: [512]u8 = @splat(0);
     var len: usize = 0;
     const rounds: usize = if (tier.slow_enabled) 200_000 else 20_000;
     for (0..rounds) |_| {
         switch (random.uintLessThan(u8, 10)) {
             // 追記(`dumb` の保留と、`rich` の末尾への入力)。
-            0...5 => composeRandom(random, &buf, &len, 1 + random.uintLessThan(usize, 3)),
+            0...5 => {
+                // 前の末尾の改行を残して足す形(REPL は行ごとに足す)と、改行の位置から書く形(`rich`)。
+                if (random.boolean() and len + 1 < buf.len and buf[len] == '\n') len += 1;
+                composeRandom(random, &buf, &len, 1 + random.uintLessThan(usize, 3));
+            },
             // 途中まで切り詰めて、書き直す(`rich` の編集)。
             6...8 => {
                 len = random.uintLessThan(usize, len + 1);
