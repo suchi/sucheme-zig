@@ -408,6 +408,30 @@ const IncompleteCheck = struct {
     }
 };
 
+/// The machine steps one slice of an evaluation runs before the REPL looks at the evaluation again.
+///
+/// Why: 周回のたびに、`stepEval` の出入り(予算の設定、停止した機械のレジスタの書き出しと
+/// 読み戻し、GC の確認)の費用がかかる。値が小さいほど、その費用が評価の費用に占める割合が
+/// 増え、大きいほど、9e-2 で立てる割り込みの印を見るまでの遅れが伸びる。値を決めた測定は
+/// このスライスの PR にある。
+const eval_step_budget: u64 = 10_000;
+
+/// Evaluates every datum in `source`, as `Interpreter.evalPrint` does, but `budget` machine steps at a
+/// time: the evaluation gives control back to this loop between slices.
+///
+/// 出力、誤り、`diagnostic` は `evalPrint` と同じである。周回の間に何もしないのは、割り込みを
+/// 立てる側(9e-2)がまだ無いためで、その側は、この周回の間で印を見る。
+fn evalInSlices(interp: *sucheme.Interpreter, arena: std.mem.Allocator, source: []const u8, out: *std.Io.Writer, budget: u64) sucheme.Error!void {
+    try interp.beginEval(arena, source, out);
+    while (true) switch (try interp.stepEval(budget)) {
+        .done => return,
+        .more, .interrupted => {},
+        // Why: 入力待ちを返すのは、ホストの入力(`useHostInput`)を使う WASM だけである(ADR-0055 の
+        // 決定2)。ネイティブは標準入力の読み手を持つので、読み取りは待たずに読む。
+        .needs_input => unreachable,
+    };
+}
+
 /// Runs the REPL over the lines `reader` gives; `in` is what the program's `read` reads.
 ///
 /// `reader` が `rich` のときは、閉じていない式を読み手が編集バッファの中で続け(7m)、閉じた
@@ -465,7 +489,7 @@ pub fn replLines(gpa: std.mem.Allocator, files: ?sucheme.resolve.Files, process:
         if (try sucheme.isIncomplete(gpa, pending[0..kept])) continue;
         try reader.addHistory(pending[0..kept]);
         _ = arena.reset(.retain_capacity);
-        interp.evalPrint(arena.allocator(), pending[0..kept], out) catch |e| switch (e) {
+        evalInSlices(&interp, arena.allocator(), pending[0..kept], out, eval_step_budget) catch |e| switch (e) {
             error.WriteFailed => return e,
             // `exit` は REPL を終わらせる。それまでの出力を書き出し、残りの入力は読まない。
             error.Exited => {
@@ -761,6 +785,82 @@ test "the exit status of exit is the low 8 bits of its code" {
     try std.testing.expectEqual(@as(u8, 255), exitStatus(-1));
     try std.testing.expectEqual(@as(u8, 0), exitStatus(256));
     try std.testing.expectEqual(@as(u8, 255), exitStatus(std.math.maxInt(i32)));
+}
+
+/// What one evaluation of `source` left behind: the output, how it ended, and the description.
+const Evaluated = struct {
+    out: []u8,
+    ended: []const u8,
+    diagnostic: []u8,
+
+    fn deinit(self: Evaluated) void {
+        std.testing.allocator.free(self.out);
+        std.testing.allocator.free(self.diagnostic);
+    }
+};
+
+/// Evaluates `source` in a new interpreter, `budget` machine steps at a time, or all at once with
+/// `evalPrint` when `budget` is null.
+fn evaluated(source: []const u8, budget: ?u64) !Evaluated {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var interp: sucheme.Interpreter = undefined;
+    try interp.initWithFiles(std.testing.allocator, .{}, null);
+    defer interp.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var ended: []const u8 = "ok";
+    const result = if (budget) |b| evalInSlices(&interp, arena.allocator(), source, &out.writer, b) else interp.evalPrint(arena.allocator(), source, &out.writer);
+    result catch |e| {
+        ended = @errorName(e);
+    };
+    return .{
+        .out = try std.testing.allocator.dupe(u8, out.written()),
+        .ended = ended,
+        .diagnostic = try std.testing.allocator.dupe(u8, interp.diagnostic()),
+    };
+}
+
+test "evaluating a few steps at a time ends as evalPrint ends, with the same output and description, however the budget cuts it" {
+    const programs = [_][]const u8{
+        "(+ 1 2) (* 3 4)",
+        "(define (f n) (if (= n 0) 0 (+ 1 (f (- n 1))))) (f 100) (values 1 2) (values) 'last",
+        "(let loop ((i 0)) (if (< i 1000) (loop (+ i 1)) i))",
+        "(import (scheme write)) (display \"a\") 1 (display \"b\") (car 1) 2",
+        "(import (scheme process-context) (scheme write)) (display \"x\") (dynamic-wind (lambda () #f) (lambda () (exit 3)) (lambda () (display \"w\"))) 9",
+        "(foo)",
+        "1 )",
+        "(define-library (t a) (export v) (import (scheme base)) (begin (define v 5))) (import (t a)) v",
+        "",
+    };
+    for (programs) |source| {
+        const want = try evaluated(source, null);
+        defer want.deinit();
+        for ([_]u64{ 1, 2, 3, 7, 50, eval_step_budget }) |budget| {
+            const got = try evaluated(source, budget);
+            defer got.deinit();
+            try std.testing.expectEqualStrings(want.out, got.out);
+            try std.testing.expectEqualStrings(want.ended, got.ended);
+            try std.testing.expectEqualStrings(want.diagnostic, got.diagnostic);
+        }
+    }
+}
+
+test "the repl goes on through an evaluation that takes more than one slice" {
+    var ob: [256]u8 = undefined;
+    var eb: [256]u8 = undefined;
+    // 反復は予算の何倍もの歩数を使うので、評価は何周かに分かれる。値は最後の周で書かれる。
+    const r = try replOver("(import (scheme write))\n(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) (begin (display \"done \") i)))\n(+ 1 2)\n", &ob, &eb);
+    try std.testing.expectEqualStrings("> > done 200000\n> 3\n> \n", r.out);
+    try std.testing.expectEqualStrings("", r.err);
+}
+
+test "an error after a slice boundary is reported with what was written before it, and the repl goes on" {
+    var ob: [256]u8 = undefined;
+    var eb: [256]u8 = undefined;
+    const r = try replOver("(import (scheme write))\n(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) (begin (display \"before \") (car i))))\n42\n", &ob, &eb);
+    try std.testing.expectEqualStrings("> > before > 42\n> \n", r.out);
+    try std.testing.expectEqualStrings("error: 1:78: wrong type of argument to car 200000\n", r.err);
 }
 
 test "read and read-line in the repl take the lines the repl has not read yet" {
