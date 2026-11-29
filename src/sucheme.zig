@@ -29,6 +29,11 @@ const positions_mod = @import("positions.zig");
 /// REPL の継続行の判定である(ADR-0014)。定義は `reader.isIncomplete` にある。
 pub const isIncomplete = reader.isIncomplete;
 
+/// `isIncomplete` for a text that grows line by line; it reads only what was added.
+///
+/// 定義は `reader.Incremental` にある。判定は `isIncomplete` と同じである。
+pub const IncrementalCheck = reader.Incremental;
+
 const expand = @import("syntax/expand.zig");
 const library = @import("syntax/library.zig");
 /// Opens the files of libraries.
@@ -46,9 +51,12 @@ const bigint = @import("num/bigint.zig");
 const flonum = @import("num/flonum.zig");
 // Why: 4e-1 の exact.zig も同じ。number.zig が呼ぶまでの、単体テストの集合に載せる参照。
 const exact = @import("num/exact.zig");
-// Why: 4u2 の Unicode の表を引く関数にも、まだ呼び手が無い。4u3 の `(scheme char)` が
-// 呼ぶまでの、単体テストの集合に載せる参照。
-const unicode = @import("unicode/props.zig");
+/// Unicode property lookups, including `displayWidth`.
+///
+/// Why: 行編集(`src/line_editor`)は別のモジュールで、`../unicode/props.zig` を直接は
+/// 読み込めない(モジュールの根の外になる)。9a-2 で、文字幅の表をここから引く。
+/// 使われない実行ファイル(WASM)には、表が載らない。
+pub const unicode = @import("unicode/props.zig");
 const embedded_lib = @import("embedded_lib");
 
 /// The files under `lib/`, which every interpreter searches before the files beneath

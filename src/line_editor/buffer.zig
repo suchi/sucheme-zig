@@ -12,10 +12,10 @@
 //!
 //! 論理行は、`\n` で区切られた部分である(`\n` は直前の行に属さず、行の外にある)。行頭と
 //! 行末の移動、行をまたぐ上下の移動(`moveUpLine` と `moveDownLine`)は、論理行で動く。
-//! 上下の移動の「列」は、行頭からの文字数(符号位置の数)である。全角の文字を含む行で、
-//! 画面の桁とずれる(表示の幅は 7g が `width.zig` から求め、ここは使わない)。
+//! 上下の移動の「列」は、行頭からの表示の桁である(9a-2)。桁は `width.zig` の `cellWidth` で
+//! 数え、全角は2、結合文字は0、制御文字は `render.zig` が描く `^A` の2桁になる。
 //!
-//! カーソルと範囲は、すべてバイト位置である。表示の列(文字幅)は 7g が `width.zig` から求める。
+//! カーソルと範囲は、すべてバイト位置である。
 //! 「文字」は符号位置1つである。結合文字は、基底の文字と別の文字として動く。
 //!
 //! 変更する操作は、`Edit` を返す。`Edit` は、操作の逆を作れるだけの情報を持つ(下の
@@ -23,6 +23,7 @@
 //! 情報を返すところまでにとどめる。
 
 const std = @import("std");
+const width = @import("width.zig");
 
 /// A half-open byte range `[start, end)` of the buffer text.
 /// 両端は文字の境界である。`start == end` は空の範囲で、何も指さない。
@@ -306,12 +307,23 @@ pub const Buffer = struct {
         return std.mem.indexOfScalarPos(u8, self.bytes.items, pos, '\n') orelse self.bytes.items.len;
     }
 
-    /// The number of characters between the start of the line and `pos`.
+    /// The display column of `pos`: the sum of `cellWidth` of the characters between the start of
+    /// the line and `pos`.
     pub fn column(self: *const Buffer, pos: usize) usize {
         var n: usize = 0;
         var i = self.lineStart(pos);
-        while (i < pos) : (i = nextEnd(self.bytes.items, i)) n += 1;
+        while (i < pos) {
+            const next = nextEnd(self.bytes.items, i);
+            n += self.cellsAt(i, next);
+            i = next;
+        }
         return n;
+    }
+
+    /// The columns the character at `[i, next)` takes on the screen.
+    fn cellsAt(self: *const Buffer, i: usize, next: usize) usize {
+        const cp = std.unicode.utf8Decode(self.bytes.items[i..next]) catch return 1;
+        return width.cellWidth(cp);
     }
 
     // -----------------------------------------------------------------------
@@ -354,7 +366,7 @@ pub const Buffer = struct {
         self.cursor = self.lineEnd(self.cursor);
     }
 
-    /// Moves to the previous logical line, to character column `goal` or the end of that line if it
+    /// Moves to the previous logical line, to display column `goal` or the end of that line if it
     /// is shorter. Returns false, and does not move, on the first line.
     ///
     /// 呼び出し側が、上下の移動を続けるあいだ `goal` を保つ(短い行を通っても、元の列に戻れる)。
@@ -374,11 +386,20 @@ pub const Buffer = struct {
         return true;
     }
 
-    /// The position `goal` characters after `start`, but not past `end`.
+    /// The position at display column `goal` after `start`, but not past `end`.
+    ///
+    /// 目標の桁が全角の文字の途中にあるときは、その文字の手前に止まる。幅0の結合文字は、
+    /// 目標の桁に着いたあとも、基底の文字の一部として進む。
     fn columnPos(self: *const Buffer, start: usize, end: usize, goal: usize) usize {
         var i = start;
         var n: usize = 0;
-        while (n < goal and i < end) : (n += 1) i = nextEnd(self.bytes.items, i);
+        while (i < end) {
+            const next = nextEnd(self.bytes.items, i);
+            const w = self.cellsAt(i, next);
+            if (n + w > goal) break;
+            n += w;
+            i = next;
+        }
         return i;
     }
 };
@@ -429,6 +450,11 @@ fn isWordChar(t: []const u8, pos: usize) bool {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test {
+    // 他のファイルを読み込むファイルは、自分の宣言のテストを走らせる(`check-docs` の規則)。
+    std.testing.refAllDecls(@This());
+}
 
 /// `|` の位置にカーソルを置いた、テスト用のバッファを作る。`|` はテキストに入らない。
 fn fromMarked(marked: []const u8) !Buffer {
@@ -852,7 +878,7 @@ test "line start, end and column are per logical line" {
     try b.setCursor(9); // 'う' の手前
     try testing.expectEqual(3, b.lineStart(b.cursor));
     try testing.expectEqual(12, b.lineEnd(b.cursor));
-    try testing.expectEqual(2, b.column(b.cursor));
+    try testing.expectEqual(4, b.column(b.cursor)); // 全角の2文字は4桁
     b.moveToLineStart();
     try expectMarked("ab\n|あいう\nxyz", &b);
     b.moveToLineEnd();
@@ -884,15 +910,39 @@ test "up and down keep the column, clamp on short lines and report the edges" {
     try expectMarked("abcd\nx\nab|cdef", &b);
 }
 
-test "up and down count characters, not bytes, and land on character boundaries" {
+test "up and down count display columns, not bytes, and land on character boundaries" {
     var b = try fromMarked("あいう\nabcdef|");
     defer b.deinit();
     try testing.expect(b.moveUpLine(6));
     try expectMarked("あいう|\nabcdef", &b);
     try testing.expect(b.moveDownLine(1));
     try expectMarked("あいう\na|bcdef", &b);
-    try testing.expect(b.moveUpLine(1));
+    try testing.expect(b.moveUpLine(2)); // 全角1文字は2桁
     try expectMarked("あ|いう\nabcdef", &b);
+    try expectInvariants(&b);
+}
+
+test "column and vertical movement use display columns for wide, combining and control characters" {
+    // 全角は2桁、結合文字は0桁、制御文字は `^A` の2桁(render.zig と同じ)。
+    var b = try fromMarked("あe\u{301}\x01x|");
+    defer b.deinit();
+    try testing.expectEqual(2 + 1 + 0 + 2 + 1, b.column(b.cursor));
+    _ = try b.insertSlice("\nabcdefgh");
+    // 同じ桁へ上下する。
+    try testing.expect(b.moveUpLine(5));
+    try expectMarked("あe\u{301}\x01|x\nabcdefgh", &b); // 桁 5 は、制御文字の次(あ2 e1 結合0 ^A2)
+    try testing.expect(b.moveDownLine(6));
+    try expectMarked("あe\u{301}\x01x\nabcdef|gh", &b);
+    // 目標の桁が全角の文字の途中なら、その手前に止まる。
+    try testing.expect(b.moveUpLine(1));
+    try expectMarked("|あe\u{301}\x01x\nabcdefgh", &b);
+    try testing.expect(!b.moveUpLine(3)); // 先頭の行では動かない
+    try b.setCursor(0);
+    try testing.expect(b.moveDownLine(3));
+    try expectMarked("あe\u{301}\x01x\nabc|defgh", &b);
+    // 結合文字は、基底の文字の直後に着いた桁で、結合文字の後ろまで進む。
+    try testing.expect(b.moveUpLine(3));
+    try expectMarked("あe\u{301}|\x01x\nabcdefgh", &b);
     try expectInvariants(&b);
 }
 

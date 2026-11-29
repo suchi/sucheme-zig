@@ -406,12 +406,13 @@ pub fn repl(gpa: std.mem.Allocator, files: ?sucheme.resolve.Files, process: Proc
 
 /// The check `rich` asks on `Enter`; it calls the same `sucheme.isIncomplete` as the pending text below.
 const IncompleteCheck = struct {
-    gpa: std.mem.Allocator,
+    /// 保留の判定と共有する。同じ入力の判定は、前回の止まった所から読み続ける。
+    incremental: *sucheme.IncrementalCheck,
 
     /// 確保に失敗したら、閉じたとみなす。行は確定し、下の呼び出しが同じエラーを返す。
     fn isIncomplete(ctx: *anyopaque, text: []const u8) bool {
         const self: *IncompleteCheck = @ptrCast(@alignCast(ctx));
-        return sucheme.isIncomplete(self.gpa, text) catch false;
+        return self.incremental.check(text) catch false;
     }
 };
 
@@ -498,7 +499,9 @@ pub fn replLines(gpa: std.mem.Allocator, files: ?sucheme.resolve.Files, process:
     // 返った全体は、下で `dumb` の1行と同じに保留へ足し、同じ `isIncomplete` を通る。
     // 注意: `incomplete_ctx` はこの関数のスタックにあり、読み手は関数を出たあとも指したままである。
     // 戻ったあとに同じ読み手を使う呼び出しを足すときは、判定を外す(または作り直す)こと。
-    var incomplete_ctx: IncompleteCheck = .{ .gpa = gpa };
+    var incremental: sucheme.IncrementalCheck = .init(gpa);
+    defer incremental.deinit();
+    var incomplete_ctx: IncompleteCheck = .{ .incremental = &incremental };
     reader.setIncomplete(.{ .ctx = &incomplete_ctx, .func = IncompleteCheck.isIncomplete });
     reader.setContinuationPrompt(continuation_prompt);
     // 継続行の保留。エントリ層は確保を起動と終了に限るので、固定長にする。
@@ -530,8 +533,8 @@ pub fn replLines(gpa: std.mem.Allocator, files: ?sucheme.resolve.Files, process:
         @memcpy(pending[kept..][0..line.len], line);
         pending[kept + line.len] = '\n';
         kept += line.len + 1;
-        // 足すたびに保留の全体を読み直す。費用は上限の2乗に抑えられる。
-        if (try sucheme.isIncomplete(gpa, pending[0..kept])) continue;
+        // 足すたびに保留の全体を渡すが、読むのは足した分だけである(前回の止まった所から読み続ける)。
+        if (try incremental.check(pending[0..kept])) continue;
         try reader.addHistory(pending[0..kept]);
         _ = arena.reset(.retain_capacity);
         const end = evalWatched(&interp, arena.allocator(), pending[0..kept], out, reader.* == .rich) catch |e| switch (e) {

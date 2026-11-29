@@ -255,7 +255,10 @@ pub fn run(
             try out.print("{s} is not what {s} generates\n", .{ path, ucd_dir });
             try out.print("run `zig build generate-unicode` and commit the result\n", .{});
         },
-        .matches => |version| try out.print("{s} matches Unicode {s}\n", .{ out_path, version }),
+        .matches => |version| {
+            try out.print("{s} matches Unicode {s}\n", .{ out_path, version });
+            try out.print("{s} matches Unicode {s}\n", .{ width_out_path, version });
+        },
         .generated => |g| {
             try cwd.createDirPath(io, "src/unicode");
             try writeFile(io, cwd, out_path, g.source);
@@ -508,6 +511,9 @@ test "run: a comparison exits 0 for the table the input generates and 1 for any 
     // 引数なしと --check は、どちらも比較である。
     try expectRun(arena, &tmp, &.{}, 0, "matches Unicode 18.0.0");
     try expectRun(arena, &tmp, &.{"--check"}, 0, "matches Unicode 18.0.0");
+    // 成功の表示は、2つの生成物のどちらについても出る。
+    try expectRun(arena, &tmp, &.{}, 0, "src/unicode/tables.zig matches Unicode 18.0.0");
+    try expectRun(arena, &tmp, &.{}, 0, "src/unicode/width_tables.zig matches Unicode 18.0.0");
 
     // 末尾の1バイトを変えた表。比較の失敗は終了コード 1 になる。違った表の名前が出る。
     const broken = try arena.dupe(u8, have.tables.?);
