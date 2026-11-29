@@ -47,8 +47,8 @@
 ### 端末の高さを超える描画(7o)
 
 - `src/line_editor/render.zig` は、毎回、全体を書き直す方針である(ADR-0049 の決定5、同ファイルの冒頭)。前回のカーソルの行(`State.cursor_row`)だけ上へ戻り(`CSI n A`)、`CSI J` で消して、描き直す。
-- `Terminal` の vtable は、`begin`、`finish`、`readByte`、`columns` の4つである。高さを返す関数は無い。
-- POSIX の幅は、`ioctl(TIOCGWINSZ)` の結果の `col` を読んでいる(`term_posix.zig` の `columns`)。同じ呼び出しが行数も返すはずだが、標準ライブラリの `winsize` の定義は読んでいない(この環境では、`zig env` から標準ライブラリの場所を取れなかった)。Windows は `GetConsoleScreenBufferInfo` の結果から、見えている幅を取っている(`term_windows.zig` の `columns`)。同じ結果から高さを取れるかは、確かめていない。
+- `Terminal` の vtable は、`begin`、`finish`、`readByte`、`columns` の4つだった。9c-1 で、高さを返す `rows`(取れないときは null)を足した。描画はまだ高さを使っていない(9c-2)。
+- POSIX の幅と高さは、`ioctl(TIOCGWINSZ)` の結果の `col` と `row` である(`term_posix.zig` の `columns` と `rows`)。標準ライブラリの `std.posix.winsize` が `row` を持つことは、Zig 0.17.0 の `lib/std/posix.zig` で確かめた。Windows は `GetConsoleScreenBufferInfo` の結果から、見えている幅と高さを取る(`term_windows.zig` の `columns` と `rows`)。標準ライブラリにこの構造体の宣言は無く、リポジトリの `ScreenBufferInfo` の `window_top` と `window_bottom` から求める。実機での値は確かめていない。
 - 再現した制限は、[stage7-slice-7m.md](../review/stage7-slice-7m.md) と 0021 の 7o の行にある。描画が端末の高さを超えると、画面の外へ出た行は、再描画のたびに重複して残る。
 
 ### 貼り付けの描画の畳み込み(7p)
@@ -285,10 +285,10 @@ CI に macOS のランナーを足す案もある。`ci.yml` か `full.yml` の�
 
 ## 確認できていない点
 
-- `winsize` の行数の扱い(POSIX と、Windows の高さの取得)。標準ライブラリを読んでいない。
+- Windows の高さの実機での値。窓の高さを求める式(`window_bottom - window_top + 1`)は単体テストで確かめた。実機の値は、層2 と、実機の確認(9y)で確かめる。POSIX は、標準ライブラリの `winsize` の `row` と、Linux の疑似端末のテストで確かめた(macOS の実機は未確認)。
 - 標準環境の名前に、補完に出したくない内部の名前があるか。
-- `reader.zig` の状態の保存の大きさ。局所変数の構造を読んだだけで、試作していない。
-- 差分読み取りの再現の所要時間と、`Machine.step` の周回の費用の、ネイティブでの変化。測っていない。
+- 差分読み取りの再現の所要時間は、9f-1 で測った([stage9-slice-9f-1.md](../review/stage9-slice-9f-1.md))。`rich` の経路の時間と、`Machine.step` の周回の費用の、ネイティブでの変化は、測っていない。
+- `reader.zig` の状態の保存の大きさは、9f-1 で試作して見積った(同じ文書)。`rich` との結合は、実機で確かめていない。
 - 評価中の `Ctrl-C` の、現状の実際の挙動。実行していない(doc コメントとコードの読みによる)。
 - `EastAsianWidth.txt` の内容、`SHA256SUMS` に入れる値、公開日の根拠。取得していない(取得元に HEAD で届くことだけを確かめた)。
 - 幅の表を別の生成ファイルにしたとき、WASM の大きさが変わらないこと。測っていない。
@@ -307,4 +307,6 @@ CI に macOS のランナーを足す案もある。`ci.yml` か `full.yml` の�
 | 9s(1つ目) | `build.zig.zon` の版を `1.3.0-dev` に進めた。版を読む箇所は `build.zig.zon` の1か所で、`build.zig` が埋め込み、実行ファイルと WASM に渡る | - |
 | 9s(2つ目) | `current_stage` を 9 に上げた。検証コマンドの表に段階9の行は無く、`zig build check-docs` が通ることを確かめた | - |
 | 9e-2 | 対話の REPL(`rich`)の評価の間だけ、`Ctrl-C` を受けるハンドラを入れ、`Context.interrupt` を立てる(`src/line_editor/eval_interrupt.zig`、ADR-0057)。機械が印を見て戻ると、`evalInSlices` が `abortEval` で評価だけを捨て、標準エラーに `interrupted` を出す。定義は残り、`dynamic-wind` の `after` は走らず、`guard` は捕まえない。印が降りないうちの2回目で、プロセスが信号で終わる。起動時に無視されていた `SIGINT` は、無視のままにする。非対話の入力とファイルの実行は変えない。確かめたこと: 単体テスト(捕まえない・定義が残る・実際の信号でハンドラ経由で止まる・2回目で信号死する・無視の維持)、Linux の疑似端末での実行(ループの `Ctrl-C`、続けて2つの評価、評価の後始末が走らないこと、待ちの `read-line` での2回目)、Windows と macOS 向けのテストのコンパイル。周回1回の時間は ReleaseSafe で測り、予算は 10000 歩のままにした(PR に数値)。決めたこと: 標準入力を待つ `read` の間は、1回目の `Ctrl-C` で止まらず、`Enter` で待ちが終わってから止まる(標準ライブラリの読み手が `EINTR` を読み直すと考えている。読み手の包みは入れない)。確かめていないこと: Windows のコンソールの制御イベントのハンドラの実際の動作(9y)、macOS での動作、読み手が `EINTR` を読み直す原因(ソースは読んでいない) |
-| 9a から 9z(9s、9e-2 を除く) | 9a-1 と 9e-1 の行は、この表に無い。ほかは未着手 | - |
+| 9c-1 端末の高さ | `Terminal` に `rows`(`?usize`)を足した。POSIX は `winsize` の `row`、Windows は窓の高さ(`window_bottom - window_top + 1`)で、取れないときと 0 のときは null。確かめたこと: Linux の疑似端末で高さの取得と大きさの変更への追従、`OsTerminal` を通した値の到達、Windows の式の単体テスト、他の OS 向けのコンパイル、ミューテーション。残っていること: Windows と macOS の実機での値(層2 と 9y)、問い合わせの費用の測定(9c-2) | [suchi/sucheme-zig#343](https://github.com/suchi/sucheme-zig/pull/343) |
+| 9f-1 | 調査の文書を書いた([stage9-slice-9f-1.md](../review/stage9-slice-9f-1.md))。確かめたこと: 再現の所要時間を ReleaseSafe と Debug で、保留の大きさ別に測り、2乗に比例する形を確かめた。試作(捨てた)で、ReleaseSafe の 60 KiB が約 2.2 秒から約 15 ms になり、判定が `isIncomplete` と判定表と乱数で一致した。変更の大きさは、`reader.zig` の製品のコードが約 130 行。残っていること: 9f-2 に進むかの判断(ユーザー)。`rich` の経路は未確認 | 9f-1 の PR |
+| 9a から 9z(9s、9c-1、9e-2、9f-1 を除く) | 9a-1、9b-1、9e-1 の行は、この表に無い。ほかは未着手 | - |

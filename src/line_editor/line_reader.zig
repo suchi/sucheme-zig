@@ -106,6 +106,9 @@ pub const Terminal = struct {
         readByte: *const fn (ctx: *anyopaque) error{ReadFailed}!?u8,
         /// 端末の桁数。
         columns: *const fn (ctx: *anyopaque) usize,
+        /// 端末の高さ(行数)。分からないときは null で、呼び出し側は高さを仮定せずにこれまでどおり描く。
+        /// 問い合わせのたびに OS に尋ねる(端末の大きさは描画の間に変わりうる)。
+        rows: *const fn (ctx: *anyopaque) ?usize,
     };
 
     fn begin(self: Terminal) error{Unavailable}!void {
@@ -120,11 +123,15 @@ pub const Terminal = struct {
     fn columns(self: Terminal) usize {
         return self.vtable.columns(self.ctx);
     }
+    /// 描画の変更(9c-2)が使う。この PR(9c-1)では、境界を足しただけで、呼び出しは無い。
+    fn rows(self: Terminal) ?usize {
+        return self.vtable.rows(self.ctx);
+    }
 };
 
 /// The OS-specific terminal module: `term_windows` on Windows, `term_posix` elsewhere.
 ///
-/// Why: 2つのモジュールは、同じ形の境界(`RawMode`、`columns`、`default_columns`)を持つ。違いは
+/// Why: 2つのモジュールは、同じ形の境界(`RawMode`、`columns`、`rows`、`default_columns`)を持つ。違いは
 /// `RawMode.enter` の引数だけで、Windows は入力と出力のハンドルを取る。
 pub const term_os = if (builtin.os.tag == .windows) term_windows else term_posix;
 
@@ -146,6 +153,7 @@ pub const OsTerminal = struct {
         .finish = finishFn,
         .readByte = readByteFn,
         .columns = columnsFn,
+        .rows = rowsFn,
     };
 
     fn beginFn(ctx: *anyopaque) error{Unavailable}!void {
@@ -185,6 +193,12 @@ pub const OsTerminal = struct {
     fn columnsFn(ctx: *anyopaque) usize {
         const self: *OsTerminal = @ptrCast(@alignCast(ctx));
         return term_os.columns(self.out_fd) orelse term_os.default_columns;
+    }
+
+    fn rowsFn(ctx: *anyopaque) ?usize {
+        const self: *OsTerminal = @ptrCast(@alignCast(ctx));
+        const h = term_os.rows(self.out_fd) orelse return null;
+        return h;
     }
 };
 
@@ -709,6 +723,8 @@ pub const Script = struct {
     bytes: []const u8,
     pos: usize = 0,
     cols: usize = 80,
+    /// 高さ。null は「分からない」である(既定。これまでのテストの描画は、高さを仮定しない)。
+    height: ?usize = null,
     began: usize = 0,
     finished: usize = 0,
     refuse: bool = false,
@@ -722,6 +738,7 @@ pub const Script = struct {
         .finish = finishFn,
         .readByte = readByteFn,
         .columns = columnsFn,
+        .rows = rowsFn,
     };
 
     fn beginFn(ctx: *anyopaque) error{Unavailable}!void {
@@ -742,6 +759,10 @@ pub const Script = struct {
     fn columnsFn(ctx: *anyopaque) usize {
         const self: *Script = @ptrCast(@alignCast(ctx));
         return self.cols;
+    }
+    fn rowsFn(ctx: *anyopaque) ?usize {
+        const self: *Script = @ptrCast(@alignCast(ctx));
+        return self.height;
     }
 };
 
@@ -1047,6 +1068,34 @@ test "OsTerminal reads the bytes buffered in the reader before the terminal" {
     // 生モードでないとき(端末を読まない)は、入力の終わりである。
     try testing.expectEqual(@as(?u8, null), try t.readByte());
     try testing.expectEqual(@as(usize, term_os.default_columns), t.columns());
+    // 端末でない fd の高さは、既定値でなく「分からない」である(高さを仮定しない)。
+    try testing.expectEqual(@as(?usize, null), t.rows());
+}
+
+test "OsTerminal carries the size of a pseudo terminal through the Terminal boundary" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try term_posix.Pty.open();
+    defer pty.close();
+    var in: std.Io.Reader = .fixed("");
+    var pt: OsTerminal = .{ .in = &in, .in_fd = pty.slave, .out_fd = pty.slave };
+    const t = pt.terminal();
+    try pty.setSize(37, 101);
+    try testing.expectEqual(@as(?usize, 37), t.rows());
+    try testing.expectEqual(@as(usize, 101), t.columns());
+    // 大きさの変更は、次の問い合わせに届く(描画の間に端末の大きさが変わる場合)。
+    try pty.setSize(9, 55);
+    try testing.expectEqual(@as(?usize, 9), t.rows());
+    try testing.expectEqual(@as(usize, 55), t.columns());
+    // 高さが報告されないときは、既定値でなく null である。
+    try pty.setSize(0, 55);
+    try testing.expectEqual(@as(?usize, null), t.rows());
+}
+
+test "Script reports the height it was given, and null by default" {
+    var s: Script = .{ .bytes = "" };
+    try testing.expectEqual(@as(?usize, null), s.terminal().rows());
+    s.height = 24;
+    try testing.expectEqual(@as(?usize, 24), s.terminal().rows());
 }
 
 test "Ctrl-D on a line of one character deletes it, and does not end the input" {
