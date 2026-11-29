@@ -294,11 +294,13 @@ test "enter refuses an input that is not a terminal, and leaves nothing active" 
 }
 
 /// A pseudo terminal pair for the tests (Linux only). The slave side is the terminal under test.
-const Pty = struct {
+///
+/// `line_reader.zig` のテストも使う(`OsTerminal` を通して値が届くことの確認)ので、公開する。
+pub const Pty = struct {
     master: posix.fd_t,
     slave: posix.fd_t,
 
-    fn open() !Pty {
+    pub fn open() !Pty {
         if (builtin.os.tag != .linux) return error.SkipZigTest;
         const master = posix.openatZ(posix.AT.FDCWD, "/dev/ptmx", .{ .ACCMODE = .RDWR, .NOCTTY = true }, 0) catch return error.SkipZigTest;
         errdefer _ = posix.system.close(master);
@@ -312,12 +314,12 @@ const Pty = struct {
         return .{ .master = master, .slave = slave };
     }
 
-    fn close(self: Pty) void {
+    pub fn close(self: Pty) void {
         _ = posix.system.close(self.slave);
         _ = posix.system.close(self.master);
     }
 
-    fn setSize(self: Pty, height: u16, width: u16) !void {
+    pub fn setSize(self: Pty, height: u16, width: u16) !void {
         var ws: posix.winsize = .{ .row = height, .col = width, .xpixel = 0, .ypixel = 0 };
         if (std.os.linux.ioctl(self.slave, posix.T.IOCSWINSZ, @intFromPtr(&ws)) != 0) return error.SkipZigTest;
     }

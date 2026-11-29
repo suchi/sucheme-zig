@@ -1071,6 +1071,25 @@ test "OsTerminal reads the bytes buffered in the reader before the terminal" {
     try testing.expectEqual(@as(?usize, null), t.rows());
 }
 
+test "OsTerminal carries the size of a pseudo terminal through the Terminal boundary" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try term_posix.Pty.open();
+    defer pty.close();
+    var in: std.Io.Reader = .fixed("");
+    var pt: OsTerminal = .{ .in = &in, .in_fd = pty.slave, .out_fd = pty.slave };
+    const t = pt.terminal();
+    try pty.setSize(37, 101);
+    try testing.expectEqual(@as(?usize, 37), t.rows());
+    try testing.expectEqual(@as(usize, 101), t.columns());
+    // 大きさの変更は、次の問い合わせに届く(描画の間に端末の大きさが変わる場合)。
+    try pty.setSize(9, 55);
+    try testing.expectEqual(@as(?usize, 9), t.rows());
+    try testing.expectEqual(@as(usize, 55), t.columns());
+    // 高さが報告されないときは、既定値でなく null である。
+    try pty.setSize(0, 55);
+    try testing.expectEqual(@as(?usize, null), t.rows());
+}
+
 test "Script reports the height it was given, and null by default" {
     var s: Script = .{ .bytes = "" };
     try testing.expectEqual(@as(?usize, null), s.terminal().rows());

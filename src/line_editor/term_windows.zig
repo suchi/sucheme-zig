@@ -104,7 +104,7 @@ const ScreenBufferInfo = extern struct {
 /// 広いことがある(横にスクロールする設定)。そのとき、バッファの幅で描くと、行が見える範囲を超える。
 fn visibleColumns(info: ScreenBufferInfo) ?u16 {
     const w = @as(i32, info.window_right) - @as(i32, info.window_left) + 1;
-    if (w <= 0) return null;
+    if (w <= 0 or w > std.math.maxInt(u16)) return null;
     return @intCast(w);
 }
 
@@ -115,7 +115,7 @@ fn visibleColumns(info: ScreenBufferInfo) ?u16 {
 /// `visibleColumns` と同じ `GetConsoleScreenBufferInfo` の結果(`window_top` と `window_bottom`)から取る。
 fn visibleRows(info: ScreenBufferInfo) ?u16 {
     const h = @as(i32, info.window_bottom) - @as(i32, info.window_top) + 1;
-    if (h <= 0) return null;
+    if (h <= 0 or h > std.math.maxInt(u16)) return null;
     return @intCast(h);
 }
 
@@ -347,6 +347,18 @@ test "visibleRows uses the window, not the buffer, and rejects an empty window" 
     info.window_bottom = 0;
     try testing.expectEqual(@as(?u16, 1), visibleRows(info));
     try testing.expectEqual(@as(?u16, 80), visibleColumns(info));
+    // i16 の端から端は 65536 で、u16 に収まらない。変換で落ちずに、使えない値として扱う。
+    info.window_top = std.math.minInt(i16);
+    info.window_bottom = std.math.maxInt(i16);
+    info.window_left = std.math.minInt(i16);
+    info.window_right = std.math.maxInt(i16);
+    try testing.expectEqual(@as(?u16, null), visibleRows(info));
+    try testing.expectEqual(@as(?u16, null), visibleColumns(info));
+    // 収まる最大(65535)は、そのまま返す。
+    info.window_top = std.math.minInt(i16) + 1;
+    info.window_left = std.math.minInt(i16) + 1;
+    try testing.expectEqual(@as(?u16, 65535), visibleRows(info));
+    try testing.expectEqual(@as(?u16, 65535), visibleColumns(info));
 }
 
 test "the mode bits are the values the Windows documentation gives" {
