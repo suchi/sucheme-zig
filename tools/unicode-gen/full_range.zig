@@ -146,6 +146,56 @@ test "every code point agrees with the general category: identifier bits (R7RS 7
     try std.testing.expect(allowed_count > 100_000);
 }
 
+/// East_Asian_Width が W か F の符号位置を、EastAsianWidth.txt から生成器の読み方(ucd.zig)を使わずに取り直す。
+fn readWideOrFullwidth(arena: std.mem.Allocator) ![]bool {
+    const wide = try arena.alloc(bool, ucd.code_point_count);
+    @memset(wide, false);
+    var lines = std.mem.splitScalar(u8, real_data.inputs.east_asian_width, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const semi = std.mem.indexOfScalar(u8, line, ';').?;
+        const hash = std.mem.indexOfScalar(u8, line, '#') orelse line.len;
+        const class = std.mem.trim(u8, line[semi + 1 .. hash], " ");
+        const range = std.mem.trim(u8, line[0..semi], " ");
+        const dots = std.mem.indexOf(u8, range, "..");
+        const lo = try std.fmt.parseInt(usize, if (dots) |d| range[0..d] else range, 16);
+        const hi = if (dots) |d| try std.fmt.parseInt(usize, range[d + 2 ..], 16) else lo;
+        if (std.mem.eql(u8, class, "W") or std.mem.eql(u8, class, "F")) {
+            for (lo..hi + 1) |i| wide[i] = true;
+        }
+    }
+    return wide;
+}
+
+test "every code point agrees with the UCD: display width" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gc = try readCategories(arena);
+    const wide = try readWideOrFullwidth(arena);
+
+    var zero: usize = 0;
+    var two: usize = 0;
+    var both: usize = 0;
+    for (0..ucd.code_point_count) |i| {
+        const c: u21 = @intCast(i);
+        errdefer std.debug.print("at U+{X:0>4}\n", .{c});
+        const is_zero = std.mem.eql(u8, &gc[i], "Mn") or std.mem.eql(u8, &gc[i], "Me") or std.mem.eql(u8, &gc[i], "Cf");
+        // 0が2に優先する。両方に当たるものは、数えて下で固定する。
+        const want: u2 = if (is_zero) 0 else if (wide[i]) 2 else 1;
+        if (is_zero) zero += 1;
+        if (want == 2) two += 1;
+        if (is_zero and wide[i]) both += 1;
+        try std.testing.expectEqual(want, props.displayWidth(c));
+    }
+    // 期待値の計算が空振りしていない。
+    try std.testing.expect(zero > 2000);
+    try std.testing.expect(two > 100_000);
+    // W か F で、一般カテゴリが Mn、Me、Cf のもの。U+302A..302D、U+3099、U+309A、U+16FE4。
+    // 版を上げて数が変わったら、0を優先する規則(ucd.zig の parseWidth)が妥当かを見直す。
+    try std.testing.expectEqual(@as(usize, 7), both);
+}
+
 test "code points above U+10FFFF have no property and no mapping" {
     try std.testing.expect(!props.isIdentifierInitial(0x110000));
     try std.testing.expect(!props.isIdentifierSubsequent(0x110000));
@@ -158,6 +208,7 @@ test "code points above U+10FFFF have no property and no mapping" {
         try std.testing.expectEqual(c, props.simpleDowncase(c));
         try std.testing.expectEqual(c, props.simpleFoldcase(c));
         try std.testing.expectEqual(@as(?u4, null), props.digitValue(c));
+        try std.testing.expectEqual(@as(u2, 0), props.displayWidth(c));
         var out: [3]u21 = @splat(0);
         try std.testing.expectEqual(@as(u2, 1), props.fullUpcase(c, &out));
         try std.testing.expectEqual(c, out[0]);

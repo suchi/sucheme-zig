@@ -1,8 +1,8 @@
-//! Generates src/unicode/tables.zig from the Unicode Character Database files in
-//! tools/unicode-gen/ucd/.
+//! Generates src/unicode/tables.zig and src/unicode/width_tables.zig from the Unicode Character
+//! Database files in tools/unicode-gen/ucd/.
 //!
-//! 既定の動作は比較である。入力から生成した結果を、コミット済みの src/unicode/tables.zig と
-//! 照らし合わせ、差があれば非ゼロで終了する。`zig build check-unicode` がこれを走らせる。
+//! 既定の動作は比較である。入力から生成した結果を、コミット済みの2つの表(src/unicode/tables.zig と
+//! src/unicode/width_tables.zig)と照らし合わせ、差があれば非ゼロで終了する。`zig build check-unicode` がこれを走らせる。
 //! 書き込みは `--write` で行う(`zig build generate-unicode` が渡す)。
 //! 比較を既定にするのは、tools/extract-r7rs-required と同じ理由である。引数を1つ落とした
 //! 呼び出しが、検査から書き換えに変わってはならない。
@@ -23,6 +23,8 @@ const emit = @import("emit.zig");
 const ucd_dir = "tools/unicode-gen/ucd";
 const sums_name = "SHA256SUMS";
 const out_path = "src/unicode/tables.zig";
+/// 幅の表は WASM に載らないので、別のファイルに置く。
+const width_out_path = "src/unicode/width_tables.zig";
 
 /// The input files, in the order SHA256SUMS lists them.
 const input_names = [_][]const u8{
@@ -31,6 +33,7 @@ const input_names = [_][]const u8{
     "PropList.txt",
     "SpecialCasing.txt",
     "CaseFolding.txt",
+    "EastAsianWidth.txt",
 };
 
 pub const Verdict = enum { ok, missing, mismatch };
@@ -84,18 +87,18 @@ pub const Texts = [input_names.len][]const u8;
 pub const Result = union(enum) {
     /// A comparison found the table equal to what the input generates. The payload is the Unicode version.
     matches: []const u8,
-    /// A write was asked for. `source` is what the table file must contain.
-    generated: struct { version: []const u8, source: []const u8 },
+    /// A write was asked for. `source` is what `out_path` must contain, `width_source` what `width_out_path` must.
+    generated: struct { version: []const u8, source: []const u8, width_source: []const u8 },
     /// SHA256SUMS does not list the file. The payload is the file name.
     sum_missing: []const u8,
     /// The file differs from its hash in SHA256SUMS. The payload is the file name.
     sum_mismatch: []const u8,
     /// The files do not read as the Unicode data.
     unreadable: ucd.Error,
-    /// A comparison found no table.
-    table_missing,
-    /// A comparison found a table that is not what the input generates.
-    table_differs,
+    /// A comparison found no table. The payload is the path of the table.
+    table_missing: []const u8,
+    /// A comparison found a table that is not what the input generates. The payload is the path of the table.
+    table_differs: []const u8,
 
     /// Whether the program exits with status 0.
     pub fn succeeded(self: Result) bool {
@@ -106,16 +109,22 @@ pub const Result = union(enum) {
     }
 };
 
-/// Decides what a run does with the input files and the table already in the repository.
+/// The tables already in the repository. A table that cannot be read is null.
+pub const Existing = struct {
+    tables: ?[]const u8 = null,
+    width_tables: ?[]const u8 = null,
+};
+
+/// Decides what a run does with the input files and the tables already in the repository.
 ///
-/// 入力はハッシュを照合してから読む。比較では、表の全体が生成結果と一致することを求める。
-/// 書き込みでは、`existing` を見ない。
+/// 入力はハッシュを照合してから読む。比較では、2つの表の全体が、それぞれ生成結果と一致することを
+/// 求める。書き込みでは、`existing` を見ない。
 pub fn execute(
     gpa: std.mem.Allocator,
     mode: Mode,
     sums: []const u8,
     texts: Texts,
-    existing: ?[]const u8,
+    existing: Existing,
 ) !Result {
     for (input_names, texts) |name, text| {
         switch (verifySum(sums, name, text)) {
@@ -130,17 +139,34 @@ pub fn execute(
         .prop_list = texts[2],
         .special_casing = texts[3],
         .case_folding = texts[4],
+        .east_asian_width = texts[5],
     }) catch |err| return .{ .unreadable = err };
     const generated = try emit.render(gpa, data);
+    const width_generated = try emit.renderWidth(gpa, data);
 
     switch (mode) {
         .check => {
-            const have = existing orelse return .table_missing;
-            if (!std.mem.eql(u8, have, generated)) return .table_differs;
+            const have = existing.tables orelse return .{ .table_missing = out_path };
+            if (!std.mem.eql(u8, have, generated)) return .{ .table_differs = out_path };
+            const have_width = existing.width_tables orelse return .{ .table_missing = width_out_path };
+            if (!std.mem.eql(u8, have_width, width_generated)) return .{ .table_differs = width_out_path };
             return .{ .matches = data.version };
         },
-        .write => return .{ .generated = .{ .version = data.version, .source = generated } },
+        .write => return .{ .generated = .{
+            .version = data.version,
+            .source = generated,
+            .width_source = width_generated,
+        } },
     }
+}
+
+fn writeFile(io: std.Io, cwd: std.Io.Dir, path: []const u8, data: []const u8) !void {
+    var file = try cwd.createFile(io, path, .{});
+    defer file.close(io);
+    var wbuf: [4096]u8 = undefined;
+    var fw = file.writer(io, &wbuf);
+    try fw.interface.writeAll(data);
+    try fw.interface.flush();
 }
 
 /// The exit status is the return value of `main`, so that no call to `exit` hides in the flow
@@ -200,41 +226,42 @@ pub fn run(
 
     // 書き込みでは、いまの表を読まない。読めなかった理由は、比較の失敗を表示するときに使う。
     var read_error: ?anyerror = null;
-    const existing: ?[]const u8 = if (mode == .check)
-        cwd.readFileAlloc(io, out_path, gpa, .unlimited) catch |err| blk: {
-            read_error = err;
+    var existing: Existing = .{};
+    if (mode == .check) {
+        existing.tables = cwd.readFileAlloc(io, out_path, gpa, .unlimited) catch |err| blk: {
+            if (read_error == null) read_error = err;
             break :blk null;
-        }
-    else
-        null;
+        };
+        existing.width_tables = cwd.readFileAlloc(io, width_out_path, gpa, .unlimited) catch |err| blk: {
+            if (read_error == null) read_error = err;
+            break :blk null;
+        };
+    }
 
     const result = try execute(gpa, mode, sums, texts, existing);
     switch (result) {
         .sum_missing => |name| try out.print("{s}/{s} does not list {s}\n", .{ ucd_dir, sums_name, name }),
         .sum_mismatch => |name| try out.print("{s}/{s} differs from the hash in {s}\n", .{ ucd_dir, name, sums_name }),
         .unreadable => |err| try out.print("cannot read the Unicode data: {t}\n", .{err}),
-        .table_missing => {
+        .table_missing => |path| {
             if (read_error) |err| {
-                try out.print("cannot read {s}: {t}\n", .{ out_path, err });
+                try out.print("cannot read {s}: {t}\n", .{ path, err });
             } else {
-                try out.print("cannot read {s}\n", .{out_path});
+                try out.print("cannot read {s}\n", .{path});
             }
             try out.print("run `zig build generate-unicode` and commit the result\n", .{});
         },
-        .table_differs => {
-            try out.print("{s} is not what {s} generates\n", .{ out_path, ucd_dir });
+        .table_differs => |path| {
+            try out.print("{s} is not what {s} generates\n", .{ path, ucd_dir });
             try out.print("run `zig build generate-unicode` and commit the result\n", .{});
         },
         .matches => |version| try out.print("{s} matches Unicode {s}\n", .{ out_path, version }),
         .generated => |g| {
             try cwd.createDirPath(io, "src/unicode");
-            var file = try cwd.createFile(io, out_path, .{});
-            defer file.close(io);
-            var wbuf: [4096]u8 = undefined;
-            var fw = file.writer(io, &wbuf);
-            try fw.interface.writeAll(g.source);
-            try fw.interface.flush();
+            try writeFile(io, cwd, out_path, g.source);
+            try writeFile(io, cwd, width_out_path, g.width_source);
             try out.print("wrote {s} from Unicode {s}\n", .{ out_path, g.version });
+            try out.print("wrote {s} from Unicode {s}\n", .{ width_out_path, g.version });
         },
     }
     return if (result.succeeded()) 0 else 1;
@@ -267,23 +294,35 @@ const real_data = @import("real_data.zig");
 
 fn realTexts() Texts {
     const in = real_data.inputs;
-    return .{ in.unicode_data, in.derived_core_properties, in.prop_list, in.special_casing, in.case_folding };
+    return .{ in.unicode_data, in.derived_core_properties, in.prop_list, in.special_casing, in.case_folding, in.east_asian_width };
 }
 
 /// The table the vendored input generates.
 fn generatedTable(arena: std.mem.Allocator) ![]const u8 {
-    const r = try execute(arena, .write, real_data.sums, realTexts(), null);
+    const r = try execute(arena, .write, real_data.sums, realTexts(), .{});
     try std.testing.expect(r == .generated);
     return r.generated.source;
+}
+
+/// The width table the vendored input generates.
+fn generatedWidthTable(arena: std.mem.Allocator) ![]const u8 {
+    const r = try execute(arena, .write, real_data.sums, realTexts(), .{});
+    try std.testing.expect(r == .generated);
+    return r.generated.width_source;
+}
+
+/// Both tables, as the repository holds them when they are in step with the input.
+fn generatedExisting(arena: std.mem.Allocator) !Existing {
+    return .{ .tables = try generatedTable(arena), .width_tables = try generatedWidthTable(arena) };
 }
 
 test "execute: a comparison accepts the table the input generates" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const table = try generatedTable(arena);
+    const have = try generatedExisting(arena);
 
-    const r = try execute(arena, .check, real_data.sums, realTexts(), table);
+    const r = try execute(arena, .check, real_data.sums, realTexts(), have);
     try std.testing.expect(r == .matches);
     try std.testing.expectEqualStrings("18.0.0", r.matches);
     try std.testing.expect(r.succeeded());
@@ -293,34 +332,63 @@ test "execute: a comparison rejects a table that differs anywhere" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const table = try generatedTable(arena);
-    try std.testing.expect(table.len > 1000);
+    const have = try generatedExisting(arena);
+    const names = [_][]const u8{ out_path, width_out_path };
+    const tables = [_][]const u8{ have.tables.?, have.width_tables.? };
+    try std.testing.expect(tables[0].len > 1000);
+    try std.testing.expect(tables[1].len > 1000);
 
-    // 先頭、前半の最後、後半の最初、最後の1バイトを書き換える。比較が一部だけを見ても通らない。
-    const positions = [_]usize{ 0, table.len / 2 - 1, table.len / 2, table.len - 1 };
-    for (positions) |at| {
-        const copy = try arena.dupe(u8, table);
-        copy[at] ^= 1;
-        const r = try execute(arena, .check, real_data.sums, realTexts(), copy);
-        errdefer std.debug.print("byte {d}\n", .{at});
-        try std.testing.expect(r == .table_differs);
-        try std.testing.expect(!r.succeeded());
+    // どちらの表も、他方が正しくても、1つ違えば不一致になる。違った表の名前が payload に入る。
+    for (tables, names, 0..) |table, name, which| {
+        const other = Existing{ .tables = have.tables, .width_tables = have.width_tables };
+        // 先頭、前半の最後、後半の最初、最後の1バイトを書き換える。比較が一部だけを見ても通らない。
+        const positions = [_]usize{ 0, table.len / 2 - 1, table.len / 2, table.len - 1 };
+        for (positions) |at| {
+            const copy = try arena.dupe(u8, table);
+            copy[at] ^= 1;
+            var e = other;
+            if (which == 0) e.tables = copy else e.width_tables = copy;
+            const r = try execute(arena, .check, real_data.sums, realTexts(), e);
+            errdefer std.debug.print("{s} byte {d}\n", .{ name, at });
+            try std.testing.expect(r == .table_differs);
+            try std.testing.expectEqualStrings(name, r.table_differs);
+            try std.testing.expect(!r.succeeded());
+        }
+        // 短くなった表と、長くなった表と、空の表。
+        const variants = [_][]const u8{
+            table[0 .. table.len - 1],
+            try std.mem.concat(arena, u8, &.{ table, "\n" }),
+            "",
+        };
+        for (variants) |v| {
+            var e = other;
+            if (which == 0) e.tables = v else e.width_tables = v;
+            const r = try execute(arena, .check, real_data.sums, realTexts(), e);
+            try std.testing.expect(r == .table_differs);
+            try std.testing.expectEqualStrings(name, r.table_differs);
+        }
     }
-    // 短くなった表と、長くなった表。
-    const shorter = try execute(arena, .check, real_data.sums, realTexts(), table[0 .. table.len - 1]);
-    try std.testing.expect(shorter == .table_differs);
-    const longer = try execute(arena, .check, real_data.sums, realTexts(), try std.mem.concat(arena, u8, &.{ table, "\n" }));
-    try std.testing.expect(longer == .table_differs);
-    const empty = try execute(arena, .check, real_data.sums, realTexts(), "");
-    try std.testing.expect(empty == .table_differs);
 }
 
 test "execute: a comparison finds no table" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const r = try execute(arena_state.allocator(), .check, real_data.sums, realTexts(), null);
+    const arena = arena_state.allocator();
+    const r = try execute(arena, .check, real_data.sums, realTexts(), .{});
     try std.testing.expect(r == .table_missing);
+    try std.testing.expectEqualStrings(out_path, r.table_missing);
     try std.testing.expect(!r.succeeded());
+
+    // 幅の表だけが無い。
+    const only_tables = Existing{ .tables = try generatedTable(arena) };
+    const w = try execute(arena, .check, real_data.sums, realTexts(), only_tables);
+    try std.testing.expect(w == .table_missing);
+    try std.testing.expectEqualStrings(width_out_path, w.table_missing);
+    // 属性の表だけが無い。
+    const only_width = Existing{ .width_tables = try generatedWidthTable(arena) };
+    const t = try execute(arena, .check, real_data.sums, realTexts(), only_width);
+    try std.testing.expect(t == .table_missing);
+    try std.testing.expectEqualStrings(out_path, t.table_missing);
 }
 
 test "execute: a write returns the source whatever the table holds" {
@@ -328,11 +396,13 @@ test "execute: a write returns the source whatever the table holds" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const table = try generatedTable(arena);
+    const width_table = try generatedWidthTable(arena);
 
-    const r = try execute(arena, .write, real_data.sums, realTexts(), "not the table");
+    const r = try execute(arena, .write, real_data.sums, realTexts(), .{ .tables = "not the table", .width_tables = "nor this" });
     try std.testing.expect(r.succeeded());
     try std.testing.expect(r == .generated);
     try std.testing.expectEqualStrings(table, r.generated.source);
+    try std.testing.expectEqualStrings(width_table, r.generated.width_source);
     try std.testing.expectEqualStrings("18.0.0", r.generated.version);
 }
 
@@ -340,7 +410,7 @@ test "execute: an input that differs from its hash stops both modes" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const table = try generatedTable(arena);
+    const have = try generatedExisting(arena);
 
     for (input_names, 0..) |name, i| {
         var texts = realTexts();
@@ -350,7 +420,7 @@ test "execute: an input that differs from its hash stops both modes" {
         texts[i] = copy;
         errdefer std.debug.print("{s}\n", .{name});
         for ([_]Mode{ .check, .write }) |mode| {
-            const r = try execute(arena, mode, real_data.sums, texts, table);
+            const r = try execute(arena, mode, real_data.sums, texts, have);
             try std.testing.expect(r == .sum_mismatch);
             try std.testing.expectEqualStrings(name, r.sum_mismatch);
             try std.testing.expect(!r.succeeded());
@@ -362,18 +432,18 @@ test "execute: a hash that does not match the input stops, and so does a missing
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const table = try generatedTable(arena);
+    const have = try generatedExisting(arena);
 
     // 記録の側を変える。先頭の1桁を書き換えた行は、入力と合わなくなる。
     const bad = try arena.dupe(u8, real_data.sums);
     bad[0] = if (bad[0] == '0') '1' else '0';
-    const r = try execute(arena, .check, bad, realTexts(), table);
+    const r = try execute(arena, .check, bad, realTexts(), have);
     try std.testing.expect(r == .sum_mismatch);
     try std.testing.expectEqualStrings(input_names[0], r.sum_mismatch);
 
     // 一覧に載っていないファイル。先頭の行を落とす。
     const rest = real_data.sums[std.mem.indexOfScalar(u8, real_data.sums, '\n').? + 1 ..];
-    const m = try execute(arena, .write, rest, realTexts(), null);
+    const m = try execute(arena, .write, rest, realTexts(), .{});
     try std.testing.expect(m == .sum_missing);
     try std.testing.expectEqualStrings(input_names[0], m.sum_missing);
     try std.testing.expect(!m.succeeded());
@@ -393,23 +463,22 @@ test "execute: an input that is not the Unicode data is reported" {
         std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
         try sums.print(arena, "{x}  {s}\n", .{ &digest, name });
     }
-    const r = try execute(arena, .check, sums.items, texts, "x");
+    const r = try execute(arena, .check, sums.items, texts, .{ .tables = "x", .width_tables = "x" });
     try std.testing.expect(r == .unreadable);
     try std.testing.expect(!r.succeeded());
 }
 
-/// Lays out a repository root in `tmp`: the vendored inputs and, if given, the table.
-fn layOut(tmp: *std.testing.TmpDir, texts: Texts, table: ?[]const u8) !void {
+/// Lays out a repository root in `tmp`: the vendored inputs and, if given, the tables.
+fn layOut(tmp: *std.testing.TmpDir, texts: Texts, existing: Existing) !void {
     const io = std.testing.io;
     try tmp.dir.createDirPath(io, ucd_dir);
     var dir = try tmp.dir.openDir(io, ucd_dir, .{});
     defer dir.close(io);
     try dir.writeFile(io, .{ .sub_path = sums_name, .data = real_data.sums });
     for (input_names, texts) |name, text| try dir.writeFile(io, .{ .sub_path = name, .data = text });
-    if (table) |t| {
-        try tmp.dir.createDirPath(io, "src/unicode");
-        try tmp.dir.writeFile(io, .{ .sub_path = out_path, .data = t });
-    }
+    if (existing.tables != null or existing.width_tables != null) try tmp.dir.createDirPath(io, "src/unicode");
+    if (existing.tables) |t| try tmp.dir.writeFile(io, .{ .sub_path = out_path, .data = t });
+    if (existing.width_tables) |t| try tmp.dir.writeFile(io, .{ .sub_path = width_out_path, .data = t });
 }
 
 /// Runs the whole flow in `tmp`, and expects `status` and a fragment of the message.
@@ -431,21 +500,28 @@ test "run: a comparison exits 0 for the table the input generates and 1 for any 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const table = try generatedTable(arena);
+    const have = try generatedExisting(arena);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try layOut(&tmp, realTexts(), table);
+    try layOut(&tmp, realTexts(), have);
     // 引数なしと --check は、どちらも比較である。
     try expectRun(arena, &tmp, &.{}, 0, "matches Unicode 18.0.0");
     try expectRun(arena, &tmp, &.{"--check"}, 0, "matches Unicode 18.0.0");
 
-    // 末尾の1バイトを変えた表。比較の失敗は終了コード 1 になる。
-    const broken = try arena.dupe(u8, table);
+    // 末尾の1バイトを変えた表。比較の失敗は終了コード 1 になる。違った表の名前が出る。
+    const broken = try arena.dupe(u8, have.tables.?);
     broken[broken.len - 1] ^= 1;
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = out_path, .data = broken });
-    try expectRun(arena, &tmp, &.{}, 1, "is not what");
+    try expectRun(arena, &tmp, &.{}, 1, "src/unicode/tables.zig is not what");
     try expectRun(arena, &tmp, &.{"--check"}, 1, "generate-unicode");
+
+    // 幅の表だけが違う。属性の表が正しくても、比較は通らない。
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = out_path, .data = have.tables.? });
+    const broken_width = try arena.dupe(u8, have.width_tables.?);
+    broken_width[broken_width.len - 1] ^= 1;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = width_out_path, .data = broken_width });
+    try expectRun(arena, &tmp, &.{}, 1, "src/unicode/width_tables.zig is not what");
 }
 
 test "run: a comparison exits 1 when there is no table" {
@@ -455,29 +531,41 @@ test "run: a comparison exits 1 when there is no table" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try layOut(&tmp, realTexts(), null);
+    try layOut(&tmp, realTexts(), .{});
     try expectRun(arena, &tmp, &.{}, 1, "cannot read src/unicode/tables.zig");
+
+    // 属性の表はあり、幅の表だけが無い。
+    const have = try generatedExisting(arena);
+    try tmp.dir.createDirPath(std.testing.io, "src/unicode");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = out_path, .data = have.tables.? });
+    try expectRun(arena, &tmp, &.{}, 1, "cannot read src/unicode/width_tables.zig");
 }
 
 test "run: --write writes the table, replaces a broken one, and the next comparison agrees" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const table = try generatedTable(arena);
+    const have = try generatedExisting(arena);
     const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try layOut(&tmp, realTexts(), null);
+    try layOut(&tmp, realTexts(), .{});
     try expectRun(arena, &tmp, &.{"--write"}, 0, "wrote src/unicode/tables.zig from Unicode 18.0.0");
+    try expectRun(arena, &tmp, &.{"--write"}, 0, "wrote src/unicode/width_tables.zig from Unicode 18.0.0");
     const written = try tmp.dir.readFileAlloc(io, out_path, arena, .unlimited);
-    try std.testing.expectEqualStrings(table, written);
+    try std.testing.expectEqualStrings(have.tables.?, written);
+    const written_width = try tmp.dir.readFileAlloc(io, width_out_path, arena, .unlimited);
+    try std.testing.expectEqualStrings(have.width_tables.?, written_width);
     try expectRun(arena, &tmp, &.{}, 0, "matches");
 
     try tmp.dir.writeFile(io, .{ .sub_path = out_path, .data = "not the table" });
+    try tmp.dir.writeFile(io, .{ .sub_path = width_out_path, .data = "not the table" });
     try expectRun(arena, &tmp, &.{"--write"}, 0, "wrote");
     const again = try tmp.dir.readFileAlloc(io, out_path, arena, .unlimited);
-    try std.testing.expectEqualStrings(table, again);
+    try std.testing.expectEqualStrings(have.tables.?, again);
+    const again_width = try tmp.dir.readFileAlloc(io, width_out_path, arena, .unlimited);
+    try std.testing.expectEqualStrings(have.width_tables.?, again_width);
 }
 
 test "run: an input that differs from its hash exits 1 and leaves the table alone" {
@@ -493,12 +581,14 @@ test "run: an input that differs from its hash exits 1 and leaves the table alon
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try layOut(&tmp, texts, "old table");
+    try layOut(&tmp, texts, .{ .tables = "old table", .width_tables = "old width table" });
     try expectRun(arena, &tmp, &.{}, 1, "PropList.txt differs from the hash");
     try expectRun(arena, &tmp, &.{"--write"}, 1, "PropList.txt differs from the hash");
     // 書き込みも止まるので、表はそのままである。
     const kept = try tmp.dir.readFileAlloc(io, out_path, arena, .unlimited);
     try std.testing.expectEqualStrings("old table", kept);
+    const kept_width = try tmp.dir.readFileAlloc(io, width_out_path, arena, .unlimited);
+    try std.testing.expectEqualStrings("old width table", kept_width);
 }
 
 test "run: a missing input directory and an unknown argument exit with their own status" {
@@ -557,7 +647,7 @@ test "run: a SHA256SUMS that lacks a line for an input exits 1 and names the fil
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try layOut(&tmp, realTexts(), null);
+    try layOut(&tmp, realTexts(), .{});
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ucd_dir ++ "/" ++ sums_name, .data = kept.items });
     try expectRun(arena, &tmp, &.{}, 1, "does not list PropList.txt");
     try expectRun(arena, &tmp, &.{"--write"}, 1, "does not list PropList.txt");
@@ -567,14 +657,19 @@ test "run: --write leaves nothing of an older table that was longer" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const table = try generatedTable(arena);
+    const have = try generatedExisting(arena);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try layOut(&tmp, realTexts(), try std.mem.concat(arena, u8, &.{ table, "tail" }));
+    try layOut(&tmp, realTexts(), .{
+        .tables = try std.mem.concat(arena, u8, &.{ have.tables.?, "tail" }),
+        .width_tables = try std.mem.concat(arena, u8, &.{ have.width_tables.?, "tail" }),
+    });
     try expectRun(arena, &tmp, &.{"--write"}, 0, "wrote");
     const written = try tmp.dir.readFileAlloc(std.testing.io, out_path, arena, .unlimited);
-    try std.testing.expectEqualStrings(table, written);
+    try std.testing.expectEqualStrings(have.tables.?, written);
+    const written_width = try tmp.dir.readFileAlloc(std.testing.io, width_out_path, arena, .unlimited);
+    try std.testing.expectEqualStrings(have.width_tables.?, written_width);
 }
 
 test {

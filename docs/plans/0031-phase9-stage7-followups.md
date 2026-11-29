@@ -304,5 +304,7 @@ CI に macOS のランナーを足す案もある。`ci.yml` か `full.yml` の�
 | スライス | 状態 | PR |
 | --- | --- | --- |
 | この計画書 | 合意済み(2026-11-29。決定10点) | - |
+| 9s(1つ目) | `build.zig.zon` の版を `1.3.0-dev` に進めた。版を読む箇所は `build.zig.zon` の1か所で、`build.zig` が埋め込み、実行ファイルと WASM に渡る | - |
+| 9s(2つ目) | `current_stage` を 9 に上げる(別の PR) | - |
 | 9c-1 端末の高さ | `Terminal` に `rows`(`?usize`)を足した。POSIX は `winsize` の `row`、Windows は窓の高さ(`window_bottom - window_top + 1`)で、取れないときと 0 のときは null。確かめたこと: Linux の疑似端末で高さの取得と大きさの変更への追従、`OsTerminal` を通した値の到達、Windows の式の単体テスト、他の OS 向けのコンパイル、ミューテーション。残っていること: Windows と macOS の実機での値(層2 と 9y)、問い合わせの費用の測定(9c-2) | [suchi/sucheme-zig#343](https://github.com/suchi/sucheme-zig/pull/343) |
-| 上記以外の 9s から 9z | 未着手 | - |
+| 9a から 9z(9s と 9c-1 を除く) | 未着手 | - |
