@@ -980,6 +980,12 @@ test "a text taller than the screen: only the window around the cursor is drawn,
     try testing.expectEqual(@as(usize, 0), st.top);
     try expectTranscript(&screen, 0, &ref, 0, 4);
     try expectCursor(&screen, 0, 0, 2);
+    // 窓の途中にカーソルがあり、窓の下にも行が続くとき、カーソルは、書いた最後の行から戻る。
+    view.cursor = 4; // 行 2
+    st = try renderOn(&screen, view, st);
+    try testing.expectEqual(@as(usize, 0), st.top);
+    try expectTranscript(&screen, 0, &ref, 0, 4);
+    try expectCursor(&screen, 0, 2, 4);
     // 確定の最後の描画は、全体を一度だけ描く(カーソルは末尾にある)。
     view.rows = null;
     view.cursor = eight_lines.len;
@@ -1098,6 +1104,22 @@ test "random texts and heights: a windowed redraw leaves the window and no dupli
         try expectTranscript(&screen, prefill, &ref, 0, screen_rows);
         try expectCursor(&screen, prefill, ref.row, ref.col);
     }
+}
+
+test "a windowed redraw of a text at the REPL's size limit writes only the window" {
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    const text = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(text);
+    for (text, 0..) |*b, i| b.* = if (i % 80 == 79) '\n' else 'x';
+    var st: State = .{};
+    for (0..2) |_| {
+        aw.clearRetainingCapacity();
+        st = try render(&aw.writer, .{ .prompt = "> ", .continuation = "... ", .text = text, .cursor = text.len, .cols = 100, .rows = 24 }, st);
+    }
+    // 24 行(1行は 4 桁のプロンプトと 79 文字)と、カーソルの移動だけである。
+    try testing.expect(aw.written().len < 24 * 100);
+    try testing.expectEqual(@as(usize, 23), st.cursor_row);
 }
 
 test "a text at the REPL's size limit is drawn in one pass per redraw" {
