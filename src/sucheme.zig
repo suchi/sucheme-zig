@@ -521,6 +521,10 @@ pub const Interpreter = struct {
     /// 一覧である。名前の文字列はシンボル表の記憶域を指し、次の評価までの間だけ有効である
     /// (評価の中の GC が、使われなくなった名前を解放しうる)。`(sucheme core)` を直接
     /// 見る入口(`initCore`)では、`%` で始まる内部の名前は含めない(`Global.boundNames`)。
+    /// 除くのは、`Core` を最初から見ている最上位の、取り込み前の名前だけである。`(import
+    /// (only (sucheme core) %make-promise))` のように、利用者が明示して取り込んだ名前は、
+    /// 自分で定義した `%own` と同じく、束縛として一覧に出る。
+    /// 呼び出し側は、補完の直前に取得し、評価をはさんで保持しない。
     pub fn boundNames(self: *const Interpreter, alloc: std.mem.Allocator, prefix: []const u8) error{OutOfMemory}![]const []const u8 {
         var list: std.ArrayList([]const u8) = .empty;
         errdefer list.deinit(alloc);
@@ -1283,6 +1287,10 @@ test "boundNames of the standard environment lists exactly the bound names, sort
         const none = try interp.boundNames(std.testing.allocator, "zebra-mine-");
         defer std.testing.allocator.free(none);
         try std.testing.expectEqual(0, none.len);
+        // 接頭辞は先頭の一致である。語の途中の一致(`zebra-mine` の `mine`)は拾わない。
+        const inner = try interp.boundNames(std.testing.allocator, "mine");
+        defer std.testing.allocator.free(inner);
+        try std.testing.expectEqual(0, inner.len);
 
         // 列挙は、セルもシンボルも作らない。
         try std.testing.expectEqual(cells, interp.ctx.heap.countOf(value.Cell));
@@ -1308,6 +1316,36 @@ test "boundNames does not make the cells of the primitives, and leaves out the i
     try std.testing.expectEqual(used, interp.ctx.heap.symbols.charged);
     // 列挙のあとも、プリミティブは初めて引かれるまでセルを持たない。
     try std.testing.expectEqual(0, cells);
+    // 利用者が明示して取り込んだ `%` の名前は、自分の束縛なので出る。
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try interp.evalPrint(arena.allocator(), "(import (only (sucheme core) %make-promise))", &w);
+    const after = try interp.boundNames(std.testing.allocator, "%");
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqual(1, after.len);
+    try std.testing.expectEqualStrings("%make-promise", after[0]);
+}
+
+test "boundNames gives back what it took when an allocation fails" {
+    var interp: Interpreter = undefined;
+    try interp.initCore(std.testing.allocator, .{});
+    defer interp.deinit();
+    // 失敗の位置を進める。確保が失敗する間は OutOfMemory で、漏れない(テストの
+    // アロケータが検出する)。失敗しなくなったら、結果は正しい。
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
+        const names = interp.boundNames(failing.allocator(), "c") catch |e| {
+            try std.testing.expectEqual(error.OutOfMemory, e);
+            continue;
+        };
+        defer failing.allocator().free(names);
+        try expectListed(names, "car");
+        try std.testing.expect(fail_index > 0);
+        break;
+    }
 }
 
 test "boundNames of a bare top level is empty until something is imported" {
