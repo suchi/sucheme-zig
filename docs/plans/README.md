@@ -35,6 +35,7 @@
 | [0029-heap-limit-slow-exhaustion.md](0029-heap-limit-slow-exhaustion.md) | ヒープの上限に届くまでが遅い件の調査: 再測定、回収の時間の内訳、仮説、修正案の選択肢 |
 
 | [0030-phase8-web-ui.md](0030-phase8-web-ui.md) | 段階8(Web UI の本格化)の全体の計画: スライス、見積り、配置先の比較、合意を求める点 |
+| [0031-phase9-stage7-followups.md](0031-phase9-stage7-followups.md) | 段階9(段階7の後続の作業)の計画の下書き: 7項目のスライス、範囲の線の案、決定の案、実機の確認の案 |
 
 段階ごとの実装計画は、その段階の実装を始める前に手順2(Opus)で作成し、`NNNN-phaseN-title.md` として追加する。計画書のない段階の実装は始めない。
 
