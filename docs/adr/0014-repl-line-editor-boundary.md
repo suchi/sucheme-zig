@@ -6,6 +6,8 @@
 > 2026-10-15 追記: 決定の意図は変えない。決定の第1項の `LineReader` の union は、段階1から段階2の実装では置いていない。スライス 1l の計画([0010](../plans/0010-slices-1k-1l-primitives-and-repl-continuation.md) の合意を求める点の7)で、変種が1つだけの union は使われない構造になるので作らないと合意した。いま境界として保っているのは第2項の完結判定の共有である。リーダが不足を表す `Incomplete` を返し、`sucheme.isIncomplete`(定義は `reader.isIncomplete`)が入力の完結を判定し、REPL(`src/main.zig` の `repl`)は `*std.Io.Reader` から行を読んで、この関数が偽になるまで継続行として保留に足す。union は、`rich` を入れる段階7で作る。それまでの `dumb` に当たるものは、`repl` が `*std.Io.Reader` を直接読む形である。
 >
 > 2026-11-12 追記: 決定の意図は変えない。見直し条件にあった実装方式の判断は、Zig で自前に作ると決まり、最小の核から先に組み込む順序とともに [ADR-0049](0049-line-editor-in-zig-minimal-core-first.md) に記録した。
+>
+> 2026-11-29 追記: 決定の意図は変えない。完結の判定はリーダに委ねたままで、別の字句解析器は持たない。変えたのは、判定を呼ぶ形である。継続行の判定を、保留の全体を毎回先頭から読む `isIncomplete` から、止まった所(開いている枠、ラベルの表、畳み込みの状態)を持ち、追記された分だけを読む `Incremental`(`src/reader.zig`。`sucheme.IncrementalCheck`)に替えた(スライス 9f-2)。`Incremental.check` は `isIncomplete` と同じ判定を返し、REPL の保留と `rich` の `Enter` が同じ値を使う。`isIncomplete` は残り、判定表と乱数のテストが、`Incremental` との一致を照合する基準になる。前回の入力の先頭が今回と合わないとき(`rich` が途中を書き換えたとき)は、先頭から読み直す。
 
 ## 背景
 

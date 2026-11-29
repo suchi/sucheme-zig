@@ -29,6 +29,11 @@ const positions_mod = @import("positions.zig");
 /// REPL の継続行の判定である(ADR-0014)。定義は `reader.isIncomplete` にある。
 pub const isIncomplete = reader.isIncomplete;
 
+/// `isIncomplete` for a text that grows line by line; it reads only what was added.
+///
+/// 定義は `reader.Incremental` にある。判定は `isIncomplete` と同じである。
+pub const IncrementalCheck = reader.Incremental;
+
 const expand = @import("syntax/expand.zig");
 const library = @import("syntax/library.zig");
 /// Opens the files of libraries.
