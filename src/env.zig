@@ -19,7 +19,8 @@
 //! インタプリタを作ることすらできなくなるからである。
 
 const std = @import("std");
-const SymbolId = @import("symbol.zig").SymbolId;
+const symbol_mod = @import("symbol.zig");
+const SymbolId = symbol_mod.SymbolId;
 const value_mod = @import("value.zig");
 const Value = value_mod.Value;
 const Cell = value_mod.Cell;
@@ -227,6 +228,47 @@ pub const Global = struct {
             .local => unreachable,
         };
         return if (self.base) |core| core.contains(id) else false;
+    }
+
+    /// Appends to `out` the names, starting with `prefix`, that are bound at the
+    /// top level (`isBound`), sorted by their bytes.
+    ///
+    /// 補完の候補を集める。キーだけを見て、`Core.get` を呼ばない。プリミティブのセルを
+    /// 作ると、ヒープの確保と上限の計上が起きるからである。名前は `symbols` の記憶域を
+    /// 指し、次の GC のスイープまで有効である。確保は `alloc` が行い、ヒープには数えない。
+    /// 失敗したとき、`out` には途中までの名前が残ることがある。
+    ///
+    /// Why: 表は反復の順が不定なので、並べ替える。補完の一覧が実行のたびに変わらないよう、
+    /// 辞書順(バイト順)にする。`base` の `%` で始まる名前は、利用者に見せない内部の名前
+    /// である(標準環境では `base` が無く、ライブラリが輸出しないので現れない)。表に同じ
+    /// 名前があれば表が先に引かれるので、`base` の方は見ない(`isBound` と同じ順)。
+    pub fn boundNames(self: *const Global, alloc: std.mem.Allocator, symbols: *const symbol_mod.Table, prefix: []const u8, out: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+        const start = out.items.len;
+        var own = self.bindings.iterator();
+        while (own.next()) |entry| {
+            const bound = switch (entry.value_ptr.denotation) {
+                .special, .macro, .auxiliary => true,
+                .global => |cell| cell.value.kind() != .uninitialized,
+                .local => unreachable,
+            };
+            if (!bound) continue;
+            const name = symbols.nameOf(entry.key_ptr.*);
+            if (std.mem.startsWith(u8, name, prefix)) try out.append(alloc, name);
+        }
+        if (self.base) |core| {
+            var it = core.entries.keyIterator();
+            while (it.next()) |id| {
+                if (self.bindings.contains(id.*)) continue;
+                const name = symbols.nameOf(id.*);
+                if (name.len > 0 and name[0] == '%') continue;
+                if (std.mem.startsWith(u8, name, prefix)) try out.append(alloc, name);
+            }
+        }
+        std.mem.sort([]const u8, out.items[start..], {}, nameLessThan);
+    }
+
+    fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
+        return std.mem.lessThan(u8, a, b);
     }
 
     /// What `id` means at the top level.
@@ -454,6 +496,80 @@ test "a define or a set! of an imported variable shadows it with a new cell that
     try std.testing.expect(assigned != imported_y);
     try std.testing.expectEqual(&probe, assigned.value.asPrimitive().?);
     try std.testing.expectEqual(assigned, try f.define(y));
+}
+
+fn namesOf(f: *Fixture, prefix: []const u8, out: *std.ArrayList([]const u8)) !void {
+    out.clearRetainingCapacity();
+    try f.global.boundNames(std.testing.allocator, &f.heap.symbols, prefix, out);
+}
+
+test "boundNames lists the bound names with the prefix, sorted, and makes no cell" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const car = try f.heap.intern("car");
+    const cdr = try f.heap.intern("cdr");
+    const cons = try f.heap.intern("cons");
+    const iff = try f.heap.intern("if");
+    const hidden = try f.heap.intern("%secret");
+    try f.core.addPrimitive(a, cdr, &probe);
+    try f.core.addPrimitive(a, car, &probe);
+    try f.core.addPrimitive(a, cons, &probe);
+    try f.core.addPrimitive(a, hidden, &probe);
+    try f.core.addSyntax(a, iff, .{ .special = .@"if" });
+    var out: std.ArrayList([]const u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    try namesOf(&f, "c", &out);
+    try std.testing.expectEqual(3, out.items.len);
+    try std.testing.expectEqualStrings("car", out.items[0]);
+    try std.testing.expectEqualStrings("cdr", out.items[1]);
+    try std.testing.expectEqualStrings("cons", out.items[2]);
+    // 空の接頭辞は全部、`%` の内部の名前は除く。接頭辞は先頭の一致だけを見る。
+    try namesOf(&f, "", &out);
+    try std.testing.expectEqual(4, out.items.len);
+    try std.testing.expectEqualStrings("if", out.items[3]);
+    try namesOf(&f, "ar", &out);
+    try std.testing.expectEqual(0, out.items.len);
+    try namesOf(&f, "carx", &out);
+    try std.testing.expectEqual(0, out.items.len);
+    // 列挙はセルを作らず、プリミティブは最初に引かれるまで作られないままである。
+    try std.testing.expectEqual(0, f.heap.count);
+    try std.testing.expect(f.core.entries.get(car).? == .primitive);
+}
+
+test "boundNames counts what isBound counts, and the table before the base" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const kw = try f.heap.intern("kw");
+    const unbound = try f.heap.intern("unbound");
+    const plain = try f.heap.intern("plain");
+    try f.core.addSyntax(a, kw, .{ .special = .@"if" });
+    try f.core.addPrimitive(a, plain, &probe);
+    // 未束縛のセルは数えない。
+    _ = try f.resolve(unbound);
+    // 構文の名前への define は、未束縛のセルで遮蔽するので、数えない(`isBound` と同じ)。
+    _ = try f.define(kw);
+    // 表の方が先に引かれる。同じ名前は1回だけ出る。
+    _ = try f.resolve(plain);
+    // 利用者が定義した `%` で始まる名前は、内部の名前ではない。
+    const own = try f.heap.intern("%own");
+    (try f.define(own)).value = .fromFixnum(1);
+    var out: std.ArrayList([]const u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try namesOf(&f, "", &out);
+    try std.testing.expectEqual(2, out.items.len);
+    try std.testing.expectEqualStrings("%own", out.items[0]);
+    try std.testing.expectEqualStrings("plain", out.items[1]);
+    // 空の最上位(`base` が無い)は、表だけを見る。
+    var empty: Global = .{};
+    var none: std.ArrayList([]const u8) = .empty;
+    defer none.deinit(std.testing.allocator);
+    try empty.boundNames(std.testing.allocator, &f.heap.symbols, "", &none);
+    try std.testing.expectEqual(0, none.items.len);
 }
 
 test "a special form's name is bound, cannot be assigned, and a define shadows it with an unbound cell" {
