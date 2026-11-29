@@ -1,7 +1,7 @@
 //! Parses the Unicode Character Database files into per-code-point arrays.
 //!
 //! 入力は UnicodeData.txt、DerivedCoreProperties.txt、PropList.txt、SpecialCasing.txt、
-//! CaseFolding.txt の5つである。ここは文字列を受け取って配列に直すだけで、ファイルも
+//! CaseFolding.txt、EastAsianWidth.txt の6つである。ここは文字列を受け取って配列に直すだけで、ファイルも
 //! 出力も扱わない。入力は外部から取り込んだデータなので、形が想定と違えば黙って
 //! 読み飛ばさず、誤りで止める。
 
@@ -42,6 +42,7 @@ pub const Error = error{
     BadMappingLength,
     DuplicateMapping,
     SpecialCasingDisagrees,
+    UnknownWidthClass,
 } || std.mem.Allocator.Error;
 
 pub const Inputs = struct {
@@ -50,6 +51,7 @@ pub const Inputs = struct {
     prop_list: []const u8,
     special_casing: []const u8,
     case_folding: []const u8,
+    east_asian_width: []const u8,
 };
 
 pub const Data = struct {
@@ -66,15 +68,19 @@ pub const Data = struct {
     full_upper: []const FullMapping,
     full_lower: []const FullMapping,
     full_fold: []const FullMapping,
+    /// 端末での表示の幅。値は 0、1、2 のいずれか。East_Asian_Width が W か F なら 2、
+    /// 一般カテゴリが Mn、Me、Cf なら 0、それ以外は 1(曖昧(A)も 1)。
+    width: []u8,
 };
 
-/// Parses all five files. The result lives as long as `gpa`'s allocations do.
+/// Parses all six files. The result lives as long as `gpa`'s allocations do.
 pub fn parseAll(gpa: std.mem.Allocator, in: Inputs) Error!Data {
     const version = try parseVersion(in.derived_core_properties, "DerivedCoreProperties");
     for ([_]struct { []const u8, []const u8 }{
         .{ in.prop_list, "PropList" },
         .{ in.special_casing, "SpecialCasing" },
         .{ in.case_folding, "CaseFolding" },
+        .{ in.east_asian_width, "EastAsianWidth" },
     }) |f| {
         const v = try parseVersion(f[0], f[1]);
         if (!std.mem.eql(u8, v, version)) return error.VersionMismatch;
@@ -100,6 +106,8 @@ pub fn parseAll(gpa: std.mem.Allocator, in: Inputs) Error!Data {
     });
     const full_fold = try parseCaseFolding(gpa, in.case_folding, fold);
     const special = try parseSpecialCasing(gpa, in.special_casing, upper, lower);
+    const width = try gpa.alloc(u8, code_point_count);
+    try parseWidth(in.unicode_data, in.east_asian_width, width);
 
     return .{
         .version = version,
@@ -111,6 +119,7 @@ pub fn parseAll(gpa: std.mem.Allocator, in: Inputs) Error!Data {
         .full_upper = special.upper,
         .full_lower = special.lower,
         .full_fold = full_fold,
+        .width = width,
     };
 }
 
@@ -305,6 +314,54 @@ fn parseProperties(text: []const u8, flags: []u16, wanted: []const Wanted) Error
         }
     }
     for (wanted, 0..) |_, k| if (!seen[k]) return error.PropertyNotFound;
+}
+
+/// East_Asian_Width の値の全6種。これ以外が来たら入力が想定と違うので止める。
+const east_asian_widths = [_][]const u8{ "A", "F", "H", "N", "Na", "W" };
+
+/// 表示の幅(0、1、2)。East_Asian_Width が W か F の符号位置を2、一般カテゴリが Mn、Me、Cf の
+/// ものを0、それ以外を1にする。
+///
+/// 両方に当たる符号位置(U+302A から U+302D、U+3099、U+309A、U+16FE4。結合文字や充填文字で、
+/// East_Asian_Width が W)は0にする。端末はこれらを前の文字に重ねて描く。W の行を先に読み、
+/// そのあとで一般カテゴリの0を上書きするので、順序がこの規則を決める。
+fn parseWidth(unicode_data: []const u8, east_asian_width: []const u8, width: []u8) Error!void {
+    @memset(width, 1);
+
+    var lines = std.mem.splitScalar(u8, east_asian_width, '\n');
+    while (lines.next()) |raw| {
+        const line = content(raw);
+        if (line.len == 0) continue;
+        var it = std.mem.splitScalar(u8, line, ';');
+        const range_text = it.next() orelse return error.MalformedLine;
+        const class = std.mem.trim(u8, it.next() orelse return error.MalformedLine, " \t");
+        if (!inCategories(&east_asian_widths, class)) return error.UnknownWidthClass;
+        if (!std.mem.eql(u8, class, "W") and !std.mem.eql(u8, class, "F")) continue;
+        const r = try parseRange(range_text);
+        @memset(width[r.lo .. @as(usize, r.hi) + 1], 2);
+    }
+
+    // 範囲の行(First と Last)は、間の符号位置の全部に一般カテゴリを広げる。
+    var first: ?u21 = null;
+    lines = std.mem.splitScalar(u8, unicode_data, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0) continue;
+        var it = std.mem.splitScalar(u8, line, ';');
+        const cp = try parseCodePoint(it.next() orelse return error.MalformedLine);
+        const name = it.next() orelse return error.MalformedLine;
+        const gc = it.next() orelse return error.MalformedLine;
+        var lo = cp;
+        if (std.mem.endsWith(u8, name, ", First>")) {
+            first = cp;
+            continue;
+        }
+        if (std.mem.endsWith(u8, name, ", Last>")) lo = first orelse return error.UnpairedRange;
+        first = null;
+        if (std.mem.eql(u8, gc, "Mn") or std.mem.eql(u8, gc, "Me") or std.mem.eql(u8, gc, "Cf")) {
+            @memset(width[lo .. @as(usize, cp) + 1], 0);
+        }
+    }
 }
 
 fn lessThan(_: void, a: FullMapping, b: FullMapping) bool {
@@ -707,5 +764,105 @@ test "parseSpecialCasing rejects a single-character mapping that differs from th
     try std.testing.expectError(
         error.SpecialCasingDisagrees,
         parseSpecialCasing(gpa, "0041; 0062; 0041; 0041; # x\n", upper, lower),
+    );
+}
+
+/// A fresh width array for the tests of `parseWidth`.
+fn widthArray(gpa: std.mem.Allocator) ![]u8 {
+    return gpa.alloc(u8, code_point_count);
+}
+
+test "parseWidth: W and F are 2, Mn, Me and Cf are 0, the rest is 1" {
+    const gpa = std.testing.allocator;
+    const width = try widthArray(gpa);
+    defer gpa.free(width);
+
+    const eaw = "# comment\n" ++
+        "0000..001F;N # Cc\n" ++
+        "00A1;A # ambiguous\n" ++
+        "1100..115F;W # range\n" ++
+        "FF01..FF60 ; F # full\n" ++
+        "FF61..FFDC;H\n" ++
+        "0020..007E;Na\n";
+    const unicode_data = "0041;LATIN CAPITAL LETTER A;Lu;0;L;;;;;N;;;;0061;\n" ++
+        "0300;COMBINING GRAVE ACCENT;Mn;230;NSM;;;;;N;;;;;\n" ++
+        "0488;COMBINING CYRILLIC HUNDRED THOUSANDS SIGN;Me;0;NSM;;;;;N;;;;;\n" ++
+        "200B;ZERO WIDTH SPACE;Cf;0;BN;;;;;N;;;;;\n" ++
+        "0903;DEVANAGARI SIGN VISARGA;Mc;0;L;;;;;N;;;;;\n" ++
+        "0009;<control>;Cc;0;S;;;;;N;;;;;\n";
+    try parseWidth(unicode_data, eaw, width);
+
+    try std.testing.expectEqual(@as(u8, 1), width[0x41]);
+    try std.testing.expectEqual(@as(u8, 0), width[0x300]);
+    try std.testing.expectEqual(@as(u8, 0), width[0x488]);
+    try std.testing.expectEqual(@as(u8, 0), width[0x200B]);
+    // Mc は幅を持つ。Cc も、決定のとおり1のままである。
+    try std.testing.expectEqual(@as(u8, 1), width[0x903]);
+    try std.testing.expectEqual(@as(u8, 1), width[0x09]);
+    // 曖昧(A)、半角(H)、Na、N は1。
+    try std.testing.expectEqual(@as(u8, 1), width[0xA1]);
+    try std.testing.expectEqual(@as(u8, 1), width[0xFF61]);
+    try std.testing.expectEqual(@as(u8, 1), width[0x20]);
+    // 範囲の両端と、そのすぐ外。
+    try std.testing.expectEqual(@as(u8, 1), width[0x10FF]);
+    try std.testing.expectEqual(@as(u8, 2), width[0x1100]);
+    try std.testing.expectEqual(@as(u8, 2), width[0x115F]);
+    try std.testing.expectEqual(@as(u8, 1), width[0x1160]);
+    try std.testing.expectEqual(@as(u8, 1), width[0xFF00]);
+    try std.testing.expectEqual(@as(u8, 2), width[0xFF01]);
+    try std.testing.expectEqual(@as(u8, 2), width[0xFF60]);
+    // 載っていない符号位置は1。
+    try std.testing.expectEqual(@as(u8, 1), width[0x10FFFF]);
+}
+
+test "parseWidth: a code point that is both W and Mn has width 0" {
+    const gpa = std.testing.allocator;
+    const width = try widthArray(gpa);
+    defer gpa.free(width);
+    try parseWidth(
+        "3099;COMBINING KATAKANA-HIRAGANA VOICED SOUND MARK;Mn;8;NSM;;;;;N;;;;;\n",
+        "3099;W\n3041..3096;W\n",
+        width,
+    );
+    try std.testing.expectEqual(@as(u8, 0), width[0x3099]);
+    try std.testing.expectEqual(@as(u8, 2), width[0x3041]);
+    try std.testing.expectEqual(@as(u8, 2), width[0x3096]);
+}
+
+test "parseWidth: the category of a First and Last range covers the code points between" {
+    const gpa = std.testing.allocator;
+    const width = try widthArray(gpa);
+    defer gpa.free(width);
+    try parseWidth(
+        "E0000;<Hypothetical, First>;Cf;0;BN;;;;;N;;;;;\n" ++
+            "E0002;<Hypothetical, Last>;Cf;0;BN;;;;;N;;;;;\n" ++
+            "E0003;X;Lo;0;L;;;;;N;;;;;\n" ++
+            "4E00;<CJK Ideograph, First>;Lo;0;L;;;;;N;;;;;\n" ++
+            "4E02;<CJK Ideograph, Last>;Lo;0;L;;;;;N;;;;;\n",
+        "4E00..4E02;W\n",
+        width,
+    );
+    try std.testing.expectEqual(@as(u8, 1), width[0xDFFF]);
+    try std.testing.expectEqual(@as(u8, 0), width[0xE0000]);
+    try std.testing.expectEqual(@as(u8, 0), width[0xE0001]);
+    try std.testing.expectEqual(@as(u8, 0), width[0xE0002]);
+    try std.testing.expectEqual(@as(u8, 1), width[0xE0003]);
+    try std.testing.expectEqual(@as(u8, 2), width[0x4E01]);
+}
+
+test "parseWidth: an unknown width class, a bad line and a lone Last are errors" {
+    const gpa = std.testing.allocator;
+    const width = try widthArray(gpa);
+    defer gpa.free(width);
+    try std.testing.expectError(error.UnknownWidthClass, parseWidth("", "0041;X\n", width));
+    // 前方一致や小文字は受け付けない。
+    try std.testing.expectError(error.UnknownWidthClass, parseWidth("", "0041;Wide\n", width));
+    try std.testing.expectError(error.UnknownWidthClass, parseWidth("", "0041;w\n", width));
+    try std.testing.expectError(error.MalformedLine, parseWidth("", "0041\n", width));
+    try std.testing.expectError(error.MalformedCodePoint, parseWidth("", "XYZ;W\n", width));
+    try std.testing.expectError(error.MalformedLine, parseWidth("0041;A\n", "", width));
+    try std.testing.expectError(
+        error.UnpairedRange,
+        parseWidth("4E02;<CJK Ideograph, Last>;Lo;0;L;;;;;N;;;;;\n", "", width),
     );
 }
