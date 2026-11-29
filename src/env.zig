@@ -534,6 +534,13 @@ test "boundNames lists the bound names with the prefix, sorted, and makes no cel
     try std.testing.expectEqual(0, out.items.len);
     try namesOf(&f, "carx", &out);
     try std.testing.expectEqual(0, out.items.len);
+    // 追加は、`out` にすでにある名前を動かさない(並べ替えるのは、追加した分だけである)。
+    out.clearRetainingCapacity();
+    try out.append(std.testing.allocator, "zzz");
+    try f.global.boundNames(std.testing.allocator, &f.heap.symbols, "c", &out);
+    try std.testing.expectEqual(4, out.items.len);
+    try std.testing.expectEqualStrings("zzz", out.items[0]);
+    try std.testing.expectEqualStrings("car", out.items[1]);
     // 列挙はセルを作らず、プリミティブは最初に引かれるまで作られないままである。
     try std.testing.expectEqual(0, f.heap.count);
     try std.testing.expect(f.core.entries.get(car).? == .primitive);
