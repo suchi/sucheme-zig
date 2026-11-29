@@ -1,13 +1,14 @@
 //! POSIX terminal boundary of the line editor: raw mode, byte input, terminal width.
 //!
 //! 行編集(docs/plans/0021-stage7-8-early-parts.md の 7h、ADR-0049)の中で、OS に触れる
-//! コードはこのファイルに閉じる。境界は次の4つである。Windows 版(7i の `term_windows.zig`)は、
+//! コードはこのファイルに閉じる。境界は次の5つである。Windows 版(7i の `term_windows.zig`)は、
 //! 同じ形の関数を持つ(`RawMode.enter` だけ、入力と出力の2つのハンドルを取る)。
 //!
 //! - `isInteractive`: 入力と出力の両方が端末か。端末でなければ、呼び出し側は `dumb` を使う。
 //! - `RawMode.enter` と `RawMode.leave`: 生モードに入る、元に戻す。
 //! - `RawMode.read`: 入力から複数バイトを読む。
 //! - `columns`: 端末の幅(列数)を取る。
+//! - `rows`: 端末の高さ(行数)を取る。分からないときは null で、呼び出し側はこれまでどおりに描く。
 //!
 //! Windows などの未対応の OS では、コンパイルは通り、`isInteractive` は常に false、
 //! `RawMode.enter` は `error.Unsupported` を返す。
@@ -78,6 +79,21 @@ pub fn columns(fd: posix.fd_t) ?u16 {
     if (rc != 0) return null;
     if (ws.col == 0) return null;
     return ws.col;
+}
+
+/// Returns the height in rows of the terminal behind `fd`, or null when it cannot be told
+/// (not a terminal, or the terminal reports 0).
+///
+/// `columns` と同じ `ioctl(TIOCGWINSZ)` の結果の `row` を読む(`std.posix.winsize` の定義は、
+/// `row`、`col`、`xpixel`、`ypixel` の順の4つの `u16` である)。呼び出しは1回のシステムコールで、
+/// 描画のたびに呼んでよい費用かは、9c-2 が測る。
+pub fn rows(fd: posix.fd_t) ?u16 {
+    if (!supported) return null;
+    var ws: posix.winsize = undefined;
+    const rc = ioctlWinsize(fd, &ws);
+    if (rc != 0) return null;
+    if (ws.row == 0) return null;
+    return ws.row;
 }
 
 fn ioctlWinsize(fd: posix.fd_t, ws: *posix.winsize) usize {
@@ -274,6 +290,7 @@ test "enter refuses an input that is not a terminal, and leaves nothing active" 
     try testing.expectError(error.NotATerminal, RawMode.enter(fd));
     try testing.expect(active_fd.load(.acquire) < 0);
     try testing.expectEqual(@as(?u16, null), columns(fd));
+    try testing.expectEqual(@as(?u16, null), rows(fd));
 }
 
 /// A pseudo terminal pair for the tests (Linux only). The slave side is the terminal under test.
@@ -300,8 +317,8 @@ const Pty = struct {
         _ = posix.system.close(self.master);
     }
 
-    fn setSize(self: Pty, rows: u16, cols: u16) !void {
-        var ws: posix.winsize = .{ .row = rows, .col = cols, .xpixel = 0, .ypixel = 0 };
+    fn setSize(self: Pty, height: u16, width: u16) !void {
+        var ws: posix.winsize = .{ .row = height, .col = width, .xpixel = 0, .ypixel = 0 };
         if (std.os.linux.ioctl(self.slave, posix.T.IOCSWINSZ, @intFromPtr(&ws)) != 0) return error.SkipZigTest;
     }
 };
@@ -351,6 +368,19 @@ test "columns reads the width of a pseudo terminal, and null when it reports 0" 
     try testing.expectEqual(@as(?u16, 132), columns(pty.slave));
     try pty.setSize(24, 0);
     try testing.expectEqual(@as(?u16, null), columns(pty.slave));
+}
+
+test "rows reads the height of a pseudo terminal, follows a resize, and null when it reports 0" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try Pty.open();
+    defer pty.close();
+    try pty.setSize(40, 132);
+    try testing.expectEqual(@as(?u16, 40), rows(pty.slave));
+    // 描画の間に端末の大きさが変わっても、次の問い合わせは新しい値を返す(決定4)。
+    try pty.setSize(12, 132);
+    try testing.expectEqual(@as(?u16, 12), rows(pty.slave));
+    try pty.setSize(0, 132);
+    try testing.expectEqual(@as(?u16, null), rows(pty.slave));
 }
 
 test "restoreActive puts the terminal back, as the signal handler and a panic hook do" {

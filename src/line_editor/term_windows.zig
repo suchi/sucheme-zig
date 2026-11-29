@@ -1,12 +1,13 @@
 //! Windows console boundary of the line editor: raw mode, byte input, terminal width.
 //!
 //! 行編集(docs/plans/0021-stage7-8-early-parts.md の 7i、ADR-0049)の中で、Windows の OS に
-//! 触れるコードはこのファイルに閉じる。境界は `term_posix.zig`(7h)と同じ4つである。
+//! 触れるコードはこのファイルに閉じる。境界は `term_posix.zig`(7h)と同じ5つである。
 //!
 //! - `isInteractive`: 入力と出力の両方がコンソールか。そうでなければ、呼び出し側は `dumb` を使う。
 //! - `RawMode.enter` と `RawMode.leave`: 生モードに入る、元に戻す。
 //! - `RawMode.read`: 入力から複数バイトを読む。
 //! - `columns`: コンソールの幅(列数)を取る。
+//! - `rows`: コンソールの見えている窓の高さ(行数)を取る。分からないときは null である。
 //!
 //! 違いは `RawMode.enter` の引数だけである。Windows のコンソールは、入力と出力のハンドルが別の
 //! モードを持つので、両方を受け取る。
@@ -107,6 +108,17 @@ fn visibleColumns(info: ScreenBufferInfo) ?u16 {
     return @intCast(w);
 }
 
+/// The visible height of the console window in rows, or null when the info is not usable.
+///
+/// Why: バッファの高さ(`size_y`)ではなく、見えているウィンドウの高さを使う。バッファは、スクロールバック
+/// を含むので、ウィンドウよりずっと高い。バッファの高さを窓の大きさに使うと、画面に収まらない。
+/// `visibleColumns` と同じ `GetConsoleScreenBufferInfo` の結果(`window_top` と `window_bottom`)から取る。
+fn visibleRows(info: ScreenBufferInfo) ?u16 {
+    const h = @as(i32, info.window_bottom) - @as(i32, info.window_top) + 1;
+    if (h <= 0) return null;
+    return @intCast(h);
+}
+
 const Bool = i32;
 
 /// kernel32 の関数。`std.os.windows` は、これらのコンソール関数を公開していない(0.17.0)。
@@ -155,6 +167,16 @@ pub fn columns(out: Handle) ?u16 {
     var info: ScreenBufferInfo = undefined;
     if (k32.GetConsoleScreenBufferInfo(out, &info) == 0) return null;
     return visibleColumns(info);
+}
+
+/// Returns the visible height in rows of the console behind `out`, or null when it cannot be told.
+///
+/// 呼び出しは `GetConsoleScreenBufferInfo` の1回で、描画のたびに呼んでよい費用かは、9c-2 が測る。
+pub fn rows(out: Handle) ?u16 {
+    if (!supported) return null;
+    var info: ScreenBufferInfo = undefined;
+    if (k32.GetConsoleScreenBufferInfo(out, &info) == 0) return null;
+    return visibleRows(info);
 }
 
 /// 戻す対象。コンソールの終了イベントのハンドラは引数を持てないので、プロセス全体の状態に置く。
@@ -307,6 +329,26 @@ test "visibleColumns uses the window, not the buffer, and rejects an empty windo
     try testing.expectEqual(@as(?u16, null), visibleColumns(info));
 }
 
+test "visibleRows uses the window, not the buffer, and rejects an empty window" {
+    var info = std.mem.zeroes(ScreenBufferInfo);
+    // スクロールバックを含むバッファは高く、見えている窓は 30 行である。
+    info.size_y = 9001;
+    info.window_top = 100;
+    info.window_bottom = 129;
+    try testing.expectEqual(@as(?u16, 30), visibleRows(info));
+    info.window_top = 0;
+    info.window_bottom = 23;
+    try testing.expectEqual(@as(?u16, 24), visibleRows(info));
+    info.window_bottom = -1;
+    try testing.expectEqual(@as(?u16, null), visibleRows(info));
+    // 幅の計算とは独立である。
+    info.window_left = 0;
+    info.window_right = 79;
+    info.window_bottom = 0;
+    try testing.expectEqual(@as(?u16, 1), visibleRows(info));
+    try testing.expectEqual(@as(?u16, 80), visibleColumns(info));
+}
+
 test "the mode bits are the values the Windows documentation gives" {
     // Why: 定数を書き間違えても、他のテストは同じ定数で比べるので気づかない。文書の値を
     // リテラルで固定する(ENABLE_PROCESSED_INPUT など。公式文書の「SetConsoleMode」の表)。
@@ -338,6 +380,7 @@ test "on an OS without this backend, nothing is interactive and enter is unsuppo
     try testing.expect(!isInteractive(testing.io));
     try testing.expectError(error.Unsupported, RawMode.enter(@ptrFromInt(8), @ptrFromInt(8)));
     try testing.expectEqual(@as(?u16, null), columns(@ptrFromInt(8)));
+    try testing.expectEqual(@as(?u16, null), rows(@ptrFromInt(8)));
     restoreActive();
 }
 
@@ -347,6 +390,7 @@ test "on Windows, enter refuses a handle that is not a console, and leaves nothi
     try testing.expectError(error.NotATerminal, RawMode.enter(bad, bad));
     try testing.expect(!active.load(.acquire));
     try testing.expectEqual(@as(?u16, null), columns(bad));
+    try testing.expectEqual(@as(?u16, null), rows(bad));
 }
 
 test "restoreActive does nothing when raw mode is not active" {
