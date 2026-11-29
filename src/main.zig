@@ -454,6 +454,18 @@ fn evalInSlices(interp: *sucheme.Interpreter, arena: std.mem.Allocator, source: 
     };
 }
 
+/// What the REPL says on stderr when an evaluation was stopped by `Ctrl-C`.
+///
+/// 端末は、`Ctrl-C` を `^C` とエコーして、その行にカーソルを残す。行を改めてから知らせる。
+/// 先に出力を書き出すのは、評価が書いたものが、この知らせより前に見えるようにするためである。
+const interrupted_notice = "\ninterrupted\n";
+
+fn reportInterrupted(out: *std.Io.Writer, err: *std.Io.Writer) std.Io.Writer.Error!void {
+    try out.flush();
+    try err.writeAll(interrupted_notice);
+    try err.flush();
+}
+
 /// Evaluates `source` as `evalInSlices` does; when `watch`, a `Ctrl-C` during the evaluation sets
 /// `Context.interrupt` (`eval_interrupt`), and the evaluation stops.
 ///
@@ -539,12 +551,7 @@ pub fn replLines(gpa: std.mem.Allocator, files: ?sucheme.resolve.Files, process:
                 continue;
             },
         };
-        if (end == .interrupted) {
-            // 端末は、`Ctrl-C` を `^C` とエコーして、その行にカーソルを残す。行を改めてから知らせる。
-            try out.flush();
-            try err.writeAll("\ninterrupted\n");
-            try err.flush();
-        }
+        if (end == .interrupted) try reportInterrupted(out, err);
         kept = 0;
     }
     // プロンプトの行を終わらせる。シェルのプロンプトがその行に続かないようにするためである。
@@ -925,6 +932,8 @@ const Trigger = struct {
     fired: bool = false,
     /// The `SIGINT` handler installed when the trigger fired.
     handler_at_fire: ?std.posix.Sigaction = null,
+    /// Whether `eval_interrupt` was armed when the trigger fired.
+    armed_at_fire: ?bool = null,
     interface: std.Io.Writer,
 
     fn init(interp: *sucheme.Interpreter, trigger: []const u8, action: @FieldType(Trigger, "action")) Trigger {
@@ -955,6 +964,7 @@ const Trigger = struct {
         }
         if (!self.fired and std.mem.indexOf(u8, self.seen.written(), self.trigger) != null) {
             self.fired = true;
+            self.armed_at_fire = eval_interrupt.isArmed();
             switch (self.action) {
                 .set_flag => self.interp.ctx.interrupt.store(true, .monotonic),
                 .press_ctrl_c => if (builtin.os.tag == .linux) {
@@ -1033,6 +1043,8 @@ test "a Ctrl-C during a watched evaluation stops it through the signal handler, 
     try std.testing.expectEqual(.interrupted, end);
     // 評価の間はハンドラが入り、終わると、前の設定に戻っている。
     try std.testing.expect(t.handler_at_fire.?.handler.handler != std.posix.SIG.DFL);
+    try std.testing.expectEqual(true, t.armed_at_fire.?);
+    try std.testing.expect(!eval_interrupt.isArmed());
     var after: std.posix.Sigaction = undefined;
     std.posix.sigaction(.INT, null, &after);
     try std.testing.expect(after.handler.handler == std.posix.SIG.DFL);
@@ -1046,6 +1058,54 @@ test "a Ctrl-C during a watched evaluation stops it through the signal handler, 
     const finished = try evalWatched(&interp, arena.allocator(), "(import (scheme write)) (display \"go\")", &quiet.interface, false);
     try std.testing.expectEqual(.finished, finished);
     try std.testing.expect(quiet.handler_at_fire.?.handler.handler == std.posix.SIG.IGN);
+    try std.testing.expectEqual(false, quiet.armed_at_fire.?);
+}
+
+/// A writer that records whether `eval_interrupt` was armed when the program wrote `trigger`.
+const ArmProbe = struct {
+    trigger: []const u8,
+    armed_at_write: ?bool = null,
+    interface: std.Io.Writer,
+
+    fn init(trigger: []const u8) ArmProbe {
+        return .{ .trigger = trigger, .interface = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } } };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *ArmProbe = @fieldParentPtr("interface", w);
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            if (std.mem.indexOf(u8, d, self.trigger) != null) self.armed_at_write = eval_interrupt.isArmed();
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        if (std.mem.indexOf(u8, last, self.trigger) != null) self.armed_at_write = eval_interrupt.isArmed();
+        return n + last.len * splat;
+    }
+};
+
+test "the repl over a plain reader (a pipe or a file) does not arm the interrupt handler during an evaluation" {
+    var in: std.Io.Reader = .fixed("(import (scheme write))\n(display \"go\")\n");
+    var probe: ArmProbe = .init("go");
+    var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err.deinit();
+    var reader: LineReader = .{ .dumb = .{ .in = &in } };
+    defer reader.deinit();
+    _ = try replLines(std.testing.allocator, null, .{}, &reader, &in, &probe.interface, &err.writer);
+    // 評価が `go` を書いた時点で、ハンドラの対象は差されていない。書かれたこと自体も確かめる。
+    try std.testing.expectEqual(false, probe.armed_at_write.?);
+    try std.testing.expect(!eval_interrupt.isArmed());
+}
+
+test "the notice for a stopped evaluation is on stderr after a line break, and the output so far is flushed first" {
+    var out_buf: [16]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var err_buf: [64]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&err_buf);
+    try out.writeAll("abc");
+    try reportInterrupted(&out, &err);
+    try std.testing.expectEqualStrings("\ninterrupted\n", err.buffered());
+    try std.testing.expectEqualStrings("abc", out.buffered());
 }
 
 test "the repl goes on through an evaluation that takes more than one slice" {

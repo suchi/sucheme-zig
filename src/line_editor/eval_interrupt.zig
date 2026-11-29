@@ -93,6 +93,10 @@ fn onCtrlEvent(event: u32) callconv(.winapi) Bool {
 /// 評価を始める前(印を降ろしてから)に呼ぶ。すでに有効なら、対象を差し替える。
 pub fn arm(flag: *Request) void {
     if (!supported) return;
+    // Why: 前の評価の終わり際に届いた要求は、機械が見ないまま印に残りうる。残ったまま新しい評価の
+    // 最初の `Ctrl-C` が来ると、「印が降りないうちの2回目」と判定され、プロセスが終わる。対象を
+    // 差す前に降ろして、新しい評価の1回目を1回目として扱う(ADR-0057)。
+    flag.store(false, .monotonic);
     target.store(@intFromPtr(flag), .release);
     if (builtin.os.tag == .windows) {
         if (!installed) installed = k32.SetConsoleCtrlHandler(onCtrlEvent, 1) != 0;
@@ -112,6 +116,13 @@ pub fn arm(flag: *Request) void {
     };
     posix.sigaction(.INT, &act, null);
     installed = true;
+}
+
+/// Whether `arm` has pointed the handler at a flag and `disarm` has not taken it back.
+///
+/// 起動時に `SIGINT` が無視されていて、ハンドラを入れなかったときも、真である(対象は差している)。
+pub fn isArmed() bool {
+    return target.load(.acquire) != 0;
 }
 
 /// Puts back what `arm` replaced. Safe to call more than once, and when `arm` did nothing.
@@ -160,6 +171,31 @@ test "a pressed Ctrl-C sets the flag, and disarm puts the previous handler back"
     try testing.expect(after.handler.handler == posix.SIG.DFL);
     // 2回呼んでも害は無い。
     disarm();
+}
+
+test "arm takes down a request left over from the previous evaluation, so the first Ctrl-C of the new one is a first" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const old = sigintToDefault();
+    defer posix.sigaction(.INT, &old, null);
+    var flag: Request = .init(true);
+    arm(&flag);
+    defer disarm();
+    try testing.expect(!flag.load(.monotonic));
+    // 1回目として扱われ、プロセスは終わらずに、印が立つ。
+    try posix.raise(.INT);
+    try testing.expect(flag.load(.monotonic));
+}
+
+test "isArmed is true between arm and disarm only" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const old = sigintToDefault();
+    defer posix.sigaction(.INT, &old, null);
+    var flag: Request = .init(false);
+    try testing.expect(!isArmed());
+    arm(&flag);
+    try testing.expect(isArmed());
+    disarm();
+    try testing.expect(!isArmed());
 }
 
 test "after disarm, a request does not reach the flag" {
