@@ -24,6 +24,11 @@
 //!   テキストと同じく折り返す。
 //! - 逐次検索中(`View.search`)は、先頭の行のプロンプトの代わりに `(reverse-i-search)`問い合わせ': `
 //!   を描く。テキストは、呼び出し側(履歴の部品)が渡す、見つかった履歴の項目である。
+//! - 端末の高さが分かるとき(`View.rows`)は、カーソルを含む窓(高さ分の行)だけを描く(9c-2)。
+//!   窓の外の行は書かない。画面より高い全体を描くと、画面の外へ出た行が、再描画のたびに重複して
+//!   残るためである。窓の先頭は `State.top` に覚え、カーソルが窓に入る範囲で動かさない。
+//!   確定のとき(`rows` が null)は、全体を一度だけ描く。窓の描画は、2回走査する(1回目は何も書かず、
+//!   全体の行数とカーソルの行を数える)。
 //! - 画面が下端にあって描画で上へスクロールしたときは、`CSI n A` が画面の上端で止まる端末に
 //!   依らず、行数の数え方が合うよう、移動はいつも描画した行数以内にする。
 
@@ -33,7 +38,10 @@ const width = @import("width.zig").width;
 /// The state kept between redraws.
 pub const State = struct {
     /// 前回の描画を終えたとき、カーソルが描画の先頭の行から何行下にあったか。
+    /// 窓で描いたとき(`View.rows`)は、窓の先頭の行から数える。
     cursor_row: usize = 0,
+    /// 前回の窓の先頭の、全体の中での行。窓で描かなかったときは 0 である。
+    top: usize = 0,
 };
 
 /// An incremental search being shown in place of the prompt.
@@ -55,6 +63,10 @@ pub const View = struct {
     cursor: usize,
     /// 端末の桁数。
     cols: usize,
+    /// 端末の高さ(行数)。あれば、カーソルを含む高さ `rows` の窓だけを描く(9c-2)。
+    /// null なら、全体を描く(高さが分からないときと、確定の最後の描画)。画面より高い全体を描くときは、
+    /// カーソルを末尾に置く(上へ戻る `CSI A` は、画面の上端で止まるため、行を超えて戻れない)。
+    rows: ?usize = null,
     search: ?Search = null,
     /// 反転表示する文字の `text` の中のバイト位置(対応する括弧。7e)。文字の先頭でなければ、
     /// 何も強調しない。窓の外にあれば、描かない。
@@ -116,12 +128,21 @@ const Pen = struct {
     col: usize = 0,
     /// 最後の桁まで埋めた。次の文字を置く前に、改行が要る。
     pending: bool = false,
+    /// 書き出す行の範囲 [top, bot)。範囲の外の行は、位置だけを数えて、何も書かない(窓の描画。
+    /// 範囲を空(bot = 0)にすると、書かずに行数だけを数える)。
+    top: usize = 0,
+    bot: usize = std.math.maxInt(usize),
 
+    fn visible(self: *const Pen) bool {
+        return self.row >= self.top and self.row < self.bot;
+    }
+
+    /// Why: 窓の先頭の行に入るときは、改行を出さない。窓の先頭は、描画の先頭の位置にすでにある。
     fn newline(self: *Pen) std.Io.Writer.Error!void {
-        try self.w.writeAll("\r\n");
         self.row += 1;
         self.col = 0;
         self.pending = false;
+        if (self.row > self.top and self.row < self.bot) try self.w.writeAll("\r\n");
     }
 
     /// 幅 `cells`(1以上)の文字を置く場所を決める。行末に収まらなければ、次の行へ進む。
@@ -143,9 +164,11 @@ const Pen = struct {
     /// 前の行の末尾を反転のまま残さない。解除は `27`(反転だけを戻す)にして、ほかの属性に触れない。
     fn put(self: *Pen, s: []const u8, i: usize, g: Glyph, lit: bool) std.Io.Writer.Error!void {
         if (g.cells > 0) try self.reserve(g.cells);
-        if (lit) try self.w.writeAll("\x1b[7m");
-        try emit(self.w, s, i, g);
-        if (lit) try self.w.writeAll("\x1b[27m");
+        if (self.visible()) {
+            if (lit) try self.w.writeAll("\x1b[7m");
+            try emit(self.w, s, i, g);
+            if (lit) try self.w.writeAll("\x1b[27m");
+        }
         if (g.cells > 0) self.advance(g.cells);
     }
 
@@ -168,14 +191,50 @@ fn renderWith(
     prev: State,
 ) std.Io.Writer.Error!State {
     std.debug.assert(view.cursor <= view.text.len);
-    const text = view.text;
-    var pen: Pen = .{ .w = w, .cols = @max(view.cols, 1) };
+    const cols = @max(view.cols, 1);
+
+    // 窓の範囲を決める。先に、何も書かずに全体の行数とカーソルの行を数える。
+    // Why: 窓の先頭は、カーソルの行と全体の行数に依るので、書く前に分かっていなければならない。
+    // 窓を使わないとき(高さが null)は、この数えを省く。
+    var top: usize = 0;
+    var bot: usize = std.math.maxInt(usize);
+    if (view.rows) |h| {
+        const height = @max(h, 1);
+        var probe: Pen = .{ .w = w, .cols = cols, .bot = 0 };
+        const at = try layout(widthFn, &probe, view);
+        const total = probe.row + 1;
+        // 前回の窓を、カーソルが入る範囲でなるべく動かさない。
+        top = prev.top;
+        if (top > at.row) top = at.row;
+        if (at.row >= top + height) top = at.row + 1 - height;
+        // 全体が縮んだとき、窓の下に空きができないよう、窓を上げる。
+        if (top + height > total) top = total -| height;
+        bot = top + height;
+    }
+
+    var pen: Pen = .{ .w = w, .cols = cols, .top = top, .bot = bot };
 
     // 前回の描画の先頭へ戻って、下端まで消す。最後の桁まで埋めた状態の `CSI J` が、最後の文字を
     // 消さないよう、描く前に消す。
     if (prev.cursor_row > 0) try w.print("\x1b[{d}A", .{prev.cursor_row});
     try w.writeAll("\r\x1b[J");
 
+    const at = try layout(widthFn, &pen, view);
+
+    // カーソルを置く。`CR` が「次の文字で折り返す」状態も解く。窓の下の行は書いていないので、
+    // 戻る行数は、書いた最後の行から数える。
+    try w.writeByte('\r');
+    const last = @min(pen.row, bot -| 1);
+    if (last > at.row) try w.print("\x1b[{d}A", .{last - at.row});
+    if (at.col > 0) try w.print("\x1b[{d}C", .{at.col});
+    return .{ .cursor_row = at.row - top, .top = top };
+}
+
+const Layout = struct { row: usize, col: usize };
+
+/// Draws the prompt and the text with `pen`, and returns where the cursor goes (row from the first row).
+fn layout(comptime widthFn: fn (u21) u2, pen: *Pen, view: View) std.Io.Writer.Error!Layout {
+    const text = view.text;
     if (view.search) |s| {
         try pen.text(widthFn, if (s.failed) search_head_failed else search_head);
         try pen.text(widthFn, s.query);
@@ -213,11 +272,7 @@ fn renderWith(
         i += g.len;
     }
 
-    // カーソルを置く。`CR` が「次の文字で折り返す」状態も解く。
-    try w.writeByte('\r');
-    if (pen.row > cursor_row) try w.print("\x1b[{d}A", .{pen.row - cursor_row});
-    if (cursor_col > 0) try w.print("\x1b[{d}C", .{cursor_col});
-    return .{ .cursor_row = cursor_row };
+    return .{ .row = cursor_row, .col = cursor_col };
 }
 
 // ---- テスト ----
@@ -262,9 +317,57 @@ const Screen = struct {
     orphan: bool = false,
     /// 画面が文字に割り当てる桁数。既定はテスト用の幅で、実際の表を試すテストが差し替える。
     cell_width: *const fn (u21) u2 = &testWidth,
+    /// 画面の高さ。あれば、最下行での改行で、画面が1行上へスクロールする(上端の行は、
+    /// `hist_*` に積まれる)。null なら、スクロールしない(`screen_rows` 行まで)。
+    height: ?usize = null,
+    hist_cells: [screen_rows][screen_cols]u21 = @splat(@splat(' ')),
+    hist_marks: [screen_rows][screen_cols]u21 = @splat(@splat(0)),
+    hist_n: usize = 0,
 
     fn init(cols: usize) Screen {
         return .{ .cols = cols };
+    }
+
+    fn withHeight(cols: usize, height: usize) Screen {
+        return .{ .cols = cols, .height = height };
+    }
+
+    /// 1行下へ。高さがあり、最下行にいるときは、画面をスクロールする。
+    fn lineFeed(self: *Screen) !void {
+        self.pending = false;
+        if (self.height) |h| {
+            if (self.row == h - 1) {
+                try testing.expect(self.hist_n < screen_rows);
+                self.hist_cells[self.hist_n] = self.cells[0];
+                self.hist_marks[self.hist_n] = self.marks[0];
+                self.hist_n += 1;
+                var r: usize = 0;
+                while (r + 1 < h) : (r += 1) {
+                    self.cells[r] = self.cells[r + 1];
+                    self.marks[r] = self.marks[r + 1];
+                    self.inverse[r] = self.inverse[r + 1];
+                }
+                self.cells[h - 1] = @splat(' ');
+                self.marks[h - 1] = @splat(0);
+                self.inverse[h - 1] = @splat(false);
+                self.last_row = self.last_row -| 1;
+                return;
+            }
+        }
+        self.row += 1;
+        try testing.expect(self.row < screen_rows);
+    }
+
+    /// 画面の外へ出た行と、画面の行を続けた全体の行数(末尾の空の行を除く)。
+    fn transcriptLen(self: *const Screen) usize {
+        return self.hist_n + self.usedRows();
+    }
+
+    /// 全体の `i` 行目(画面の外へ出た行が先)。範囲の外は空である。
+    fn transcriptRow(self: *const Screen, i: usize, out: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
+        if (i < self.hist_n) return cellsText(&self.hist_cells[i], &self.hist_marks[i], out, gpa);
+        const r = i - self.hist_n;
+        if (r < screen_rows) try self.rowText(r, out, gpa);
     }
 
     fn apply(self: *Screen, bytes: []const u8) !void {
@@ -276,9 +379,7 @@ const Screen = struct {
                 self.pending = false;
                 i += 1;
             } else if (b == '\n') {
-                self.row += 1;
-                self.pending = false;
-                try testing.expect(self.row < screen_rows);
+                try self.lineFeed();
                 i += 1;
             } else if (b == 0x1b) {
                 // CSI の parameter と final だけを解釈する。
@@ -331,10 +432,8 @@ const Screen = struct {
                     continue;
                 }
                 if (self.pending) {
-                    self.row += 1;
+                    try self.lineFeed();
                     self.col = 0;
-                    self.pending = false;
-                    try testing.expect(self.row < screen_rows);
                 }
                 // 描画の側が、収まらない文字を先に次の行へ送っているはずである。
                 // 幅が桁数より広い(桁数 1 の全角)ときだけは、行の先頭に置く。
@@ -356,9 +455,13 @@ const Screen = struct {
 
     /// 1行の内容(末尾の空白を除く)。全角の2桁目は含めない。
     fn rowText(self: *const Screen, r: usize, out: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
+        return cellsText(&self.cells[r], &self.marks[r], out, gpa);
+    }
+
+    fn cellsText(cells: *const [screen_cols]u21, marks: *const [screen_cols]u21, out: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
         var end: usize = screen_cols;
-        while (end > 0 and self.cells[r][end - 1] == ' ') end -= 1;
-        for (self.cells[r][0..end], self.marks[r][0..end]) |cp, mark| {
+        while (end > 0 and cells[end - 1] == ' ') end -= 1;
+        for (cells[0..end], marks[0..end]) |cp, mark| {
             if (cp == 0) continue;
             var buf: [4]u8 = undefined;
             const n = try std.unicode.utf8Encode(cp, &buf);
@@ -784,6 +887,216 @@ test "random texts: no overflow, and a redraw over any earlier drawing equals a 
         try testing.expect(a.col < cols);
         try testing.expectEqualDeep(b.cells, a.cells);
         try testing.expectEqualDeep(b.marks, a.marks);
+    }
+}
+
+// ---- 窓の描画(9c-2) ----
+
+/// 描いて、画面へ適用する。
+fn renderOn(screen: *Screen, view: View, prev: State) !State {
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    const next = try renderWith(testWidth, &aw.writer, view, prev);
+    try screen.apply(aw.written());
+    return next;
+}
+
+/// まっさらで十分に高い画面へ、全体を描いたもの(窓の描画の基準)。
+fn reference(view: View) !Screen {
+    var v = view;
+    v.rows = null;
+    var ref = Screen.init(view.cols);
+    ref.cell_width = &testWidth;
+    _ = try renderOn(&ref, v, .{});
+    return ref;
+}
+
+/// 画面の全体(画面の外へ出た行と画面の行)が、先頭の `prefill` 行(`p`)と、基準の行 [from, to) を
+/// 続けたものに等しいことを確かめる。空の行は、末尾にあっても無くても同じに扱う。
+fn expectTranscript(screen: *const Screen, prefill: usize, ref: *const Screen, from: usize, to: usize) !void {
+    const n = @min(@max(screen.transcriptLen(), prefill + (to -| from)), screen_rows);
+    for (0..n) |i| {
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(testing.allocator);
+        try screen.transcriptRow(i, &got, testing.allocator);
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(testing.allocator);
+        if (i < prefill) {
+            try want.append(testing.allocator, 'p');
+        } else {
+            const r = from + (i - prefill);
+            if (r < to and r < screen_rows) try ref.rowText(r, &want, testing.allocator);
+        }
+        try testing.expectEqualStrings(want.items, got.items);
+    }
+}
+
+/// 画面の外へ出た行を含む、全体の中のカーソルの行と桁。
+fn expectCursor(screen: *const Screen, prefill: usize, row_in_window: usize, col: usize) !void {
+    try testing.expectEqual(prefill + row_in_window, screen.hist_n + screen.row);
+    try testing.expectEqual(col, screen.col);
+}
+
+fn prefillScreen(screen: *Screen, prefill: usize) !void {
+    for (0..prefill) |_| try screen.apply("p\r\n");
+}
+
+const eight_lines = "a\nb\nc\nd\ne\nf\ng\nh";
+
+test "without a height, redrawing a text taller than the screen leaves duplicate rows (before 9c-2)" {
+    var screen = Screen.withHeight(10, 4);
+    const view: View = .{ .prompt = "> ", .continuation = "... ", .text = eight_lines, .cursor = eight_lines.len, .cols = 10 };
+    var st: State = .{};
+    for (0..3) |_| st = try renderOn(&screen, view, st);
+    // 8 行が1回だけなら 8 行だが、画面の外へ出た行が再描画のたびに積まれる。
+    try testing.expect(screen.transcriptLen() > 8);
+}
+
+test "a text taller than the screen: only the window around the cursor is drawn, rows never duplicate" {
+    var screen = Screen.withHeight(10, 4);
+    var view: View = .{ .prompt = "> ", .continuation = "... ", .text = eight_lines, .cursor = eight_lines.len, .cols = 10, .rows = 4 };
+    var st: State = .{};
+    // カーソルが最後の行にある。窓は、下の4行(行 4 から 7)。
+    st = try renderOn(&screen, view, st);
+    var ref = try reference(view);
+    try testing.expectEqual(@as(usize, 4), st.top);
+    try testing.expectEqual(@as(usize, 3), st.cursor_row);
+    try expectTranscript(&screen, 0, &ref, 4, 8);
+    try expectCursor(&screen, 0, 3, 5);
+    // 窓の中でカーソルを動かしても、窓は動かない。
+    view.cursor = 10; // 行 5("... f")の先頭
+    st = try renderOn(&screen, view, st);
+    try testing.expectEqual(@as(usize, 4), st.top);
+    try expectTranscript(&screen, 0, &ref, 4, 8);
+    try expectCursor(&screen, 0, 1, 4);
+    // 窓の外(上)へ動かすと、カーソルの行が窓の先頭になる。
+    view.cursor = 6; // 行 3
+    st = try renderOn(&screen, view, st);
+    try testing.expectEqual(@as(usize, 3), st.top);
+    try expectTranscript(&screen, 0, &ref, 3, 7);
+    try expectCursor(&screen, 0, 0, 4);
+    view.cursor = 0;
+    st = try renderOn(&screen, view, st);
+    try testing.expectEqual(@as(usize, 0), st.top);
+    try expectTranscript(&screen, 0, &ref, 0, 4);
+    try expectCursor(&screen, 0, 0, 2);
+    // 確定の最後の描画は、全体を一度だけ描く(カーソルは末尾にある)。
+    view.rows = null;
+    view.cursor = eight_lines.len;
+    st = try renderOn(&screen, view, st);
+    try expectTranscript(&screen, 0, &ref, 0, 8);
+}
+
+test "the window follows the cursor down, and rises when the text shrinks" {
+    var screen = Screen.withHeight(10, 4);
+    var view: View = .{ .prompt = "> ", .continuation = "... ", .text = eight_lines, .cursor = 0, .cols = 10, .rows = 4 };
+    var st: State = .{};
+    for ([_]usize{ 0, 6, 8, 10, 12, 14 }) |c| {
+        view.cursor = c;
+        st = try renderOn(&screen, view, st);
+        const ref = try reference(view);
+        const row = c / 2;
+        try testing.expect(st.top <= row and row < st.top + 4);
+        try expectTranscript(&screen, 0, &ref, st.top, st.top + 4);
+    }
+    try testing.expectEqual(@as(usize, 4), st.top);
+    // 3行に縮めると、窓は先頭へ戻り、空の行を残さない。
+    view.text = "a\nb\nc";
+    view.cursor = 5;
+    st = try renderOn(&screen, view, st);
+    try testing.expectEqual(@as(usize, 0), st.top);
+    const ref = try reference(view);
+    try expectTranscript(&screen, 0, &ref, 0, 3);
+}
+
+test "a window of one row, and a height of zero, still draw the cursor row" {
+    for ([_]usize{ 0, 1 }) |h| {
+        var screen = Screen.withHeight(10, 1);
+        const view: View = .{ .prompt = "> ", .continuation = "... ", .text = "ab\ncd\nef", .cursor = 4, .cols = 10, .rows = h };
+        const st = try renderOn(&screen, view, .{});
+        try testing.expectEqual(@as(usize, 1), st.top);
+        try testing.expectEqual(@as(usize, 0), st.cursor_row);
+        try testing.expectEqual(@as(usize, 1), screen.transcriptLen() - screen.hist_n);
+    }
+}
+
+test "the highlight outside the window is not written, and inside it is" {
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    const text = "(a\nb\nc)";
+    _ = try renderWith(testWidth, &aw.writer, .{ .prompt = "> ", .continuation = "... ", .text = text, .cursor = text.len, .cols = 20, .rows = 2, .highlight = 0 }, .{});
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "\x1b[7m") == null);
+    aw.clearRetainingCapacity();
+    _ = try renderWith(testWidth, &aw.writer, .{ .prompt = "> ", .continuation = "... ", .text = text, .cursor = text.len, .cols = 20, .rows = 2, .highlight = text.len - 1 }, .{});
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "\x1b[7m)\x1b[27m") != null);
+}
+
+test "a text that fits in the height is drawn exactly as without a height" {
+    var a: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer a.deinit();
+    var b: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer b.deinit();
+    const view: View = .{ .prompt = "> ", .continuation = "... ", .text = "ab\ncd\nef", .cursor = 4, .cols = 10 };
+    var windowed = view;
+    windowed.rows = 3;
+    const sa = try renderWith(testWidth, &a.writer, view, .{});
+    const sb = try renderWith(testWidth, &b.writer, windowed, .{});
+    try testing.expectEqualStrings(a.written(), b.written());
+    try testing.expectEqual(sa.cursor_row, sb.cursor_row);
+    try testing.expectEqual(@as(usize, 0), sb.top);
+}
+
+test "random texts and heights: a windowed redraw leaves the window and no duplicates, and the final draw equals a fresh one (9c-2)" {
+    var prng = std.Random.DefaultPrng.init(0x9c02);
+    const rand = prng.random();
+    const alphabet = [_][]const u8{ "a", "b", "(", ")", " ", "あ", "い", "e\u{301}", "\t", "\u{85}", "\n", "\n", "\n" };
+    var bufs: [4][512]u8 = undefined;
+    for (0..1000) |_| {
+        const cols = rand.intRangeAtMost(usize, 2, 30);
+        const height = rand.intRangeAtMost(usize, 1, 10);
+        const prefill = rand.uintLessThan(usize, height);
+        var screen = Screen.withHeight(cols, height);
+        try prefillScreen(&screen, prefill);
+        var st: State = .{};
+        var view: View = undefined;
+        for (&bufs) |*buf| {
+            var len: usize = 0;
+            var offsets: [81]usize = undefined;
+            var n: usize = 0;
+            const count = rand.intRangeAtMost(usize, 0, 80);
+            for (0..count) |_| {
+                offsets[n] = len;
+                n += 1;
+                const piece = alphabet[rand.uintLessThan(usize, alphabet.len)];
+                @memcpy(buf[len .. len + piece.len], piece);
+                len += piece.len;
+            }
+            offsets[n] = len;
+            view = .{
+                .prompt = "> "[0..rand.intRangeAtMost(usize, 0, 2)],
+                .continuation = "... "[0..rand.intRangeAtMost(usize, 0, 4)],
+                .text = buf[0..len],
+                .cursor = offsets[rand.uintAtMost(usize, n)],
+                .cols = cols,
+                .rows = height,
+            };
+            st = try renderOn(&screen, view, st);
+            const ref = try reference(view);
+            // 窓は、カーソルを含む。
+            try testing.expect(st.top <= ref.row and ref.row < st.top + height);
+            try testing.expectEqual(ref.row - st.top, st.cursor_row);
+            try expectTranscript(&screen, prefill, &ref, st.top, st.top + height);
+            try expectCursor(&screen, prefill, ref.row - st.top, ref.col);
+            try testing.expect(!screen.bad and !screen.orphan);
+        }
+        // 確定: 最後の描画だけが全体を描く。まっさらな画面への描画に等しい。確定の前に、
+        // カーソルを末尾へ動かす(画面より高い描画では、`CSI A` が画面の上端で止まるため)。
+        view.rows = null;
+        view.cursor = view.text.len;
+        st = try renderOn(&screen, view, st);
+        const ref = try reference(view);
+        try expectTranscript(&screen, prefill, &ref, 0, screen_rows);
+        try expectCursor(&screen, prefill, ref.row, ref.col);
     }
 }
 

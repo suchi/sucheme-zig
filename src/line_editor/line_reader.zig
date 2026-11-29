@@ -122,7 +122,7 @@ pub const Terminal = struct {
     fn columns(self: Terminal) usize {
         return self.vtable.columns(self.ctx);
     }
-    /// 描画の変更(9c-2)が使う。この PR(9c-1)では、境界を足しただけで、呼び出しは無い。
+    /// 描画のたびに、窓の高さを尋ねる(9c-2)。
     fn rows(self: Terminal) ?usize {
         return self.vtable.rows(self.ctx);
     }
@@ -347,6 +347,9 @@ pub const Editor = struct {
             .text = self.buf.text(),
             .cursor = self.buf.cursor,
             .cols = term.columns(),
+            // 高さは描画のたびに尋ねる(大きさは描画の間に変わりうる)。確定と中断の最後の描画
+            // (`mark` が偽)は、全体を一度だけ描くので、窓にしない(9c-2)。
+            .rows = if (mark) term.rows() else null,
         };
         if (self.search) |*s| {
             const query = s.text();
@@ -1405,6 +1408,41 @@ test "the second and later lines are drawn after the continuation prompt" {
     var run2 = try runScript(&editor, "(a\rb)\r", 1);
     defer run2.deinit();
     try testing.expect(std.mem.indexOf(u8, run2.out.written(), "\r\n>> b") != null);
+}
+
+/// 台本を、高さ `height` の端末で打つ。描画ごとの区切り(`CSI J`)で出力を分け、各描画の改行の数の
+/// 最大と、最後の描画の改行の数を返す。
+fn drawnLineFeeds(height: ?usize, bytes: []const u8) !struct { max_before_last: usize, last: usize } {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var paren: ParenCheck = .{};
+    editor.incomplete = paren.incomplete();
+    var script: Script = .{ .bytes = bytes, .cols = 40, .height = height };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try editor.read(script.terminal(), &out.writer, "> ");
+    var max_before_last: usize = 0;
+    var last: usize = 0;
+    var it = std.mem.splitSequence(u8, out.written(), "\x1b[J");
+    _ = it.next(); // 最初の描画より前(空)
+    while (it.next()) |seg| {
+        const lf = std.mem.count(u8, seg, "\n");
+        if (it.peek() != null) max_before_last = @max(max_before_last, lf);
+        last = lf;
+    }
+    return .{ .max_before_last = max_before_last, .last = last };
+}
+
+test "the editor draws only a window of the terminal height while editing, and the whole text once on Enter (9c-2)" {
+    const input = "(a\rb\rc\rd\re\rf)\r";
+    // 高さが分からないときは、これまでどおり、編集中も全体を描く。
+    const unknown = try drawnLineFeeds(null, input);
+    try testing.expectEqual(@as(usize, 5), unknown.max_before_last);
+    // 高さ 3 なら、編集中の描画は 3 行(改行 2 つ)まで。確定の最後の描画は、全体(改行 5 つ)と、
+    // 行を終える改行 1 つ。
+    const known = try drawnLineFeeds(3, input);
+    try testing.expectEqual(@as(usize, 2), known.max_before_last);
+    try testing.expectEqual(@as(usize, 6), known.last);
 }
 
 test "Up and Down move between the lines of the buffer, before and after the history" {
