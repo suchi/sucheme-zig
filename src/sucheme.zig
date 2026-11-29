@@ -1334,16 +1334,21 @@ test "boundNames gives back what it took when an allocation fails" {
     defer interp.deinit();
     // 失敗の位置を進める。確保が失敗する間は OutOfMemory で、漏れない(テストの
     // アロケータが検出する)。失敗しなくなったら、結果は正しい。
+    // Why: 接頭辞を空にして名前を多くし、リストの伸長を何度も起こす。伸長の途中の失敗では、
+    // リストがそれまでの記憶域を持っているので、`errdefer` が返さなければ漏れる。その場での
+    // 拡張(`resize`)は `fail_index` に数えられないので、`resize_fail_index` で必ず失敗させ、
+    // 新しい確保に替えさせる。
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
-        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
-        const names = interp.boundNames(failing.allocator(), "c") catch |e| {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const names = interp.boundNames(failing.allocator(), "") catch |e| {
             try std.testing.expectEqual(error.OutOfMemory, e);
             continue;
         };
         defer failing.allocator().free(names);
         try expectListed(names, "car");
-        try std.testing.expect(fail_index > 0);
+        // 伸長の途中で失敗する位置が、少なくとも1つあった。
+        try std.testing.expect(fail_index > 2);
         break;
     }
 }
