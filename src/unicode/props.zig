@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const tables = @import("tables.zig");
+const width_tables = @import("width_tables.zig");
 
 /// The Unicode version the tables were generated from, e.g. "18.0.0".
 pub const unicode_version = tables.unicode_version;
@@ -146,6 +147,21 @@ pub fn digitValue(c: u21) ?u4 {
     const start = tables.digit_starts[lo - 1];
     if (c - start >= 10) return null;
     return @intCast(c - start);
+}
+
+comptime {
+    // 2つの表は別のファイルだが、区画の大きさは同じ生成器の定数で、引く関数を共有する。
+    std.debug.assert(width_tables.block_shift == tables.block_shift);
+}
+
+/// The number of terminal columns `c` takes: 0, 1 or 2.
+///
+/// 2は East_Asian_Width が W か F の文字、0は一般カテゴリが Mn、Me、Cf の文字、1はそれ以外
+/// (East_Asian_Width が曖昧(A)の文字を含む)。両方に当たる U+302A から U+302D、U+3099、U+309A、
+/// U+16FE4 は0。絵文字の合成(ZWJ の並び、異体字セレクタ)は扱わない。範囲外の値(0x10FFFF より
+/// 大きい値)は0。幅の表は、この関数を呼ぶ実行ファイルにだけ載る(`zig build wasm` の成果物には載らない)。
+pub fn displayWidth(c: u21) u2 {
+    return @intCast(lookup(u8, &width_tables.width_stage1, &width_tables.width_stage2, c));
 }
 
 // 以下のテストは、定義から選んだ既知の符号位置の答えを固定する。全符号位置が生成器の入力と
@@ -304,6 +320,57 @@ test "full mappings" {
     try expectFull(fullFoldcase, 'A', &.{'a'});
     try expectFull(fullFoldcase, 0x03C2, &.{0x03C3});
     try expectFull(fullFoldcase, 0x10FFFF, &.{0x10FFFF});
+}
+
+test "displayWidth: known code points" {
+    const known = [_]struct { u21, u2 }{
+        // ASCII と制御文字は1(制御文字は決定のとおり「それ以外」)。
+        .{ 'A', 1 },
+        .{ ' ', 1 },
+        .{ 0x7F, 1 },
+        .{ 0x00, 1 },
+        // 曖昧(A)は1。
+        .{ 0x00A1, 1 },
+        .{ 0x03B1, 1 },
+        // 半角のカナ(H)と ASCII の全角形でない側。
+        .{ 0xFF71, 1 },
+        // W と F の端。
+        .{ 0x1100, 2 },
+        .{ 0x115F, 2 },
+        .{ 0x1160, 1 },
+        .{ 0x3042, 2 },
+        .{ 0x4E00, 2 },
+        .{ 0xAC00, 2 },
+        .{ 0xFF01, 2 },
+        .{ 0xFF21, 2 },
+        .{ 0xFFE6, 2 },
+        .{ 0xFFE7, 1 },
+        .{ 0x1F600, 2 },
+        .{ 0x20000, 2 },
+        // 結合文字(Mn、Me)と、書式制御(Cf)。
+        .{ 0x0300, 0 },
+        .{ 0x0488, 0 },
+        .{ 0x200B, 0 },
+        .{ 0x200D, 0 },
+        .{ 0xFEFF, 0 },
+        // Mc は幅を持つ。
+        .{ 0x0903, 1 },
+        // W と Mn の両方に当たるもの。
+        .{ 0x3099, 0 },
+        .{ 0x302A, 0 },
+        .{ 0x16FE4, 0 },
+        // サロゲート、非文字、最後の符号位置。
+        .{ 0xD800, 1 },
+        .{ 0xFFFF, 1 },
+        .{ 0x10FFFF, 1 },
+        // 範囲外。
+        .{ 0x110000, 0 },
+        .{ 0x1FFFFF, 0 },
+    };
+    for (known) |k| {
+        errdefer std.debug.print("width of U+{X:0>4}\n", .{k[0]});
+        try std.testing.expectEqual(k[1], displayWidth(k[0]));
+    }
 }
 
 test "digitValue" {
