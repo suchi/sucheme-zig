@@ -47,8 +47,8 @@
 ### 端末の高さを超える描画(7o)
 
 - `src/line_editor/render.zig` は、毎回、全体を書き直す方針である(ADR-0049 の決定5、同ファイルの冒頭)。前回のカーソルの行(`State.cursor_row`)だけ上へ戻り(`CSI n A`)、`CSI J` で消して、描き直す。
-- `Terminal` の vtable は、`begin`、`finish`、`readByte`、`columns` の4つである。高さを返す関数は無い。
-- POSIX の幅は、`ioctl(TIOCGWINSZ)` の結果の `col` を読んでいる(`term_posix.zig` の `columns`)。同じ呼び出しが行数も返すはずだが、標準ライブラリの `winsize` の定義は読んでいない(この環境では、`zig env` から標準ライブラリの場所を取れなかった)。Windows は `GetConsoleScreenBufferInfo` の結果から、見えている幅を取っている(`term_windows.zig` の `columns`)。同じ結果から高さを取れるかは、確かめていない。
+- `Terminal` の vtable は、`begin`、`finish`、`readByte`、`columns` の4つだった。9c-1 で、高さを返す `rows`(取れないときは null)を足した。描画はまだ高さを使っていない(9c-2)。
+- POSIX の幅と高さは、`ioctl(TIOCGWINSZ)` の結果の `col` と `row` である(`term_posix.zig` の `columns` と `rows`)。標準ライブラリの `std.posix.winsize` が `row` を持つことは、Zig 0.17.0 の `lib/std/posix.zig` で確かめた。Windows は `GetConsoleScreenBufferInfo` の結果から、見えている幅と高さを取る(`term_windows.zig` の `columns` と `rows`)。標準ライブラリにこの構造体の宣言は無く、リポジトリの `ScreenBufferInfo` の `window_top` と `window_bottom` から求める。実機での値は確かめていない。
 - 再現した制限は、[stage7-slice-7m.md](../review/stage7-slice-7m.md) と 0021 の 7o の行にある。描画が端末の高さを超えると、画面の外へ出た行は、再描画のたびに重複して残る。
 
 ### 貼り付けの描画の畳み込み(7p)
@@ -106,7 +106,7 @@
 | 9a-1 幅の表の生成 | `EastAsianWidth.txt` を `tools/unicode-gen/ucd/` に足し(`SHA256SUMS`、`SOURCE.md` を更新)、生成器に幅の表を足す。生成物が入力から導かれたことを `zig build check-unicode` が見る。幅の分類は決定2のとおり(W と F を2、Mn、Me、Cf を0、他は1)。幅の表は WASM に載らない別の生成ファイルに置き、`zig build wasm` の大きさが変わらないことを、測って PR に書く(基準は gzip の転送量で 2 MiB の上限)。取得した入力の公開日の根拠を `SOURCE.md` に書く | `tools/unicode-gen/*`、`tools/unicode-gen/ucd/*`、`src/unicode/tables.zig` か新しい生成物、`src/unicode/props.zig`、`build.zig`(生成の step が足りないとき) | T2 | 決定2 | `src/unicode/tables.zig` は L4 の所有物。段階4から動いていない見込み(確かめていない) |
 | 9a-2 幅の差し替え | `width.zig` を表を引く実装に替える。署名は変えない。仮の実装の期待を固定していたテスト(「他はすべて1」)を、表の期待に直す。全角と結合文字の行で、再描画の仮想の画面のテスト(既にある内部関数)が正しい桁を出すことを確かめる。上下の移動の列を、符号位置の数から表示の桁に替える(決定2。7m のレビューの R1)。全角を含む行をまたぐ上下の移動の、列の保持を、テストで固定する | `src/line_editor/width.zig`、(副選択を採るなら)`src/line_editor/buffer.zig` | T2 | 9a-1 | `buffer.zig` は他のスライスが触らない見込み |
 | 9b-1 束縛名の列挙 | `Interpreter` に、接頭辞を渡して、最上位で束縛された名前(`isBound` が真のもの)を、並べて返す関数を足す。`Global.bindings` と `Core.entries` の両方から、キーだけを見て、セルを作らない。名前はシンボル表から引く。確保は呼び出し側のアロケータで、ヒープの上限に計上しない(一時的な一覧)。内部の名前の扱い(決定3)を固定するテストがある | `src/sucheme.zig`、`src/env.zig` | T2 | 決定3(補完の対象は、`isBound` が真の名前) | `src/sucheme.zig` は L0 の所有物。9e-1 が `main.zig` から呼ぶ形で近い。ファイルは重ならない |
-| 9b-2 補完の操作 | `Tab` で、共通の接頭辞まで補い、補えない状態の2回目の `Tab` で一覧を出す。一覧が多いときは数だけを出す(上限の値は、ここで決める)。`src/line_editor/complete.zig`(新規)に、候補から共通の接頭辞を求める純粋な関数と、補完の対象の語の切り出しを置く。`rich` に、候補を問い合わせる関数(`Incomplete` と同じ形)を渡し、`main.zig` の `replLines` が `9b-1` の関数を渡す。語の直後でない `Tab` は、これまでどおり文字として入る | `src/line_editor/complete.zig`、`src/line_editor/line_reader.zig`、`src/line_editor/root.zig`、`src/main.zig` | T2 | 9b-1、決定3、9d(貼り付けた `Tab` を補完にしないため。決定5) | `line_reader.zig` と `main.zig` は、9c-2、9d、9e-1 と重なる |
+| 9b-2 補完の操作 | `Tab` で、共通の接頭辞まで補い、補えない状態の2回目の `Tab` で一覧を出す。一覧が多いときは数だけを出す(上限の値は、ここで決める)。`src/line_editor/complete.zig`(新規)に、候補から共通の接頭辞を求める純粋な関数と、補完の対象の語の切り出しを置く。`rich` に、候補を問い合わせる関数(`Incomplete` と同じ形)を渡し、`main.zig` の `replLines` が `9b-1` の関数を渡す。語の直後でない `Tab` は、これまでどおり文字として入る | `src/line_editor/complete.zig`、`src/line_editor/line_reader.zig`、`src/line_editor/root.zig`、`src/main.zig` | T2 | 9b-1、決定3、9d(貼り付けた `Tab` を補完にしないため。決定5) | `line_reader.zig` と `main.zig` は、9c-2、9d、9e-1 と重なる。9b-1 の関数が返す名前は、次の評価までしか有効でない(GC が名前を解放しうる)ので、`Tab` の処理の直前に取得し、評価をはさんで保持しない |
 | 9c-1 端末の高さ | `Terminal` に高さを返す関数を足す。POSIX と Windows の境界に、行数を取る関数を足す。取れないときは、これまでどおりに描く | `src/line_editor/line_reader.zig`、`src/line_editor/term_posix.zig`、`src/line_editor/term_windows.zig` | T2 | なし | `line_reader.zig` が重なる。`term_*.zig` は 9d、9e-2 と重なる |
 | 9c-2 高さを超える描画 | 描画が端末の高さを超えても、再描画のたびに行が重複しない。カーソルを含む窓だけを描き、確定のときに全体を一度だけ描く(決定4)。端末の高さを描画のたびに問い合わせる費用を測る。画面のスクロールと、上端で止まる `CSI A` を持つ仮想の画面で、重複が出ないことを比べるテストがある。乱数の操作列で、高さを超える描画の結果が、まっさらな画面への描画に等しいことを確かめる(7m の乱数テストの延長) | `src/line_editor/render.zig`、`src/line_editor/line_reader.zig` | T3 | 9c-1、決定4 | `render.zig` は、9d が触らない見込み(確かめていない) |
 | 9d 貼り付けの描画 | 複数行の貼り付けで、描画の出力量が入力の長さの2乗で増えない。括弧つき貼り付けを有効にし、貼り付けの間は描かず、終わりに1回描く。貼り付けた本文は、`Enter` と `Tab` として解釈せず、そのまま挿入する(決定5)。端末の括弧つき貼り付けを、終了、信号、panic の復元の経路で戻すことを、テストで固定する(`SIGKILL` は戻せない)。再現の入力で、端末への出力の量を、変更の前後で比べ、PR に書く | `src/line_editor/line_reader.zig`、`src/line_editor/term_posix.zig`、`src/line_editor/term_windows.zig` | T3 | 決定5 | `line_reader.zig` が重なる |
@@ -285,10 +285,10 @@ CI に macOS のランナーを足す案もある。`ci.yml` か `full.yml` の�
 
 ## 確認できていない点
 
-- `winsize` の行数の扱い(POSIX と、Windows の高さの取得)。標準ライブラリを読んでいない。
+- Windows の高さの実機での値。窓の高さを求める式(`window_bottom - window_top + 1`)は単体テストで確かめた。実機の値は、層2 と、実機の確認(9y)で確かめる。POSIX は、標準ライブラリの `winsize` の `row` と、Linux の疑似端末のテストで確かめた(macOS の実機は未確認)。
 - 標準環境の名前に、補完に出したくない内部の名前があるか。
-- `reader.zig` の状態の保存の大きさ。局所変数の構造を読んだだけで、試作していない。
-- 差分読み取りの再現の所要時間と、`Machine.step` の周回の費用の、ネイティブでの変化。測っていない。
+- 差分読み取りの再現の所要時間は、9f-1 で測った([stage9-slice-9f-1.md](../review/stage9-slice-9f-1.md))。`rich` の経路の時間と、`Machine.step` の周回の費用の、ネイティブでの変化は、測っていない。
+- `reader.zig` の状態の保存の大きさは、9f-1 で試作して見積った(同じ文書)。`rich` との結合は、実機で確かめていない。
 - 評価中の `Ctrl-C` の、現状の実際の挙動。実行していない(doc コメントとコードの読みによる)。
 - `EastAsianWidth.txt` の内容、`SHA256SUMS` に入れる値、公開日の根拠。取得していない(取得元に HEAD で届くことだけを確かめた)。
 - 幅の表を別の生成ファイルにしたとき、WASM の大きさが変わらないこと。測っていない。
@@ -305,6 +305,8 @@ CI に macOS のランナーを足す案もある。`ci.yml` か `full.yml` の�
 | --- | --- | --- |
 | この計画書 | 合意済み(2026-11-29。決定10点) | - |
 | 9s(1つ目) | `build.zig.zon` の版を `1.3.0-dev` に進めた。版を読む箇所は `build.zig.zon` の1か所で、`build.zig` が埋め込み、実行ファイルと WASM に渡る | - |
-| 9s(2つ目) | `current_stage` を 9 に上げる(別の PR) | - |
+| 9s(2つ目) | `current_stage` を 9 に上げた。検証コマンドの表に段階9の行は無く、`zig build check-docs` が通ることを確かめた | - |
 | 9a-2 | `width.zig` が `displayWidth` を引く(行編集は別のモジュールなので、`sucheme.zig` が `unicode` を公開した)。制御文字は0のまま。`buffer.zig` の列を、`cellWidth`(制御文字は `render.zig` と同じ2桁、C1 は1桁)の合計に替え、目標の桁が全角の途中なら手前に止まる。確かめたこと: 全角、結合文字、制御文字の列と上下の移動のテスト、実際の幅の表での描画の出力の比較と、仮想の画面(`Screen` の幅を実際の表に差し替えた)のテスト。WASM の大きさは、変更前と実質同じ(未圧縮 +2 バイト、gzip は 45 から 48 バイトの減少。測り方は PR に書いた)。`check-unicode` の成功の表示に `width_tables.zig` を足した。ミューテーションと `-Dslow=true` の3つは実施した。Cf のうち、端末によって1桁で描かれるもの(U+00AD、U+0600 から U+0605 など)は、0桁と数えるので、その端末ではずれる(決定2の分類の帰結) | - |
-| 9b から 9z(9s を除く) | 未着手(9a-1 の状態は、roadmap の項目と履歴で読める) | - |
+| 9c-1 端末の高さ | `Terminal` に `rows`(`?usize`)を足した。POSIX は `winsize` の `row`、Windows は窓の高さ(`window_bottom - window_top + 1`)で、取れないときと 0 のときは null。確かめたこと: Linux の疑似端末で高さの取得と大きさの変更への追従、`OsTerminal` を通した値の到達、Windows の式の単体テスト、他の OS 向けのコンパイル、ミューテーション。残っていること: Windows と macOS の実機での値(層2 と 9y)、問い合わせの費用の測定(9c-2) | [suchi/sucheme-zig#343](https://github.com/suchi/sucheme-zig/pull/343) |
+| 9f-1 | 調査の文書を書いた([stage9-slice-9f-1.md](../review/stage9-slice-9f-1.md))。確かめたこと: 再現の所要時間を ReleaseSafe と Debug で、保留の大きさ別に測り、2乗に比例する形を確かめた。試作(捨てた)で、ReleaseSafe の 60 KiB が約 2.2 秒から約 15 ms になり、判定が `isIncomplete` と判定表と乱数で一致した。変更の大きさは、`reader.zig` の製品のコードが約 130 行。残っていること: 9f-2 に進むかの判断(ユーザー)。`rich` の経路は未確認 | 9f-1 の PR |
+| 9a から 9z(9s、9a-2、9c-1、9f-1 を除く) | 9a-1、9b-1、9e-1 の行は、この表に無い。ほかは未着手 | - |
