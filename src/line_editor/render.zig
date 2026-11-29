@@ -260,6 +260,8 @@ const Screen = struct {
     reverse_on: bool = false,
     /// 行頭に、基底の文字を持たない結合文字が置かれたとき。
     orphan: bool = false,
+    /// 画面が文字に割り当てる桁数。既定はテスト用の幅で、実際の表を試すテストが差し替える。
+    cell_width: *const fn (u21) u2 = &testWidth,
 
     fn init(cols: usize) Screen {
         return .{ .cols = cols };
@@ -322,7 +324,7 @@ const Screen = struct {
                 const len = try std.unicode.utf8ByteSequenceLength(b);
                 const cp = try std.unicode.utf8Decode(bytes[i .. i + len]);
                 i += len;
-                const cw = testWidth(cp);
+                const cw = self.cell_width(cp);
                 if (cw == 0) {
                     if (self.col == 0 and !self.pending) self.orphan = true;
                     self.marks[self.last_row][self.last_col] = cp; // 結合文字は、直前の文字に重なる。
@@ -457,6 +459,29 @@ test "with the real width table, wide characters take two columns and combining 
     const st = try render(&aw.writer, .{ .prompt = "> ", .text = "あい", .cursor = 6, .cols = 5 }, .{});
     try testing.expectEqualStrings("\r\x1b[J> あ\r\nい\r\x1b[2C", aw.written());
     try testing.expectEqual(@as(usize, 1), st.cursor_row);
+}
+
+test "the virtual screen with the real width table shows wide and combining characters in the right columns (9a-2)" {
+    // 仮想の画面も、実際の幅の表で桁を数える(既定のテスト用の幅から差し替える)。
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    var screen = Screen.init(8);
+    screen.cell_width = &width;
+    // 「> 」2桁、あ2、e1、結合文字0、う2 で 7 桁。カーソルは行末の 7 桁目。
+    _ = try renderWith(width, &aw.writer, .{ .prompt = "> ", .text = "あe\u{301}う", .cursor = 9, .cols = 8 }, .{});
+    try screen.apply(aw.written());
+    try screen.expectRows(&.{"> あe\u{301}う"});
+    try testing.expectEqual(@as(usize, 7), screen.col);
+    try testing.expect(!screen.bad);
+    try testing.expect(!screen.orphan);
+    // 5桁の画面では、「> あ」で4桁を使い、全角の「う」が収まらず、次の行へ送られる。
+    aw.clearRetainingCapacity();
+    var narrow = Screen.init(5);
+    narrow.cell_width = &width;
+    _ = try renderWith(width, &aw.writer, .{ .prompt = "> ", .text = "あうい", .cursor = 9, .cols = 5 }, .{});
+    try narrow.apply(aw.written());
+    try narrow.expectRows(&.{ "> あ", "うい" });
+    try testing.expect(!narrow.bad);
 }
 
 test "a line longer than the width wraps onto the next row" {
