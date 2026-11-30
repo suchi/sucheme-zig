@@ -17,6 +17,7 @@ pub const history = @import("history.zig");
 pub const history_file = @import("history_file.zig");
 pub const parens = @import("parens.zig");
 pub const width = @import("width.zig");
+pub const complete = @import("complete.zig");
 pub const render = @import("render.zig");
 pub const line_reader = @import("line_reader.zig");
 
