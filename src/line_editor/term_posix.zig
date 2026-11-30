@@ -366,13 +366,20 @@ pub const Pty = struct {
         _ = posix.system.close(self.master);
     }
 
-    /// 親の側(端末に書かれたもの)に届いているバイトを、最大 `buf.len` まで読む。無ければ、短く待って
-    /// から空を返す(届くはずのバイトが無いときに、テストが止まらないようにする)。
-    pub fn readWritten(self: Pty, buf: []u8) ![]u8 {
-        var fds = [_]posix.pollfd{.{ .fd = self.master, .events = posix.POLL.IN, .revents = 0 }};
-        if (try posix.poll(&fds, 200) == 0) return buf[0..0];
-        const n = try posix.read(self.master, buf);
-        return buf[0..n];
+    /// 親の側(端末に書かれたもの)のバイトを、`want` バイトに届くまで読む。届かないまま 1 秒待った
+    /// ら、そこまでを返す(届くはずのバイトが無いときに、テストが止まらないようにする)。`want` が 0
+    /// なら、書かれていないことの確認なので、0.2 秒だけ待って、届いたものを返す。
+    ///
+    /// Why: 疑似端末の出力は、書いた直後に親の側へ届くとは限らない(カーネルの別のスレッドが運ぶ)ので、
+    /// 1回の読み取りでは、後ろの列が欠けることがある。
+    pub fn readWritten(self: Pty, buf: []u8, want: usize) ![]u8 {
+        var got: usize = 0;
+        while (got < @max(want, 1)) {
+            var fds = [_]posix.pollfd{.{ .fd = self.master, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&fds, if (want == 0) 200 else 1000) == 0) break;
+            got += try posix.read(self.master, buf[got..]);
+        }
+        return buf[0..got];
     }
 
     pub fn setSize(self: Pty, height: u16, width: u16) !void {
@@ -460,13 +467,13 @@ test "bracketed paste is turned on after raw mode, and leave turns it off, once 
     var raw = try RawMode.enter(pty.slave);
     raw.enableBracketedPaste(pty.slave);
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings(bracketed_paste_on, try pty.readWritten(&buf));
+    try testing.expectEqualStrings(bracketed_paste_on, try pty.readWritten(&buf, bracketed_paste_on.len));
     raw.leave();
-    try testing.expectEqualStrings(bracketed_paste_off, try pty.readWritten(&buf));
+    try testing.expectEqualStrings(bracketed_paste_off, try pty.readWritten(&buf, bracketed_paste_off.len));
     // 2回目の `leave` と `restoreActive` は、もう書かない。
     raw.leave();
     restoreActive();
-    try testing.expectEqualStrings("", try pty.readWritten(&buf));
+    try testing.expectEqualStrings("", try pty.readWritten(&buf, 0));
 }
 
 test "restoreActive turns bracketed paste off, as a panic hook does, and the later leave does not write again (9d)" {
@@ -477,11 +484,11 @@ test "restoreActive turns bracketed paste off, as a panic hook does, and the lat
     defer raw.leave();
     raw.enableBracketedPaste(pty.slave);
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings(bracketed_paste_on, try pty.readWritten(&buf));
+    try testing.expectEqualStrings(bracketed_paste_on, try pty.readWritten(&buf, bracketed_paste_on.len));
     restoreActive();
-    try testing.expectEqualStrings(bracketed_paste_off, try pty.readWritten(&buf));
+    try testing.expectEqualStrings(bracketed_paste_off, try pty.readWritten(&buf, bracketed_paste_off.len));
     raw.leave();
-    try testing.expectEqualStrings("", try pty.readWritten(&buf));
+    try testing.expectEqualStrings("", try pty.readWritten(&buf, 0));
 }
 
 test "leave writes nothing when bracketed paste was never turned on (9d)" {
@@ -491,7 +498,7 @@ test "leave writes nothing when bracketed paste was never turned on (9d)" {
     var raw = try RawMode.enter(pty.slave);
     raw.leave();
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("", try pty.readWritten(&buf));
+    try testing.expectEqualStrings("", try pty.readWritten(&buf, 0));
 }
 
 test "a fatal signal turns bracketed paste off before it ends the process (9d)" {
@@ -517,7 +524,8 @@ test "a fatal signal turns bracketed paste off before it ends the process (9d)" 
         try testing.expect(linux.W.IFSIGNALED(st));
         try testing.expectEqual(sig, linux.W.TERMSIG(st));
         var buf: [64]u8 = undefined;
-        try testing.expectEqualStrings(bracketed_paste_on ++ bracketed_paste_off, try pty.readWritten(&buf));
+        const both = bracketed_paste_on ++ bracketed_paste_off;
+        try testing.expectEqualStrings(both, try pty.readWritten(&buf, both.len));
     }
 }
 

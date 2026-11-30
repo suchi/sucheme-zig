@@ -1166,9 +1166,9 @@ test "OsTerminal turns bracketed paste on with raw mode, and off when the line i
     const t = pt.terminal();
     try t.begin();
     var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings(term_posix.bracketed_paste_on, try pty.readWritten(&buf));
+    try testing.expectEqualStrings(term_posix.bracketed_paste_on, try pty.readWritten(&buf, term_posix.bracketed_paste_on.len));
     t.finish();
-    try testing.expectEqualStrings(term_posix.bracketed_paste_off, try pty.readWritten(&buf));
+    try testing.expectEqualStrings(term_posix.bracketed_paste_off, try pty.readWritten(&buf, term_posix.bracketed_paste_off.len));
 }
 
 test "Script reports the height it was given, and null by default" {
