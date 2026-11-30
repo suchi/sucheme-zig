@@ -514,7 +514,9 @@ pub fn replLines(gpa: std.mem.Allocator, files: ?sucheme.resolve.Files, process:
     defer incremental.deinit();
     var incomplete_ctx: IncompleteCheck = .{ .incremental = &incremental };
     reader.setIncomplete(.{ .ctx = &incomplete_ctx, .func = IncompleteCheck.isIncomplete });
-    // `Tab` の補完は、評価と同じインタプリタの束縛名を引く。`incomplete_ctx` と同じく、スタックを指す。
+    // `Tab` の補完は、評価と同じインタプリタの束縛名を引く。
+    // 注意: `complete_ctx` も `incomplete_ctx` と同じく、この関数のスタックにあり、読み手は関数を出たあとも
+    // 指したままである。戻ったあとに同じ読み手を使う呼び出しを足すときは、補完の問い合わせも外す(または作り直す)こと。
     var complete_ctx: CompleteQuery = .{ .interp = &interp };
     reader.setComplete(.{ .ctx = &complete_ctx, .func = CompleteQuery.names });
     reader.setContinuationPrompt(continuation_prompt);

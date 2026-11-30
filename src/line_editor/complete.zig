@@ -50,6 +50,18 @@ pub fn wordAt(text: []const u8, cursor: usize) ?Word {
                     i += 2;
                     continue;
                 }
+                if (c == '#' and i + 1 < end and text[i + 1] == ';') {
+                    // データコメントの印。行コメントではなく、区切りである。
+                    token = null;
+                    i += 2;
+                    continue;
+                }
+                if (c == ',' and i + 1 < end and text[i + 1] == '@') {
+                    // `,@` は、1つの記号である。`@` を語の一部に数えない。
+                    token = null;
+                    i += 2;
+                    continue;
+                }
                 if (c == '#' and i + 1 < end and text[i + 1] == '\\') {
                     // 文字の名前。次の1文字(UTF-8 の続きを含む)は、区切りでも語の一部である。
                     if (token == null) token = i;
@@ -282,6 +294,14 @@ test "wordAt does not complete in a string, a comment or a bar symbol" {
     try expectWord("|a\\|b", 5, null);
 }
 
+test "wordAt reads #; as a datum comment mark and ,@ as one mark, not as a comment and a word" {
+    try expectWord("(list #;1 ca", 12, "ca");
+    try expectWord("(list #;(a) ca", 14, "ca");
+    try expectWord("`(a ,@ca", 8, "ca");
+    try expectWord("`(a ,@", 6, null);
+    try expectWord("`(a ,ca", 7, "ca");
+}
+
 test "wordAt does not take a token that is not an identifier" {
     try expectWord("#t", 2, null);
     try expectWord("#\\a", 3, null);
@@ -324,6 +344,9 @@ test "isPlainName rejects the names that need bars" {
     try testing.expect(!isPlainName("a|b"));
     try testing.expect(!isPlainName("a\\b"));
     try testing.expect(!isPlainName("a\nb"));
+    try testing.expect(!isPlainName("a\tb"));
+    try testing.expect(!isPlainName("a\x01b"));
+    try testing.expect(!isPlainName("a\x7fb"));
     try testing.expect(!isPlainName("#a"));
 }
 

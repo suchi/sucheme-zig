@@ -2105,6 +2105,38 @@ test "the first Tab that cannot extend lists nothing, and another key between tw
     try testing.expect(std.mem.indexOf(u8, out.written(), "call/cc\n") == null);
 }
 
+test "typing a character between two Tabs resets the streak, so the second Tab does not list" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var set: NameSet = .{ .names = sample_names };
+    editor.complete = set.complete();
+    var script: Script = .{ .bytes = "(call\tx\x7f\t\r", .cols = 40 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const r = try editor.read(script.terminal(), &out.writer, "> ");
+    try testing.expectEqualStrings("(call", r.line);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "call/cc") == null);
+}
+
+test "after a list in a multi-line expression the line is drawn from a fresh state, with no move up" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var paren: ParenCheck = .{};
+    editor.incomplete = paren.incomplete();
+    var set: NameSet = .{ .names = sample_names };
+    editor.complete = set.complete();
+    var script: Script = .{ .bytes = "(a\r(call\t\t", .cols = 40 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try editor.read(script.terminal(), &out.writer, "> ");
+    const list = "call-with-values  call/cc\n";
+    const at = std.mem.indexOf(u8, out.written(), list) orelse return error.TestExpectedList;
+    const after = out.written()[at + list.len ..];
+    // 一覧の下は、新しい行頭である。前回の状態が残っていれば、`CSI n A` で一覧の上へ戻ってしまう。
+    try testing.expect(std.mem.indexOf(u8, after, "A") == null);
+    try testing.expect(std.mem.indexOf(u8, after, "(call") != null);
+}
+
 test "many candidates are counted, not listed" {
     var many: [30][]const u8 = undefined;
     var bufs: [30][4]u8 = undefined;
