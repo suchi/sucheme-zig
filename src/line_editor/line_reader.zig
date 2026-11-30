@@ -44,6 +44,7 @@ const history_mod = @import("history.zig");
 const History = history_mod.History;
 const history_file = @import("history_file.zig");
 const parens = @import("parens.zig");
+const complete_mod = @import("complete.zig");
 const render = @import("render.zig");
 const term_posix = @import("term_posix.zig");
 const term_windows = @import("term_windows.zig");
@@ -218,6 +219,21 @@ pub const Incomplete = struct {
     }
 };
 
+/// The query the editor asks on `Tab`: the names, starting with `prefix`, that complete a word (9b-2).
+///
+/// REPL が `Interpreter.boundNames` を包んで渡す。返すのは、`alloc` で確保した一覧で、呼び出し側が
+/// 解放する。名前の文字列は、次の評価(の GC)までしか有効でない。編集の間は評価が走らないので、
+/// 行編集は、問い合わせの直後に使い、すぐ捨てる(評価をはさんで持たない)。確保に失敗したときは、
+/// `error.OutOfMemory` を返す。
+pub const Complete = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, alloc: Allocator, prefix: []const u8) Allocator.Error![]const []const u8,
+
+    fn names(self: Complete, alloc: Allocator, prefix: []const u8) Allocator.Error![]const []const u8 {
+        return self.func(self.ctx, alloc, prefix);
+    }
+};
+
 /// Where `Editor` saves its history: the file, and the `std.Io` to reach it.
 pub const HistoryStore = struct {
     io: std.Io,
@@ -249,6 +265,13 @@ pub const Editor = struct {
     paste_text: std.ArrayList(u8) = .empty,
     /// 直前の貼り付けの文字が `CR` だった。続く `LF` は、同じ改行の一部として捨てる。
     paste_cr: bool = false,
+    /// `Tab` で、候補を問い合わせる(9b-2)。null なら、`Tab` はいつも文字として入る。
+    complete: ?Complete = null,
+    /// 直前のキーが、補完の `Tab` だった。続けて `Tab` を押して、補う文字が無いとき、候補を一覧する。
+    /// ほかのキーで偽に戻る。
+    tab_streak: bool = false,
+    /// 一覧する候補(`handleTab` が置き、`read` が書いて解放する)。名前は、次の評価まで有効である。
+    listing: ?[]const []const u8 = null,
 
     pub fn init(gpa: Allocator) Editor {
         return .{
@@ -264,6 +287,7 @@ pub const Editor = struct {
         self.endSearch();
         if (self.browser) |*b| b.deinit();
         self.paste_text.deinit(self.gpa);
+        self.dropListing();
         self.undo.deinit();
         self.buf.deinit();
         self.kill.deinit();
@@ -295,6 +319,8 @@ pub const Editor = struct {
         self.pasting = false;
         self.paste_text.clearRetainingCapacity();
         self.paste_cr = false;
+        self.tab_streak = false;
+        self.dropListing();
         self.browser = .init(self.gpa, &self.history);
         defer {
             self.endSearch();
@@ -328,6 +354,7 @@ pub const Editor = struct {
                         switch (try self.handleKey(d.key)) {
                             .none => {},
                             .redraw => try self.draw(term, out, prompt, true),
+                            .list => try self.writeListing(term, out, prompt),
                             .accept => {
                                 self.buf.moveToEnd();
                                 try self.draw(term, out, prompt, false);
@@ -351,7 +378,72 @@ pub const Editor = struct {
         }
     }
 
-    const Action = enum { none, redraw, accept, end, interrupt };
+    const Action = enum { none, redraw, list, accept, end, interrupt };
+
+    fn dropListing(self: *Editor) void {
+        if (self.listing) |l| self.gpa.free(l);
+        self.listing = null;
+    }
+
+    /// 候補の一覧を、編集中の行の下に書き、行を描き直す(9b-2)。
+    ///
+    /// 編集の行を、カーソルを末尾に置いて全体を描き(確定と同じ形)、改行してから一覧を書く。そのあと、
+    /// 前回の描画の状態を捨てて、カーソルを戻して描き直す。窓の描画(9c-2)でも、一覧の前に全体が
+    /// 一度書かれるので、一覧の上の行は重複しない。
+    fn writeListing(self: *Editor, term: Terminal, out: *std.Io.Writer, prompt: []const u8) std.Io.Writer.Error!void {
+        const names = self.listing orelse return;
+        defer self.dropListing();
+        const cursor = self.buf.cursor;
+        self.buf.moveToEnd();
+        try self.draw(term, out, prompt, false);
+        try out.writeAll("\n");
+        try complete_mod.writeList(out, names, term.columns(), term.rows());
+        self.buf.setCursor(cursor) catch {};
+        self.view = .{};
+        try self.draw(term, out, prompt, true);
+    }
+
+    /// `Tab`: カーソルの直前の語を、最上位の束縛名で補う(9b-2)。
+    ///
+    /// 補えるのは、候補の共通の接頭辞が語より長いときで、その差を挿入する。補えず、候補が複数あり、
+    /// 直前のキーも補完の `Tab` だったときは、候補を一覧する。語が無いとき(語の直後でない、文字列や
+    /// コメントの中)と、問い合わせが無いときは、これまでどおり、`Tab` を文字として入れる。
+    /// 候補が無いとき、補う物が無く候補が1つのときは、何もしない。
+    fn handleTab(self: *Editor) Allocator.Error!Action {
+        const hook = self.complete orelse return self.insertTab();
+        const word = complete_mod.wordAt(self.buf.text(), self.buf.cursor) orelse return self.insertTab();
+        const prefix = self.buf.text()[word.start..word.end];
+        // 名前は、問い合わせの直後に使って捨てる。評価は、この間に走らない。
+        const all = try hook.names(self.gpa, prefix);
+        defer self.gpa.free(all);
+        // そのまま書けない名前(`|a b|` が要るもの)は、候補に入れない。
+        var kept: std.ArrayList([]const u8) = .empty;
+        defer kept.deinit(self.gpa);
+        for (all) |name| {
+            if (complete_mod.isPlainName(name) and std.mem.startsWith(u8, name, prefix)) try kept.append(self.gpa, name);
+        }
+        if (kept.items.len == 0) return .none;
+        const was_streak = self.tab_streak;
+        self.tab_streak = true;
+        const common = complete_mod.commonPrefix(kept.items);
+        if (common.len > prefix.len) {
+            try check(self.undo.insertSlice(&self.buf, common[prefix.len..]));
+            self.kill.breakChain();
+            return .redraw;
+        }
+        if (kept.items.len > 1 and was_streak) {
+            // 一覧は `read` が書いて解放する。
+            self.listing = try kept.toOwnedSlice(self.gpa);
+            return .list;
+        }
+        return .none;
+    }
+
+    fn insertTab(self: *Editor) Allocator.Error!Action {
+        try check(self.undo.insertTyped(&self.buf, "\t"));
+        self.kill.breakChain();
+        return .redraw;
+    }
 
     fn shift(pending: *[keys.max_csi_len]u8, n: *usize, k: usize) void {
         std.mem.copyForwards(u8, pending[0 .. n.* - k], pending[k..n.*]);
@@ -393,6 +485,8 @@ pub const Editor = struct {
             else => false,
         };
         if (!vertical) self.goal_col = null;
+        // 補完の `Tab` の連なりは、ほかのキーで切れる(`Tab` だけが、`handleTab` で立て直す)。
+        if (!(key == .ctrl and key.ctrl == 0x09)) self.tab_streak = false;
         if (self.search != null) {
             if (try self.handleSearchKey(key)) |action| return action;
         }
@@ -506,11 +600,9 @@ pub const Editor = struct {
                 };
                 self.kill.breakChain();
             },
-            // Tab は、補完(7k)までは文字として入れる。貼り付けたコードの字下げを残すため。
-            0x09 => {
-                try check(self.undo.insertTyped(&self.buf, "\t"));
-                self.kill.breakChain();
-            },
+            // 問い合わせが無い、または語の直後でないときは、貼り付けたコードの字下げを残すため、
+            // 文字として入れる(`handleTab`)。
+            0x09 => return self.handleTab(),
             else => return .none,
         }
         return .redraw;
@@ -757,6 +849,14 @@ pub const LineReader = union(enum) {
         switch (self.*) {
             .dumb => {},
             .rich => |*r| r.editor.incomplete = hook,
+        }
+    }
+
+    /// Sets the query `rich` asks on `Tab` (see `Complete`). `dumb` has no use for it.
+    pub fn setComplete(self: *LineReader, hook: Complete) void {
+        switch (self.*) {
+            .dumb => {},
+            .rich => |*r| r.editor.complete = hook,
         }
     }
 
@@ -1876,4 +1976,257 @@ test "an entry with a trailing newline is saved as one correct line" {
     const bytes = try t.contents();
     defer testing.allocator.free(bytes);
     try testing.expectEqualStrings("(f\\n 1)\n(g)\n", bytes);
+}
+
+// ---- 補完(9b-2) ----
+
+/// 名前の集合を持ち、接頭辞で絞って返す問い合わせ。`boundNames` と同じく、バイト順に返す。
+const NameSet = struct {
+    names: []const []const u8,
+    queries: usize = 0,
+
+    fn complete(self: *NameSet) Complete {
+        return .{ .ctx = self, .func = query };
+    }
+
+    fn query(ctx: *anyopaque, alloc: Allocator, prefix: []const u8) Allocator.Error![]const []const u8 {
+        const self: *NameSet = @ptrCast(@alignCast(ctx));
+        self.queries += 1;
+        var list: std.ArrayList([]const u8) = .empty;
+        errdefer list.deinit(alloc);
+        for (self.names) |n| {
+            if (std.mem.startsWith(u8, n, prefix)) try list.append(alloc, n);
+        }
+        return list.toOwnedSlice(alloc);
+    }
+};
+
+const sample_names: []const []const u8 = &.{ "call-with-values", "call/cc", "car", "cdr", "display", "dynamic-wind" };
+
+fn expectCompleted(names: []const []const u8, bytes: []const u8, expected: []const []const u8) !void {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var set: NameSet = .{ .names = names };
+    editor.complete = set.complete();
+    var run = try runScript(&editor, bytes, expected.len);
+    defer run.deinit();
+    try testing.expectEqual(expected.len, run.results.items.len);
+    for (expected, 0..) |e, i| try testing.expectEqualStrings(e, run.line(i));
+}
+
+test "Tab with one candidate completes the name" {
+    try expectCompleted(sample_names, "(dis\t\r", &.{"(display"});
+    try expectCompleted(sample_names, "(ca\x01\x06\x06\x06\x06\t\r", &.{"(ca"}); // 候補は2つ、補う文字はない
+}
+
+test "Tab with several candidates extends to their common prefix" {
+    try expectCompleted(sample_names, "(cal\t\r", &.{"(call"});
+    try expectCompleted(sample_names, "(c\t\r", &.{"(c"});
+    // `d` は display と dynamic-wind の2つで、共通の接頭辞は `d` だけである。
+    try expectCompleted(sample_names, "(d\t\r", &.{"(d"});
+}
+
+test "Tab completes the word before the cursor and leaves the text after it" {
+    try expectCompleted(sample_names, "(dis 1)\x02\x02\x02\t\r", &.{"(display 1)"});
+}
+
+test "Tab with no candidate, or on a complete name, changes nothing" {
+    try expectCompleted(sample_names, "(zzz\t\r", &.{"(zzz"});
+    try expectCompleted(sample_names, "(car\t\r", &.{"(car"});
+    try expectCompleted(sample_names, "(display\t\r", &.{"(display"});
+}
+
+test "Tab is a character where there is no word to complete" {
+    try expectCompleted(sample_names, "\t\r", &.{"\t"});
+    try expectCompleted(sample_names, "(car \t\r", &.{"(car \t"});
+    try expectCompleted(sample_names, "(car)\t\r", &.{"(car)\t"});
+    try expectCompleted(sample_names, "#t\t\r", &.{"#t\t"});
+}
+
+test "Tab does not complete in a string, a line comment or a bar symbol" {
+    try expectCompleted(sample_names, "\"dis\t\r", &.{"\"dis\t"});
+    try expectCompleted(sample_names, "; dis\t\r", &.{"; dis\t"});
+    try expectCompleted(sample_names, "|dis\t\r", &.{"|dis\t"});
+    // 閉じた文字列のあとは、補完する。
+    try expectCompleted(sample_names, "\"a\" dis\t\r", &.{"\"a\" display"});
+}
+
+test "Tab is a character when there is no query" {
+    try expectLines("(dis\t\r", &.{"(dis\t"});
+}
+
+test "a name that needs bars is not a candidate" {
+    try expectCompleted(&.{ "a b", "a|c", "ax" }, "a\t\r", &.{"ax"});
+}
+
+test "Tab inside a bracketed paste is not a completion" {
+    try expectCompleted(sample_names, paste_on ++ "(dis\t" ++ paste_off ++ "\r", &.{"(dis\t"});
+    // 貼り付けのあとの `Tab` は、補完である。
+    try expectCompleted(sample_names, paste_on ++ "(dis" ++ paste_off ++ "\t\r", &.{"(display"});
+}
+
+test "the query is asked on every completing Tab, and not for the Tab that goes in as a character" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var set: NameSet = .{ .names = sample_names };
+    editor.complete = set.complete();
+    var run = try runScript(&editor, "(dis\t\t \t\r", 1);
+    defer run.deinit();
+    try testing.expectEqual(@as(usize, 2), set.queries);
+}
+
+test "the second Tab lists the candidates under the line, and the line is drawn again" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var set: NameSet = .{ .names = sample_names };
+    editor.complete = set.complete();
+    // 1回目は、補う文字が無いので何もしない。2回目で一覧する。
+    var script: Script = .{ .bytes = "(call\t\t\r", .cols = 40 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const r = try editor.read(script.terminal(), &out.writer, "> ");
+    try testing.expectEqualStrings("(call", r.line);
+    const list = "\ncall-with-values  call/cc\n";
+    const at = std.mem.indexOf(u8, out.written(), list) orelse return error.TestExpectedList;
+    // 一覧は1回だけで、そのあとに行を描き直す。
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "call/cc"));
+    try testing.expect(std.mem.indexOf(u8, out.written()[at + list.len ..], "> (call") != null);
+}
+
+test "the first Tab that cannot extend lists nothing, and another key between two Tabs resets the streak" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var set: NameSet = .{ .names = sample_names };
+    editor.complete = set.complete();
+    var script: Script = .{ .bytes = "(call\t\x06\t\r", .cols = 40 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try editor.read(script.terminal(), &out.writer, "> ");
+    try testing.expect(std.mem.indexOf(u8, out.written(), "call/cc\n") == null);
+}
+
+test "typing a character between two Tabs resets the streak, so the second Tab does not list" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var set: NameSet = .{ .names = sample_names };
+    editor.complete = set.complete();
+    var script: Script = .{ .bytes = "(call\tx\x7f\t\r", .cols = 40 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const r = try editor.read(script.terminal(), &out.writer, "> ");
+    try testing.expectEqualStrings("(call", r.line);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "call/cc") == null);
+}
+
+test "after a list in a multi-line expression the line is drawn from a fresh state, with no move up" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var paren: ParenCheck = .{};
+    editor.incomplete = paren.incomplete();
+    var set: NameSet = .{ .names = sample_names };
+    editor.complete = set.complete();
+    var script: Script = .{ .bytes = "(a\r(call\t\t", .cols = 40 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try editor.read(script.terminal(), &out.writer, "> ");
+    const list = "call-with-values  call/cc\n";
+    const at = std.mem.indexOf(u8, out.written(), list) orelse return error.TestExpectedList;
+    const after = out.written()[at + list.len ..];
+    // 一覧の下は、新しい行頭である。前回の状態が残っていれば、`CSI n A` で一覧の上へ戻ってしまう。
+    try testing.expect(std.mem.indexOf(u8, after, "A") == null);
+    try testing.expect(std.mem.indexOf(u8, after, "(call") != null);
+}
+
+test "many candidates are counted, not listed" {
+    var many: [30][]const u8 = undefined;
+    var bufs: [30][4]u8 = undefined;
+    for (&many, 0..) |*m, i| m.* = std.fmt.bufPrint(&bufs[i], "x{d:0>2}", .{i}) catch unreachable;
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var set: NameSet = .{ .names = &many };
+    editor.complete = set.complete();
+    var script: Script = .{ .bytes = "x\t\t\r", .cols = 10, .height = 10 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const r = try editor.read(script.terminal(), &out.writer, "> ");
+    try testing.expectEqualStrings("x", r.line);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\n30 candidates\n") != null);
+}
+
+test "the list under a windowed edit line is followed by a window, not by the whole text" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var paren: ParenCheck = .{};
+    editor.incomplete = paren.incomplete();
+    var set: NameSet = .{ .names = sample_names };
+    editor.complete = set.complete();
+    // 高さ 5 の端末で、5 行を超える式の途中で一覧する。入力の終わりで読みを終えるので、一覧のあとの
+    // 出力は、行の描き直しだけである。
+    var script: Script = .{ .bytes = "(a\rb\rc\rd\re\rf\r(call\t\t", .cols = 40, .height = 5 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try editor.read(script.terminal(), &out.writer, "> ");
+    const list = "call-with-values  call/cc\n";
+    const at = std.mem.indexOf(u8, out.written(), list) orelse return error.TestExpectedList;
+    const after = out.written()[at + list.len ..];
+    try testing.expect(std.mem.indexOf(u8, after, "(call") != null);
+    try testing.expect(std.mem.count(u8, after, "\n") <= 4);
+}
+
+test "completion agrees with the definition of a prefix on random names and lines" {
+    var prng: std.Random.DefaultPrng = .init(0x9b2);
+    const rand = prng.random();
+    const alphabet = "ab-c";
+    for (0..400) |_| {
+        var storage: [12][5]u8 = undefined;
+        var names: [12][]const u8 = undefined;
+        const count = rand.uintAtMost(usize, 12);
+        for (0..count) |i| {
+            const len = 1 + rand.uintLessThan(usize, 4);
+            for (0..len) |k| storage[i][k] = alphabet[rand.uintLessThan(usize, alphabet.len)];
+            names[i] = storage[i][0..len];
+        }
+        std.mem.sort([]const u8, names[0..count], {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        var word: [3]u8 = undefined;
+        const wlen = 1 + rand.uintLessThan(usize, 3);
+        for (0..wlen) |k| word[k] = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        // 期待: 接頭辞の一致の定義から、候補を1文字ずつ数えて求める。
+        var matches: [12][]const u8 = undefined;
+        var m: usize = 0;
+        for (names[0..count]) |n| {
+            if (n.len >= wlen and std.mem.eql(u8, n[0..wlen], word[0..wlen])) {
+                matches[m] = n;
+                m += 1;
+            }
+        }
+        var expected_len: usize = wlen;
+        if (m > 0) {
+            while (true) {
+                const first = matches[0];
+                if (expected_len >= first.len) break;
+                var all = true;
+                for (matches[1..m]) |n| {
+                    if (expected_len >= n.len or n[expected_len] != first[expected_len]) all = false;
+                }
+                if (!all) break;
+                expected_len += 1;
+            }
+        }
+        const expected_text = if (m > 0) matches[0][0..expected_len] else word[0..wlen];
+        var input: [8]u8 = undefined;
+        @memcpy(input[0..wlen], word[0..wlen]);
+        input[wlen] = '\t';
+        input[wlen + 1] = '\r';
+        var editor: Editor = .init(testing.allocator);
+        defer editor.deinit();
+        var set: NameSet = .{ .names = names[0..count] };
+        editor.complete = set.complete();
+        var run = try runScript(&editor, input[0 .. wlen + 2], 1);
+        defer run.deinit();
+        try testing.expectEqualStrings(expected_text, run.line(0));
+    }
 }

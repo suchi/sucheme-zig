@@ -416,6 +416,17 @@ const IncompleteCheck = struct {
     }
 };
 
+/// The query `rich` asks on `Tab`: the names bound at the top level that start with the prefix (9b-2).
+const CompleteQuery = struct {
+    interp: *const sucheme.Interpreter,
+
+    /// 名前の文字列は、次の評価まで有効である。読み手は、問い合わせの直後に使って捨てる。
+    fn names(ctx: *anyopaque, alloc: std.mem.Allocator, prefix: []const u8) std.mem.Allocator.Error![]const []const u8 {
+        const self: *CompleteQuery = @ptrCast(@alignCast(ctx));
+        return self.interp.boundNames(alloc, prefix);
+    }
+};
+
 /// The machine steps one slice of an evaluation runs before the REPL looks at the evaluation again.
 ///
 /// Why: 周回のたびに、`stepEval` の出入り(予算の設定、停止した機械のレジスタの書き出しと
@@ -503,6 +514,11 @@ pub fn replLines(gpa: std.mem.Allocator, files: ?sucheme.resolve.Files, process:
     defer incremental.deinit();
     var incomplete_ctx: IncompleteCheck = .{ .incremental = &incremental };
     reader.setIncomplete(.{ .ctx = &incomplete_ctx, .func = IncompleteCheck.isIncomplete });
+    // `Tab` の補完は、評価と同じインタプリタの束縛名を引く。
+    // 注意: `complete_ctx` も `incomplete_ctx` と同じく、この関数のスタックにあり、読み手は関数を出たあとも
+    // 指したままである。戻ったあとに同じ読み手を使う呼び出しを足すときは、補完の問い合わせも外す(または作り直す)こと。
+    var complete_ctx: CompleteQuery = .{ .interp = &interp };
+    reader.setComplete(.{ .ctx = &complete_ctx, .func = CompleteQuery.names });
     reader.setContinuationPrompt(continuation_prompt);
     // 継続行の保留。エントリ層は確保を起動と終了に限るので、固定長にする。
     var pending: [max_line]u8 = undefined;
@@ -1908,6 +1924,26 @@ test "the editing repl keeps output that does not end a line, by starting the pr
     _ = try replLines(std.testing.allocator, null, .{}, &reader, &in, &out.interface, &err.writer);
     // "tail" のあとに改行が入ってから、次のプロンプトが行頭から描かれる。
     try std.testing.expect(std.mem.indexOf(u8, sink.written(), "tail\n\r\x1b[J> ") != null);
+}
+
+test "Tab in the editing repl completes the names the session has bound, including a definition made on an earlier line (9b-2)" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err.deinit();
+    var script: line_editor.line_reader.Script = .{ .bytes = "(import (scheme base) (scheme write))\r(define zzz-long-name 7)\r(dis\t zzz-l\t)\r\x04" };
+    var in: std.Io.Reader = .fixed("");
+    var reader: LineReader = .{ .rich = .{
+        .editor = .init(std.testing.allocator),
+        .terminal = script.terminal(),
+        .fallback = .{ .in = &in },
+    } };
+    defer reader.deinit();
+    _ = try replLines(std.testing.allocator, null, .{}, &reader, &in, &out.writer, &err.writer);
+    try std.testing.expectEqualStrings("", err.written());
+    // 補った式 `(display zzz-long-name)` が評価され、7 が出る。
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "(display zzz-long-name)") != null);
 }
 
 test {
