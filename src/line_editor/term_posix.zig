@@ -491,6 +491,19 @@ test "restoreActive turns bracketed paste off, as a panic hook does, and the lat
     try testing.expectEqualStrings("", try pty.readWritten(&buf, 0));
 }
 
+test "bracketed paste is not turned on after leave, and nothing is left to turn off (9d)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try Pty.open();
+    defer pty.close();
+    var raw = try RawMode.enter(pty.slave);
+    raw.leave();
+    raw.enableBracketedPaste(pty.slave);
+    try testing.expect(paste_fd.load(.acquire) < 0);
+    restoreActive();
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("", try pty.readWritten(&buf, 0));
+}
+
 test "leave writes nothing when bracketed paste was never turned on (9d)" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const pty = try Pty.open();

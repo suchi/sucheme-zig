@@ -313,6 +313,13 @@ pub const Editor = struct {
             pending[n] = byte;
             n += 1;
             while (n > 0) {
+                // 貼り付けの本文が `ESC O` で終わると、続く終わりの印の `ESC` まで、`ESC O ESC` の
+                // 3バイトの不明な列として解読が消費する。終わりの印が消えて、貼り付けが終わらなくなる。
+                // 本文の `ESC O` は使わない(どのみち捨てる)ので、2バイトだけ捨てて、`ESC` を残す。
+                if (self.pasting and n >= 3 and pending[0] == 0x1B and pending[1] == 'O' and pending[2] == 0x1B) {
+                    shift(&pending, &n, 2);
+                    continue;
+                }
                 switch (keys.decode(pending[0..n])) {
                     .need_more => break,
                     .invalid => |k| shift(&pending, &n, k),
@@ -1538,6 +1545,18 @@ test "a paste that ends the input keeps nothing, and the end marker alone does n
     defer run.deinit();
     try testing.expect(run.results.items[0] == .end);
     try expectLines(paste_off ++ "z\r", &.{"z"});
+}
+
+test "a paste that ends with ESC O still ends at its end marker" {
+    // `keys.decode` は `ESC O ESC` を3バイトの不明な列として消費する。貼り付けの間は、終わりの印の
+    // `ESC` を食わせない。
+    try expectLines(paste_on ++ "a\x1bO" ++ paste_off ++ "b\r", &.{"ab"});
+}
+
+test "the run of kills ends at the end of a paste" {
+    // "cd" を切り取り、"X" を貼り、"X" を切り取る。連なりが切れていれば、別の項目になり、
+    // `Ctrl-Y` は "X" だけを戻す(連なっていれば、"cd" も混ざる)。
+    try expectLines("ab cd\x17" ++ paste_on ++ "X" ++ paste_off ++ "\x17\x19\r", &.{"ab X"});
 }
 
 test "a paste in the incremental search takes the found entry first" {
