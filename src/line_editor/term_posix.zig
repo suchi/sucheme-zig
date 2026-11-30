@@ -1,19 +1,22 @@
 //! POSIX terminal boundary of the line editor: raw mode, byte input, terminal width.
 //!
 //! 行編集(docs/plans/0021-stage7-8-early-parts.md の 7h、ADR-0049)の中で、OS に触れる
-//! コードはこのファイルに閉じる。境界は次の5つである。Windows 版(7i の `term_windows.zig`)は、
+//! コードはこのファイルに閉じる。境界は次のとおりである。Windows 版(7i の `term_windows.zig`)は、
 //! 同じ形の関数を持つ(`RawMode.enter` だけ、入力と出力の2つのハンドルを取る)。
 //!
 //! - `isInteractive`: 入力と出力の両方が端末か。端末でなければ、呼び出し側は `dumb` を使う。
 //! - `RawMode.enter` と `RawMode.leave`: 生モードに入る、元に戻す。
 //! - `RawMode.read`: 入力から複数バイトを読む。
+//! - `RawMode.enableBracketedPaste`: 括弧つき貼り付け(9d)を有効にする。戻す経路は、生モードと同じ。
 //! - `columns`: 端末の幅(列数)を取る。
 //! - `rows`: 端末の高さ(行数)を取る。分からないときは null で、呼び出し側はこれまでどおりに描く。
 //!
 //! Windows などの未対応の OS では、コンパイルは通り、`isInteractive` は常に false、
 //! `RawMode.enter` は `error.Unsupported` を返す。
 //!
-//! 生モードで端末が戻らなくなることが、このファイルで一番の危険である。元に戻す経路は4つある。
+//! 生モードで端末が戻らなくなることが、このファイルで一番の危険である。括弧つき貼り付けの有効化
+//! (`CSI ? 2004 h`)も、端末の状態を変えるので、同じ経路で無効化(`CSI ? 2004 l`)する。
+//! 元に戻す経路は4つある。
 //!
 //! - 正常: 呼び出し側が `defer raw.leave()` を置く。`leave` は何度呼んでも安全である。
 //! - 信号: `SIGINT` `SIGTERM` `SIGHUP` `SIGQUIT` のハンドラが、端末を戻し、既定の動作に戻して
@@ -155,9 +158,38 @@ var previous_actions: [fatal_signals.len]posix.Sigaction = undefined;
 /// 有効でなければ何もしない。
 pub fn restoreActive() void {
     if (!supported) return;
+    disableBracketedPaste();
     const fd = active_fd.load(.acquire);
     if (fd < 0) return;
     posix.tcsetattr(fd, .DRAIN, active_saved) catch {};
+}
+
+/// 括弧つき貼り付けを有効にする、無効にする、端末への列(DEC の私的モード 2004)。
+pub const bracketed_paste_on = "\x1b[?2004h";
+pub const bracketed_paste_off = "\x1b[?2004l";
+
+/// 括弧つき貼り付けを有効にした出力の fd。有効でなければ -1 である。
+///
+/// Why: 戻す経路(信号のハンドラ、panic)は引数を持てないので、`active_fd` と同じく、プロセス全体の
+/// 状態に置く。戻す側は `swap` で -1 にして、二重に書かない。
+var paste_fd: std.atomic.Value(i32) = .init(-1);
+
+/// 端末に `bytes` を書く。信号のハンドラからも呼ばれるので、メモリの確保や標準ライブラリの入出力を
+/// 使わない。失敗は無視する(戻せない端末には、できることが無い)。
+fn writeRaw(fd: posix.fd_t, bytes: []const u8) void {
+    if (!supported) return;
+    if (builtin.os.tag == .linux and !builtin.link_libc) {
+        _ = std.os.linux.write(fd, bytes.ptr, bytes.len);
+    } else {
+        _ = posix.system.write(fd, bytes.ptr, bytes.len);
+    }
+}
+
+/// Turns bracketed paste off on the terminal where it was turned on. Does nothing otherwise.
+fn disableBracketedPaste() void {
+    const fd = paste_fd.swap(-1, .acq_rel);
+    if (fd < 0) return;
+    writeRaw(fd, bracketed_paste_off);
 }
 
 fn onFatalSignal(sig: posix.SIG) callconv(.c) void {
@@ -201,9 +233,24 @@ pub const RawMode = struct {
         if (!supported) return;
         if (self.left) return;
         self.left = true;
+        disableBracketedPaste();
         posix.tcsetattr(self.fd, .DRAIN, self.saved) catch {};
         removeHandlers();
         active_fd.store(-1, .release);
+    }
+
+    /// Turns bracketed paste on, on the terminal behind `out`. `leave`, a fatal signal and
+    /// `restoreActive` turn it off again.
+    ///
+    /// 生モードの間だけ有効にする。評価の間は端末が元の設定に戻るので、評価中のプログラムの出力と
+    /// `read` は、貼り付けの印を受け取らない。対応しない端末は、この列を無視する(貼り付けは
+    /// これまでどおり、1文字ずつ届く)。
+    pub fn enableBracketedPaste(self: *const RawMode, out: posix.fd_t) void {
+        if (!supported) return;
+        if (self.left) return;
+        // 先に印を立てる。書いたあとで信号が来ても、戻す側が無効にする列を書く。
+        paste_fd.store(out, .release);
+        writeRaw(out, bracketed_paste_on);
     }
 
     /// Reads at least one byte, up to `buf.len`. Returns 0 at the end of input.
@@ -319,6 +366,15 @@ pub const Pty = struct {
         _ = posix.system.close(self.master);
     }
 
+    /// 親の側(端末に書かれたもの)に届いているバイトを、最大 `buf.len` まで読む。無ければ、短く待って
+    /// から空を返す(届くはずのバイトが無いときに、テストが止まらないようにする)。
+    pub fn readWritten(self: Pty, buf: []u8) ![]u8 {
+        var fds = [_]posix.pollfd{.{ .fd = self.master, .events = posix.POLL.IN, .revents = 0 }};
+        if (try posix.poll(&fds, 200) == 0) return buf[0..0];
+        const n = try posix.read(self.master, buf);
+        return buf[0..n];
+    }
+
     pub fn setSize(self: Pty, height: u16, width: u16) !void {
         var ws: posix.winsize = .{ .row = height, .col = width, .xpixel = 0, .ypixel = 0 };
         if (std.os.linux.ioctl(self.slave, posix.T.IOCSWINSZ, @intFromPtr(&ws)) != 0) return error.SkipZigTest;
@@ -395,6 +451,74 @@ test "restoreActive puts the terminal back, as the signal handler and a panic ho
     restoreActive();
     const after = try posix.tcgetattr(pty.slave);
     try testing.expectEqualSlices(u8, std.mem.asBytes(&before), std.mem.asBytes(&after));
+}
+
+test "bracketed paste is turned on after raw mode, and leave turns it off, once (9d)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try Pty.open();
+    defer pty.close();
+    var raw = try RawMode.enter(pty.slave);
+    raw.enableBracketedPaste(pty.slave);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(bracketed_paste_on, try pty.readWritten(&buf));
+    raw.leave();
+    try testing.expectEqualStrings(bracketed_paste_off, try pty.readWritten(&buf));
+    // 2回目の `leave` と `restoreActive` は、もう書かない。
+    raw.leave();
+    restoreActive();
+    try testing.expectEqualStrings("", try pty.readWritten(&buf));
+}
+
+test "restoreActive turns bracketed paste off, as a panic hook does, and the later leave does not write again (9d)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try Pty.open();
+    defer pty.close();
+    var raw = try RawMode.enter(pty.slave);
+    defer raw.leave();
+    raw.enableBracketedPaste(pty.slave);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(bracketed_paste_on, try pty.readWritten(&buf));
+    restoreActive();
+    try testing.expectEqualStrings(bracketed_paste_off, try pty.readWritten(&buf));
+    raw.leave();
+    try testing.expectEqualStrings("", try pty.readWritten(&buf));
+}
+
+test "leave writes nothing when bracketed paste was never turned on (9d)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try Pty.open();
+    defer pty.close();
+    var raw = try RawMode.enter(pty.slave);
+    raw.leave();
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("", try pty.readWritten(&buf));
+}
+
+test "a fatal signal turns bracketed paste off before it ends the process (9d)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    for ([_]posix.SIG{ .INT, .TERM, .HUP, .QUIT }) |sig| {
+        const pty = try Pty.open();
+        defer pty.close();
+        const rc = linux.fork();
+        if (posix.errno(rc) != .SUCCESS) return error.SkipZigTest;
+        if (rc == 0) {
+            // 子: 無視されている信号を、既定の動作に揃える(上の同種のテストと同じ理由)。
+            const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+            posix.sigaction(sig, &dfl, null);
+            const raw = RawMode.enter(pty.slave) catch linux.exit_group(98);
+            raw.enableBracketedPaste(pty.slave);
+            _ = linux.kill(linux.getpid(), sig);
+            linux.exit_group(99);
+        }
+        var status: i32 = 0;
+        try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, 0));
+        const st: u32 = @bitCast(status);
+        try testing.expect(linux.W.IFSIGNALED(st));
+        try testing.expectEqual(sig, linux.W.TERMSIG(st));
+        var buf: [64]u8 = undefined;
+        try testing.expectEqualStrings(bracketed_paste_on ++ bracketed_paste_off, try pty.readWritten(&buf));
+    }
 }
 
 test "restoreActive does nothing when raw mode is not active" {
