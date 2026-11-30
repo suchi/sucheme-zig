@@ -1,11 +1,12 @@
 //! Windows console boundary of the line editor: raw mode, byte input, terminal width.
 //!
 //! 行編集(docs/plans/0021-stage7-8-early-parts.md の 7i、ADR-0049)の中で、Windows の OS に
-//! 触れるコードはこのファイルに閉じる。境界は `term_posix.zig`(7h)と同じ5つである。
+//! 触れるコードはこのファイルに閉じる。境界は `term_posix.zig`(7h)と同じである。
 //!
 //! - `isInteractive`: 入力と出力の両方がコンソールか。そうでなければ、呼び出し側は `dumb` を使う。
 //! - `RawMode.enter` と `RawMode.leave`: 生モードに入る、元に戻す。
 //! - `RawMode.read`: 入力から複数バイトを読む。
+//! - `RawMode.enableBracketedPaste`: 括弧つき貼り付け(9d)を有効にする。戻す経路は、生モードと同じ。
 //! - `columns`: コンソールの幅(列数)を取る。
 //! - `rows`: コンソールの見えている窓の高さ(行数)を取る。分からないときは null である。
 //!
@@ -132,6 +133,7 @@ const k32 = struct {
     extern "kernel32" fn SetConsoleOutputCP(cp: u32) callconv(.winapi) Bool;
     extern "kernel32" fn GetConsoleScreenBufferInfo(console: Handle, info: *ScreenBufferInfo) callconv(.winapi) Bool;
     extern "kernel32" fn ReadFile(file: Handle, buf: [*]u8, len: u32, read: ?*u32, overlapped: ?*anyopaque) callconv(.winapi) Bool;
+    extern "kernel32" fn WriteFile(file: Handle, buf: [*]const u8, len: u32, written: ?*u32, overlapped: ?*anyopaque) callconv(.winapi) Bool;
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
     extern "kernel32" fn SetConsoleCtrlHandler(handler: ?*const fn (u32) callconv(.winapi) Bool, add: Bool) callconv(.winapi) Bool;
 };
@@ -195,7 +197,22 @@ var active: std.atomic.Value(bool) = .init(false);
 var active_saved: Saved = undefined;
 var ctrl_handler_installed: bool = false;
 
+/// 括弧つき貼り付けの有効化と無効化の列(`term_posix.zig` と同じ)。
+pub const bracketed_paste_on = "\x1b[?2004h";
+pub const bracketed_paste_off = "\x1b[?2004l";
+
+/// 括弧つき貼り付けを有効にしているか。`restore` が、有効にしていたときだけ無効の列を書く。
+var paste_enabled: std.atomic.Value(bool) = .init(false);
+
+fn writeConsole(h: Handle, bytes: []const u8) void {
+    if (!supported) return;
+    var n: u32 = 0;
+    _ = k32.WriteFile(h, bytes.ptr, @intCast(bytes.len), &n, null);
+}
+
 fn restore(s: Saved) void {
+    // 出力のモードを戻す前に書く(VT の処理が有効なうちに、列を解釈させる)。
+    if (paste_enabled.swap(false, .acq_rel)) writeConsole(s.out, bracketed_paste_off);
     _ = k32.SetConsoleMode(s.in, s.in_mode);
     _ = k32.SetConsoleMode(s.out, s.out_mode);
     _ = k32.SetConsoleCP(s.in_cp);
@@ -271,6 +288,19 @@ pub const RawMode = struct {
             ctrl_handler_installed = false;
         }
         active.store(false, .release);
+    }
+
+    /// Turns bracketed paste on, on the console `out`. `leave`, a console event and `restoreActive`
+    /// turn it off again (through `restore`).
+    ///
+    /// Why: `rawOutputMode` が VT の処理を有効にしているので、列は端末(Windows Terminal など)へ
+    /// 届く。対応しない端末(古いコンソールのホスト)は、列を無視するので、貼り付けは、これまでどおり
+    /// 1文字ずつ届く。この関数の動作は、Windows の実機では確かめていない(9y)。
+    pub fn enableBracketedPaste(self: *const RawMode, out: Handle) void {
+        if (!supported) return;
+        if (self.left) return;
+        paste_enabled.store(true, .release);
+        writeConsole(out, bracketed_paste_on);
     }
 
     /// Reads at least one byte, up to `buf.len`. Returns 0 at the end of input.

@@ -162,6 +162,8 @@ pub const OsTerminal = struct {
             term_os.RawMode.enter(self.in_fd, self.out_fd)
         else
             term_os.RawMode.enter(self.in_fd)) catch return error.Unavailable;
+        // 括弧つき貼り付け(9d)。戻すのは `RawMode.leave`、信号、panic の復元で、生モードと同じ経路である。
+        self.raw.?.enableBracketedPaste(self.out_fd);
     }
 
     fn finishFn(ctx: *anyopaque) void {
@@ -241,6 +243,12 @@ pub const Editor = struct {
     goal_col: ?usize = null,
     /// 履歴の保存先(7n)。null なら保存しない。
     store: ?HistoryStore = null,
+    /// 括弧つき貼り付けの本文の途中か(9d)。1行の間だけの状態で、`read` の頭で戻す。
+    pasting: bool = false,
+    /// 貼り付けの本文。終わりの印で、1回でバッファに入れる(描画も1回で済む)。
+    paste_text: std.ArrayList(u8) = .empty,
+    /// 直前の貼り付けの文字が `CR` だった。続く `LF` は、同じ改行の一部として捨てる。
+    paste_cr: bool = false,
 
     pub fn init(gpa: Allocator) Editor {
         return .{
@@ -255,6 +263,7 @@ pub const Editor = struct {
     pub fn deinit(self: *Editor) void {
         self.endSearch();
         if (self.browser) |*b| b.deinit();
+        self.paste_text.deinit(self.gpa);
         self.undo.deinit();
         self.buf.deinit();
         self.kill.deinit();
@@ -283,6 +292,9 @@ pub const Editor = struct {
         self.kill.breakChain();
         self.view = .{};
         self.goal_col = null;
+        self.pasting = false;
+        self.paste_text.clearRetainingCapacity();
+        self.paste_cr = false;
         self.browser = .init(self.gpa, &self.history);
         defer {
             self.endSearch();
@@ -301,6 +313,13 @@ pub const Editor = struct {
             pending[n] = byte;
             n += 1;
             while (n > 0) {
+                // 貼り付けの本文が `ESC O` で終わると、続く終わりの印の `ESC` まで、`ESC O ESC` の
+                // 3バイトの不明な列として解読が消費する。終わりの印が消えて、貼り付けが終わらなくなる。
+                // 本文の `ESC O` は使わない(どのみち捨てる)ので、2バイトだけ捨てて、`ESC` を残す。
+                if (self.pasting and n >= 3 and pending[0] == 0x1B and pending[1] == 'O' and pending[2] == 0x1B) {
+                    shift(&pending, &n, 2);
+                    continue;
+                }
                 switch (keys.decode(pending[0..n])) {
                     .need_more => break,
                     .invalid => |k| shift(&pending, &n, k),
@@ -377,6 +396,7 @@ pub const Editor = struct {
         if (self.search != null) {
             if (try self.handleSearchKey(key)) |action| return action;
         }
+        if (self.pasting) return self.handlePasteKey(key);
         switch (key) {
             .insert => |cp| {
                 var tmp: [4]u8 = undefined;
@@ -395,10 +415,60 @@ pub const Editor = struct {
             .home => self.move(Buffer.moveToLineStart),
             .end => self.move(Buffer.moveToLineEnd),
             .delete => try self.deleteRange(self.buf.rangeForwardChar()),
-            // 括弧つき貼り付けは有効にしていない。割り当ての無い列は無視する。
-            .paste_begin, .paste_end, .unknown => return .none,
+            // 貼り付けの本文は、終わりの印まで溜める(9d)。始まりまで描かないので、再描画は要らない。
+            .paste_begin => {
+                self.pasting = true;
+                self.paste_text.clearRetainingCapacity();
+                self.paste_cr = false;
+                return .none;
+            },
+            // 始まりの印が無い終わりの印と、割り当ての無い列は無視する。
+            .paste_end, .unknown => return .none,
         }
         return .redraw;
+    }
+
+    /// 貼り付けの本文のキー(9d)。文字、改行、`Tab` は、そのまま溜める。ほかのキーは本文でも
+    /// 命令でもないので捨てる。ただし `Ctrl-C` だけは、終わりの印が届かない端末からも抜けられるよう、
+    /// 行を捨てる命令として効かせる。
+    ///
+    /// Why: `CR`、`LF`、`CRLF` はどれも1つの改行にする(バッファは `\r` を持てない)。端末は、
+    /// 貼り付けの改行を `CR` で送ることが多い。
+    fn handlePasteKey(self: *Editor, key: Key) Allocator.Error!Action {
+        const cr = self.paste_cr;
+        self.paste_cr = false;
+        switch (key) {
+            .insert => |cp| {
+                var tmp: [4]u8 = undefined;
+                const len = std.unicode.utf8Encode(cp, &tmp) catch return .none;
+                try self.paste_text.appendSlice(self.gpa, tmp[0..len]);
+            },
+            .ctrl => |c| switch (c) {
+                0x03 => {
+                    self.pasting = false;
+                    self.paste_text.clearRetainingCapacity();
+                    return .interrupt;
+                },
+                0x0D => {
+                    try self.paste_text.append(self.gpa, '\n');
+                    self.paste_cr = true;
+                },
+                0x0A => if (!cr) try self.paste_text.append(self.gpa, '\n'),
+                0x09 => try self.paste_text.append(self.gpa, '\t'),
+                else => {},
+            },
+            .paste_end => {
+                self.pasting = false;
+                if (self.paste_text.items.len > 0) {
+                    try check(self.undo.insertSlice(&self.buf, self.paste_text.items));
+                    self.paste_text.clearRetainingCapacity();
+                }
+                self.kill.breakChain();
+                return .redraw;
+            },
+            else => {},
+        }
+        return .none;
     }
 
     fn handleCtrl(self: *Editor, c: u8) Allocator.Error!Action {
@@ -1094,6 +1164,20 @@ test "OsTerminal carries the size of a pseudo terminal through the Terminal boun
     try testing.expectEqual(@as(?usize, null), t.rows());
 }
 
+test "OsTerminal turns bracketed paste on with raw mode, and off when the line is done (9d)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try term_posix.Pty.open();
+    defer pty.close();
+    var in: std.Io.Reader = .fixed("");
+    var pt: OsTerminal = .{ .in = &in, .in_fd = pty.slave, .out_fd = pty.slave };
+    const t = pt.terminal();
+    try t.begin();
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(term_posix.bracketed_paste_on, try pty.readWritten(&buf, term_posix.bracketed_paste_on.len));
+    t.finish();
+    try testing.expectEqualStrings(term_posix.bracketed_paste_off, try pty.readWritten(&buf, term_posix.bracketed_paste_off.len));
+}
+
 test "Script reports the height it was given, and null by default" {
     var s: Script = .{ .bytes = "" };
     try testing.expectEqual(@as(?usize, null), s.terminal().rows());
@@ -1409,6 +1493,114 @@ test "the second and later lines are drawn after the continuation prompt" {
     var run2 = try runScript(&editor, "(a\rb)\r", 1);
     defer run2.deinit();
     try testing.expect(std.mem.indexOf(u8, run2.out.written(), "\r\n>> b") != null);
+}
+
+const paste_on = "\x1b[200~";
+const paste_off = "\x1b[201~";
+
+test "a bracketed paste inserts Enter and Tab as they are, and Enter after it ends the line (9d)" {
+    // 貼り付けの中の `CR`、`LF`、`Tab` は、確定でも補完でもなく、改行と字下げとして入る。
+    try expectMultiLines(paste_on ++ "(a)\r(b\r\tc)" ++ paste_off ++ "\r", &.{"(a)\n(b\n\tc)"});
+    // 複数の式を貼ると、各行で確定せず、貼り付けのあとの `Enter` でまとめて確定する。
+    try expectLines(paste_on ++ "(a)\n(b)" ++ paste_off ++ "\r", &.{"(a)\n(b)"});
+    // 貼り付けの前後に打った文字とつながる。
+    try expectLines("x" ++ paste_on ++ "1\r2" ++ paste_off ++ "y\r", &.{"x1\n2y"});
+}
+
+test "a pasted CRLF is one newline" {
+    try expectLines(paste_on ++ "a\r\nb\n\rc" ++ paste_off ++ "\r", &.{"a\nb\n\nc"});
+}
+
+test "the editor draws nothing while a paste goes on, and once at its end (9d)" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var script: Script = .{ .bytes = paste_on ++ "(a\rb\rc)" ++ paste_off ++ "\r" };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try editor.read(script.terminal(), &out.writer, "> ");
+    // 描画は、最初の1回、貼り付けの終わりの1回、確定の最後の1回の3回である。
+    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, out.written(), "\x1b[J"));
+}
+
+test "a paste is one step of undo" {
+    try expectLines("ab" ++ paste_on ++ "c\rd" ++ paste_off ++ "\x1f\r", &.{"ab"});
+}
+
+test "other keys inside a paste are not taken as commands, and Ctrl-C still drops the line" {
+    // 矢印、`Ctrl-A`、`Alt` の列は、本文ではなく、無視する。本文の後ろに続けて入る。
+    try expectLines(paste_on ++ "a\x1b[Db\x01c\x1bxd" ++ paste_off ++ "\r", &.{"abcd"});
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    // 終わりの印が届かないまま `Ctrl-C` が来ても、行を捨てて抜けられる。次の行に貼り付けは持ち越さない。
+    var run = try runScript(&editor, paste_on ++ "ab\x03" ++ "x\r", 2);
+    defer run.deinit();
+    try testing.expect(run.results.items[0] == .interrupted);
+    try testing.expectEqualStrings("x", run.line(1));
+}
+
+test "a paste that ends the input keeps nothing, and the end marker alone does nothing" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var run = try runScript(&editor, paste_on ++ "ab", 1);
+    defer run.deinit();
+    try testing.expect(run.results.items[0] == .end);
+    try expectLines(paste_off ++ "z\r", &.{"z"});
+}
+
+test "a paste that ends with ESC O still ends at its end marker" {
+    // `keys.decode` は `ESC O ESC` を3バイトの不明な列として消費する。貼り付けの間は、終わりの印の
+    // `ESC` を食わせない。
+    try expectLines(paste_on ++ "a\x1bO" ++ paste_off ++ "b\r", &.{"ab"});
+}
+
+test "the run of kills ends at the end of a paste" {
+    // "cd" を切り取り、"X" を貼り、"X" を切り取る。連なりが切れていれば、別の項目になり、
+    // `Ctrl-Y` は "X" だけを戻す(連なっていれば、"cd" も混ざる)。
+    try expectLines("ab cd\x17" ++ paste_on ++ "X" ++ paste_off ++ "\x17\x19\r", &.{"ab X"});
+}
+
+test "a paste in the incremental search takes the found entry first" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    try editor.addHistory("(define x 1)");
+    var run = try runScript(&editor, "\x12def" ++ paste_on ++ "!" ++ paste_off ++ "\r", 1);
+    defer run.deinit();
+    // 検索は、見つかった項目をバッファに入れて終わり、カーソルは一致の位置(`def` の前)にある。
+    try testing.expectEqualStrings("(!define x 1)", run.line(0));
+}
+
+/// 同じ行を `n` 行、括弧が閉じない形で打つか貼る。端末への出力の長さを返す。
+fn outputBytesOfTyping(n: usize, bracketed: bool) !usize {
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(testing.allocator);
+    if (bracketed) try input.appendSlice(testing.allocator, paste_on);
+    try input.append(testing.allocator, '(');
+    // `ParenCheck` が全体を 256 バイトまでしか持たないので、行は短くする。
+    for (0..n) |_| try input.appendSlice(testing.allocator, "ab\r");
+    try input.append(testing.allocator, ')');
+    if (bracketed) try input.appendSlice(testing.allocator, paste_off);
+    try input.append(testing.allocator, '\r');
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var paren: ParenCheck = .{};
+    editor.incomplete = paren.incomplete();
+    var script: Script = .{ .bytes = input.items, .cols = 80 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try editor.read(script.terminal(), &out.writer, "> ");
+    return out.written().len;
+}
+
+test "the output of a paste grows with its length, not with its square (9d)" {
+    const small = try outputBytesOfTyping(30, true);
+    const large = try outputBytesOfTyping(60, true);
+    // 長さが2倍なら、出力は 2 倍に少し足したほど(確定の描画の全体)。2乗なら 4 倍になる。
+    try testing.expect(large < small * 3);
+    // 括弧つきでない入力(これまでの貼り付け)は、2乗で増える。比べる相手が本当に増えることの確認。
+    const typed_small = try outputBytesOfTyping(30, false);
+    const typed_large = try outputBytesOfTyping(60, false);
+    try testing.expect(typed_large > typed_small * 3);
+    try testing.expect(large * 10 < typed_large);
 }
 
 /// 台本を、高さ `height` の端末で打つ。描画ごとの区切り(`CSI J`)で出力を分け、各描画の改行の数の
