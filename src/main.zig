@@ -1946,6 +1946,119 @@ test "Tab in the editing repl completes the names the session has bound, includi
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "(display zzz-long-name)") != null);
 }
 
+// 10a の特性化テスト。`Session` の切り出し(計画書 0032)の前に、REPL の出力を固定する。
+// 期待値は、切り出しの前の実装が実際に出した値である。切り出しで変えてはならない。
+
+test "repl writes each of several values on its own line, and nothing for none or for an unspecified value" {
+    var ob: [256]u8 = undefined;
+    var eb: [256]u8 = undefined;
+    const r = try replOver("(values 1 2)\n(values)\n(if #f #f)\n(values 1 (if #f #f) 3)\n", &ob, &eb);
+    try std.testing.expectEqualStrings("> 1\n2\n> > > 1\n3\n> \n", r.out);
+    try std.testing.expectEqualStrings("", r.err);
+}
+
+test "repl writes the value of each kind of datum as write does" {
+    var ob: [512]u8 = undefined;
+    var eb: [256]u8 = undefined;
+    const r = try replOver("\"s\\n\"\n#\\a\n'sym\n'(1 \"x\" #\\b . 2)\n(vector 1 2)\n(lambda (x) x)\n3.5\n1/2\n", &ob, &eb);
+    try std.testing.expectEqualStrings("> \"s\\n\"\n> #\\a\n> sym\n> (1 \"x\" #\\b . 2)\n> #(1 2)\n> #<procedure>\n> 3.5\n> 1/2\n> \n", r.out);
+    try std.testing.expectEqualStrings("", r.err);
+}
+
+test "repl describes each kind of error on stderr, and goes on" {
+    var ob: [256]u8 = undefined;
+    var eb: [512]u8 = undefined;
+    const r = try replOver("(car 1)\n(error \"boom\" 1 \"two\")\n(raise 'oops)\n(vector-ref (vector 1) 5)\n(undefined-name)\n(+ 1 2)\n", &ob, &eb);
+    try std.testing.expectEqualStrings("> > > > > > 3\n> \n", r.out);
+    try std.testing.expectEqualStrings(
+        "error: 1:1: wrong type of argument to car 1\n" ++
+            "error: 1:1: boom 1 \"two\"\n" ++
+            "error: 1:1: oops\n" ++
+            "error: 1:1: argument out of range in vector-ref #(1) 5\n" ++
+            "error: unbound variable: undefined-name\n",
+        r.err,
+    );
+}
+
+test "repl keeps output that does not end a line, and the prompt follows it on the same line" {
+    var ob: [256]u8 = undefined;
+    var eb: [256]u8 = undefined;
+    const r = try replOver("(import (scheme write))\n(display \"x\")\n(begin (display \"y\") (newline))\n(+ 1 2)\n", &ob, &eb);
+    try std.testing.expectEqualStrings("> > x> y\n> 3\n> \n", r.out);
+    try std.testing.expectEqualStrings("", r.err);
+}
+
+/// A writer that raises `SIGINT` once it has been given `trigger`, and keeps what it was given.
+///
+/// 端末の `Ctrl-C` の代わりである。標準出力に書かれたものが、実際の信号を送る。
+const RaiseOnWrite = struct {
+    trigger: []const u8,
+    seen: std.Io.Writer.Allocating,
+    fired: bool = false,
+    interface: std.Io.Writer,
+
+    fn init(trigger: []const u8) RaiseOnWrite {
+        return .{
+            .trigger = trigger,
+            .seen = .init(std.testing.allocator),
+            .interface = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+        };
+    }
+
+    fn deinit(self: *RaiseOnWrite) void {
+        self.seen.deinit();
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *RaiseOnWrite = @fieldParentPtr("interface", w);
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            self.seen.writer.writeAll(d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            self.seen.writer.writeAll(last) catch return error.WriteFailed;
+            n += last.len;
+        }
+        if (!self.fired and std.mem.indexOf(u8, self.seen.written(), self.trigger) != null) {
+            self.fired = true;
+            if (builtin.os.tag == .linux) std.posix.raise(.INT) catch {};
+        }
+        return n;
+    }
+};
+
+test "Ctrl-C during an evaluation in the editing repl stops it, says interrupted on stderr, and the repl goes on" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // 起動したプロセスの `SIGINT` の設定を引き継がない(上の Ctrl-C の試験と同じ)。
+    var saved: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.INT, null, &saved);
+    defer std.posix.sigaction(.INT, &saved, null);
+    const dfl: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.INT, &dfl, null);
+
+    var out: RaiseOnWrite = .init("go!");
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err.deinit();
+    // 入力のエコーに `go!` は現れない。評価が書いたときだけ、信号が立つ。
+    var script: line_editor.line_reader.Script = .{ .bytes = "(import (scheme write))\r(begin (display (string-append \"g\" \"o!\")) (let loop () (loop)))\r(+ 1 2)\r\x04" };
+    var in: std.Io.Reader = .fixed("");
+    var reader: LineReader = .{ .rich = .{
+        .editor = .init(std.testing.allocator),
+        .terminal = script.terminal(),
+        .fallback = .{ .in = &in },
+    } };
+    defer reader.deinit();
+    _ = try replLines(std.testing.allocator, null, .{}, &reader, &in, &out.interface, &err.writer);
+    try std.testing.expect(out.fired);
+    try std.testing.expectEqualStrings("\ninterrupted\n", err.written());
+    // 中断のあとの式は、新しい入力として評価される。
+    try std.testing.expect(std.mem.indexOf(u8, out.seen.written(), "\n3\n") != null);
+    try std.testing.expect(!eval_interrupt.isArmed());
+}
+
 test {
     std.testing.refAllDecls(@This());
 }
