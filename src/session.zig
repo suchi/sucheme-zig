@@ -409,6 +409,19 @@ test "eval ends as finished, failed or exited, and a failure leaves the output b
     try std.testing.expectEqual(Outcome{ .exited = 300 }, try session.eval("(import (scheme process-context)) (exit 300)", &out.writer));
 }
 
+test "the arena of an evaluation is reset for the next one, so its size does not grow with the number of evaluations" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    for (0..2) |_| try std.testing.expectEqual(.finished, try session.eval("(define (f n) (if (= n 0) 0 (+ 1 (f (- n 1))))) (f 50)", &out.writer));
+    const warm = session.arena.queryCapacity();
+    for (0..100) |_| try std.testing.expectEqual(.finished, try session.eval("(define (f n) (if (= n 0) 0 (+ 1 (f (- n 1))))) (f 50)", &out.writer));
+    try std.testing.expect(warm > 0);
+    try std.testing.expect(session.arena.queryCapacity() <= warm * 2);
+}
+
 test "eval reports a write that failed, as an error and not as an outcome" {
     var session: Session = undefined;
     try session.init(std.testing.allocator, .{});

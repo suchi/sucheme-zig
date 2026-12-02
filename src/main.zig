@@ -1878,6 +1878,70 @@ test "Ctrl-C during an evaluation in the editing repl stops it, says interrupted
     try std.testing.expect(!eval_interrupt.isArmed());
 }
 
+/// A buffered writer that logs what it drains as `<tag>text`, in one log shared with another writer.
+///
+/// 2つのストリームに、どの順に書き出されたか(`flush` の順)を見るための試験の道具である。
+/// 溜まったものは、`flush` か、バッファが満杯になったときに、ログへ移る。
+const OrderedSink = struct {
+    log: *std.ArrayList(u8),
+    tag: []const u8,
+    buf: [256]u8 = undefined,
+    interface: std.Io.Writer = undefined,
+
+    fn start(self: *OrderedSink) void {
+        self.interface = .{ .buffer = &self.buf, .vtable = &.{ .drain = drain } };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *OrderedSink = @fieldParentPtr("interface", w);
+        self.log.appendSlice(std.testing.allocator, self.tag) catch return error.WriteFailed;
+        self.log.appendSlice(std.testing.allocator, w.buffered()) catch return error.WriteFailed;
+        _ = w.consumeAll();
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            self.log.appendSlice(std.testing.allocator, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            self.log.appendSlice(std.testing.allocator, last) catch return error.WriteFailed;
+            n += last.len;
+        }
+        return n;
+    }
+};
+
+test "the repl flushes the output so far before it writes the description of an error, and before it exits" {
+    // 端末では、2つのストリームの順序が、書いた順に保たれなければならない。
+    var log: std.ArrayList(u8) = .empty;
+    defer log.deinit(std.testing.allocator);
+    var out: OrderedSink = .{ .log = &log, .tag = "<O>" };
+    out.start();
+    var err: OrderedSink = .{ .log = &log, .tag = "<E>" };
+    err.start();
+    var in: std.Io.Reader = .fixed("(import (scheme write))\n(begin (display \"mark\") (car 1))\n");
+    var reader: LineReader = .{ .dumb = .{ .in = &in } };
+    defer reader.deinit();
+    _ = try replLines(std.testing.allocator, null, .{}, &reader, &in, &out.interface, &err.interface);
+    const shown = std.mem.indexOf(u8, log.items, "mark") orelse return error.TestUnexpectedResult;
+    const described = std.mem.indexOf(u8, log.items, "<E>error:") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(shown < described);
+
+    var exit_log: std.ArrayList(u8) = .empty;
+    defer exit_log.deinit(std.testing.allocator);
+    var exit_out: OrderedSink = .{ .log = &exit_log, .tag = "<O>" };
+    exit_out.start();
+    var exit_err: OrderedSink = .{ .log = &exit_log, .tag = "<E>" };
+    exit_err.start();
+    var exit_in: std.Io.Reader = .fixed("(import (scheme process-context) (scheme write))\n(begin (display \"bye\") (exit 3))\n");
+    var exit_reader: LineReader = .{ .dumb = .{ .in = &exit_in } };
+    defer exit_reader.deinit();
+    const status = try replLines(std.testing.allocator, null, .{}, &exit_reader, &exit_in, &exit_out.interface, &exit_err.interface);
+    try std.testing.expectEqual(@as(u8, 3), status);
+    // 返る前に書き出してあるので、`exit` までの出力は、ログに届いている。
+    try std.testing.expect(std.mem.indexOf(u8, exit_log.items, "bye") != null);
+}
+
 test {
     std.testing.refAllDecls(@This());
 }
