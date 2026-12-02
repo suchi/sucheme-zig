@@ -92,3 +92,4 @@
 | [0056](0056-deploy-web-ui-to-github-pages.md) | Web UI を GitHub Pages に、リリースの公開と手動の起動で配置する | 採用 | 2026-11-22 |
 | [0057](0057-native-interrupt-by-signal-flag.md) | 対話の REPL は、評価の間だけ入れる信号ハンドラで割り込みの印を立て、評価だけを捨てる | 採用 | 2026-11-29 |
 | [0058](0058-windowed-render-and-bracketed-paste.md) | 編集中の描画は端末の高さの窓に限り、貼り付けは括弧つき貼り付けで1回だけ描く | 採用 | 2026-11-30 |
+| [0059](0059-presentation-layers-over-a-session-entry.md) | 表示の層は、コアの入口 `Session` だけを通して使う | 採用 | 2026-12-02 |
