@@ -249,7 +249,7 @@
 
 ### 段階10以降の見通し: 端末の画面と、表示の層
 
-計画書は [plans/0032-phase10-tui-and-presentation-layers.md](plans/0032-phase10-tui-and-presentation-layers.md) である。起案の段階で、合意前である。段階10だけが計画の対象で、11 以降は、方向を示す見通しである(各段階の計画書は、その段階の直前に書く)。
+計画書は [plans/0032-phase10-tui-and-presentation-layers.md](plans/0032-phase10-tui-and-presentation-layers.md) である。2026-12-02 に合意された(決定7点。ユーザーが勧める案を選ぶ委任で答えたもので、委任のもとの決定である)。段階10だけが計画の対象で、11 以降は、方向を示す見通しである(各段階の計画書は、その段階の直前に書く)。
 
 方針: 表示の層とコアを分け、表示の層はコアの入口(`Session`)だけを通して使う。端末の画面(TUI)から始め、エディタ、デバッガ、複数の OS 向けの GUI へ広げる。
 
