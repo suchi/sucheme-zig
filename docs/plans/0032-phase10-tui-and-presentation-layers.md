@@ -11,7 +11,7 @@
 | 項目 | 状態 |
 | --- | --- |
 | 計画書 | 合意済み(2026-12-02)。決定の7点を、勧める案どおりに採った |
-| スライスの実装 | 未着手 |
+| スライスの実装 | 「進捗」の表に、スライスごとの内容を書く |
 | 層の分け方の ADR | [ADR-0059](../adr/0059-presentation-layers-over-a-session-entry.md) に書いた(決定6) |
 
 ## 次にやること
@@ -172,3 +172,4 @@ flowchart TB
 | スライス | 内容 |
 | --- | --- |
 | 計画書 | 合意済み(2026-12-02)。決定の7点を、スライスの表と roadmap の段階10の節に写した |
+| 10a `Session` の切り出し | 方針: `Session` を `src/session.zig` に置き、`src/sucheme.zig` から `sucheme.Session` として公開した(`Interpreter` は公開のまま。表示の層は、この型だけを使う規則は ADR-0059)。`Session` は、評価(機械を 10000 歩ずつの周回に区切る。割り込みの要求を見る)、継続行の保留と完結判定(`feed`、`isIncomplete`)、補完の候補(`boundNames`)、割り込みの要求の印(`interruptRequest`)、誤りの説明(`diagnostic`)を持つ。持たないもの: プロンプト、`error: ` の文面、履歴、端末、信号。`replLines` は最初の利用者で、これらと、信号のハンドラを要求の印へつなぐ部分(`evalWatched`)だけを持つ。確かめたこと: 切り出しの前のコミットで足した特性化テスト(複数の値と未規定値、データの表示、各種のエラーの説明、改行で終わらない出力、編集できる読み手での評価中の `Ctrl-C`)が、切り出しのあとも同じ出力で通る。`zig build test`、`test-scheme`、`wasm`、`test-wasm`、`check-docs`、`check-extract`、`check-report`、`zig fmt --check .`、`-Dtarget=x86_64-windows` と `-Dtarget=aarch64-macos` のコンパイル。`session.zig` の判定を6か所壊して(保留の上限の境界、評価後の保留の破棄、`exit` の判別、`discardPending`、`isIncomplete` の反転、標準エラーの書き手の受け渡し)、いずれもテストが落ちることを確かめた。残っていること: 実際の端末での手動の確認はしていない(端末を使う経路は、`Script` の打鍵の台本と、実際の `SIGINT` を送る試験で確かめた範囲)。`Session` が位置(`error_at`)を返す入口は、10e の調査のあとに足す |
