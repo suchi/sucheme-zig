@@ -3,7 +3,7 @@
 - ステータス: 採用
 - 日付: 2026-12-03
 
-スライス 10b([計画書 0032](../plans/0032-phase10-tui-and-presentation-layers.md) の「10b の設計の決定」の2、4、5)の記録である。計画書の合意で方針は決まっている。ただし、決定3の、評価の間の 2 回目の `Ctrl-C` で `restoreActive` を呼ぶ経路と、Windows で VT の処理を先に有効にして入る作りは、計画書の決定の外で、スライス 10b のレビューで足したものである。この ADR は、[ADR-0049](0049-line-editor-in-zig-minimal-core-first.md) の行編集と [ADR-0058](0058-windowed-render-and-bracketed-paste.md) の端末の復元の経路に、全画面の表示(TUI。[ADR-0059](0059-presentation-layers-over-a-session-entry.md) の決定4)が足した選択を記録する。端末の部品(`src/line_editor/term_posix.zig`、`term_windows.zig`)と、行編集の読み取りの境界(`src/line_editor/line_reader.zig`)の構造に及ぶものに限る。画面の分割や履歴の持ち方は、この ADR の対象外である。
+スライス 10b([計画書 0032](../plans/0032-phase10-tui-and-presentation-layers.md) の「10b の設計の決定」の2、4、5)の記録である。計画書の合意で方針は決まっている。ただし、次の2点は、計画書の決定の外である。決定3の、評価の間の 2 回目の `Ctrl-C` で `restoreActive` を呼ぶ経路は、スライス 10b のレビューで足した。Windows で VT の処理を先に有効にして入る作りは、計画書の決定の節に無く、スライス 10b の最初の実装で入れた。この ADR は、[ADR-0049](0049-line-editor-in-zig-minimal-core-first.md) の行編集と [ADR-0058](0058-windowed-render-and-bracketed-paste.md) の端末の復元の経路に、全画面の表示(TUI。[ADR-0059](0059-presentation-layers-over-a-session-entry.md) の決定4)が足した選択を記録する。端末の部品(`src/line_editor/term_posix.zig`、`term_windows.zig`)と、行編集の読み取りの境界(`src/line_editor/line_reader.zig`)の構造に及ぶものに限る。画面の分割や履歴の持ち方は、この ADR の対象外である。
 
 ## 背景
 
@@ -36,7 +36,7 @@ TUI は、端末の代替画面(alternate screen)を使い、起動から終了�
 - メリット: 評価の間も、代替画面とスクロール領域が保たれる。評価の間の信号と、評価の間の 2 回目の `Ctrl-C` でも、端末が戻る(疑似端末と `fork` を使う試験で、列の書き出しを確かめた。`term_posix.zig` の `AltScreen` の試験と、`eval_interrupt.zig` の 2 回目の `Ctrl-C` の試験)。描画の部品(`render.zig`)は、画面の分割を知らないまま、入力欄に閉じる。大きさの変化の検出が、OS ごとのイベントの解読に依らない。検出(待ちの時間切れごとの大きさの比較)は、`OsTerminal` の中にあり、疑似端末を使う `line_reader.zig` の試験で試す(Linux のみ)。`Script` の台本の端末の `resize_at` は、`Resized` を直接返し、`Editor.read` の描き直しと、`PaneTerminal` の画面の描き直しの反応を試す。
 - デメリット・受け入れたトレードオフ:
   - 大きさの変化に気づくまで、入力を待っている間は、最大 100ms かかる。待つあいだ、毎秒 10 回起きる。キーを続けて打っている間と貼り付けの間は、入力が途切れないので、大きさを比べない(入力が途切れたときに気づく)。評価の間は、大きさを見ないので、次の読み始めで描き直す。
-  - `SIGKILL` では、代替画面もスクロール領域も、生モードの端末の設定も戻らない。端末を使う側で、無効の列を送る(シェルで `printf '\e[r\e[?25h\e[?1049l'` など)か、端末を開き直す。端末の設定(エコーなど)は `stty sane` で戻せるが、代替画面とスクロール領域は戻らない。これらの復旧の手は、実端末では試していない(知識による)。
+  - `SIGKILL` では、代替画面もスクロール領域も、生モードの端末の設定も戻らない。端末を使う側で、無効の列を送る(シェルで `printf '\033[r\033[?25h\033[?1049l'` など)か、端末を開き直す。端末の設定(エコーなど)は `stty sane` で戻せるが、代替画面とスクロール領域は戻らない。これらの復旧の手は、実端末では試していない(知識による)。
   - 起動時に無視されていた信号(`nohup` の `SIGHUP` など)には、ハンドラを入れないので、その信号で終わるときは、代替画面が戻らない。
   - 評価の間は、端末が元の設定(エコーあり)に戻るので、打鍵が画面にそのまま出うる。次に入力欄を描くときに直る。
   - Tab の候補の一覧は、行編集が入力欄の中に書くので、入力欄の高さで切れる。
