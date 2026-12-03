@@ -1351,6 +1351,45 @@ test "OsTerminal turns bracketed paste on with raw mode, and off when the line i
     try testing.expectEqualStrings(term_posix.bracketed_paste_off, try pty.readWritten(&buf, term_posix.bracketed_paste_off.len));
 }
 
+test "OsTerminal that watches the size returns Resized on a change of either side, and the typed bytes otherwise (10b)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try term_posix.Pty.open();
+    defer pty.close();
+    try pty.setSize(24, 80);
+    var in: std.Io.Reader = .fixed("");
+    var pt: OsTerminal = .{ .in = &in, .in_fd = pty.slave, .out_fd = pty.slave, .watch_size = true };
+    const t = pt.terminal();
+    try t.begin();
+    defer t.finish();
+    // 大きさが変わらないうちは、打ったバイトがそのまま届く。
+    try testing.expectEqual(@as(usize, 1), std.os.linux.write(pty.master, "x", 1));
+    try testing.expectEqual(@as(?u8, 'x'), try t.readByte());
+    // 高さだけの変化と、幅だけの変化は、それぞれ1回ずつ `Resized` になる。
+    try pty.setSize(10, 80);
+    try testing.expectError(error.Resized, t.readByte());
+    try pty.setSize(10, 100);
+    try testing.expectError(error.Resized, t.readByte());
+    // 変化が無ければ、続けて `Resized` にならない。次の入力は、バイトとして届く。
+    try testing.expectEqual(@as(usize, 1), std.os.linux.write(pty.master, "y", 1));
+    try testing.expectEqual(@as(?u8, 'y'), try t.readByte());
+}
+
+test "OsTerminal that does not watch the size keeps waiting for input, and gives the bytes typed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try term_posix.Pty.open();
+    defer pty.close();
+    try pty.setSize(24, 80);
+    var in: std.Io.Reader = .fixed("");
+    var pt: OsTerminal = .{ .in = &in, .in_fd = pty.slave, .out_fd = pty.slave };
+    const t = pt.terminal();
+    try t.begin();
+    defer t.finish();
+    // 大きさの変化は、見ていないので、`Resized` にならない。
+    try pty.setSize(10, 100);
+    try testing.expectEqual(@as(usize, 1), std.os.linux.write(pty.master, "z", 1));
+    try testing.expectEqual(@as(?u8, 'z'), try t.readByte());
+}
+
 test "Script reports the height it was given, and null by default" {
     var s: Script = .{ .bytes = "" };
     try testing.expectEqual(@as(?usize, null), s.terminal().rows());
