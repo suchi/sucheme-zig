@@ -1059,17 +1059,17 @@ test "typed characters make the line, and Enter as CR or LF ends it" {
 test "a resize in the middle of a line redraws it from a fresh state and keeps the text (10b)" {
     var editor: Editor = .init(testing.allocator);
     defer editor.deinit();
-    // "ab" を打ったあとで大きさが変わり、続けて "c" と Enter を打つ。
-    var script: Script = .{ .bytes = "ab" ++ "c\r", .height = 10, .cols = 80, .resize_at = 2, .resize_to = .{ .height = 3, .cols = 40 } };
+    // 括弧つき貼り付けで2行の入力を作る(描画のあと、カーソルは2行目にある)。そこで大きさが変わり、
+    // 続けて "c" と Enter を打つ。
+    const pasted = "\x1b[200~a\nb\x1b[201~";
+    var script: Script = .{ .bytes = pasted ++ "c\r", .height = 10, .cols = 80, .resize_at = pasted.len, .resize_to = .{ .height = 3, .cols = 40 } };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const r = try editor.read(script.terminal(), &out.writer, "> ");
-    try testing.expectEqualStrings("abc", r.line);
-    // 変化のあとの描画は、前回の状態を引き継がない(上へ戻る `CSI A` を含まない)ので、
-    // 変化の直後の描画の先頭から "> ab" が1つ現れる。
-    const text = out.written();
-    const resized_draw = std.mem.indexOf(u8, text, "\r\x1b[J> ab") orelse return error.TestUnexpectedResult;
-    try testing.expect(std.mem.indexOf(u8, text[resized_draw..], "\x1b[1A") == null);
+    try testing.expectEqualStrings("a\nbc", r.line);
+    // 上へ戻る `CSI A` は、前回の描画のカーソルの行(2行目)があるときだけ出る。大きさの変化のあとの描画は、
+    // 前回の状態を捨てて、先頭から描くので、出さない。出るのは、そのあとの "c" の描画と、確定の描画の2回だけである。
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "\x1b[1A"));
     try testing.expectEqual(@as(?usize, 3), script.height);
 }
 
