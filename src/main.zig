@@ -113,6 +113,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sucheme = @import("sucheme");
+const Session = sucheme.Session;
 const line_editor = @import("line_editor/root.zig");
 const LineReader = line_editor.line_reader.LineReader;
 const eval_interrupt = line_editor.eval_interrupt;
@@ -382,8 +383,8 @@ pub fn searchRoots(arena: std.mem.Allocator, args: []const []const u8) error{Out
 /// The size of the REPL's line buffer, newline included.
 ///
 /// 収まらない行は、報告してから読み飛ばす。継続行で保留する入力の合計の上限も、
-/// これと同じ値である。
-pub const max_line = 64 * 1024;
+/// これと同じ値である(`Session.max_input`)。
+pub const max_line = Session.max_input;
 
 /// The prompt for the first line of an expression.
 pub const prompt = "> ";
@@ -404,67 +405,26 @@ pub fn repl(gpa: std.mem.Allocator, files: ?sucheme.resolve.Files, process: Proc
     return replLines(gpa, files, process, &reader, in, out, err);
 }
 
-/// The check `rich` asks on `Enter`; it calls the same `sucheme.isIncomplete` as the pending text below.
+/// The check `rich` asks on `Enter`; it asks the session, which also decides when the pending text is closed.
 const IncompleteCheck = struct {
-    /// 保留の判定と共有する。同じ入力の判定は、前回の止まった所から読み続ける。
-    incremental: *sucheme.IncrementalCheck,
+    session: *Session,
 
-    /// 確保に失敗したら、閉じたとみなす。行は確定し、下の呼び出しが同じエラーを返す。
     fn isIncomplete(ctx: *anyopaque, text: []const u8) bool {
         const self: *IncompleteCheck = @ptrCast(@alignCast(ctx));
-        return self.incremental.check(text) catch false;
+        return self.session.isIncomplete(text);
     }
 };
 
 /// The query `rich` asks on `Tab`: the names bound at the top level that start with the prefix (9b-2).
 const CompleteQuery = struct {
-    interp: *const sucheme.Interpreter,
+    session: *const Session,
 
     /// 名前の文字列は、次の評価まで有効である。読み手は、問い合わせの直後に使って捨てる。
     fn names(ctx: *anyopaque, alloc: std.mem.Allocator, prefix: []const u8) std.mem.Allocator.Error![]const []const u8 {
         const self: *CompleteQuery = @ptrCast(@alignCast(ctx));
-        return self.interp.boundNames(alloc, prefix);
+        return self.session.boundNames(alloc, prefix);
     }
 };
-
-/// The machine steps one slice of an evaluation runs before the REPL looks at the evaluation again.
-///
-/// Why: 周回のたびに、`stepEval` の出入り(予算の設定、停止した機械のレジスタの書き出しと
-/// 読み戻し、GC の確認)の費用がかかる。値が小さいほど、その費用が評価の費用に占める割合が
-/// 増える。大きくしても、割り込みへの応答は遅れない。割り込みの印は、機械が1歩ごとに見て
-/// 返る(`Machine.step`)ので、応答の遅れは周回の長さでなく、1歩の長さで決まる(ADR-0057)。
-/// 値を決めた測定は、9e-1 と 9e-2 の PR にある。
-const eval_step_budget: u64 = 10_000;
-
-/// How `evalInSlices` ended, when it did not fail.
-const EvalEnd = enum {
-    /// Every datum was evaluated.
-    finished,
-    /// The machine saw a request in `Context.interrupt`, and the evaluation was dropped.
-    interrupted,
-};
-
-/// Evaluates every datum in `source`, as `Interpreter.evalPrint` does, but `budget` machine steps at a
-/// time: the evaluation gives control back to this loop between slices.
-///
-/// 出力、誤り、`diagnostic` は `evalPrint` と同じである。機械が割り込みの印(`Context.interrupt`)を
-/// 見て `interrupted` で戻ったら、評価だけを捨てて(`abortEval`)`.interrupted` を返す。定義は
-/// 残り、`dynamic-wind` の `after` は走らず、`guard` は捕まえない(ADR-0057)。印を立てるのは、
-/// 対話の REPL のとき `eval_interrupt` のハンドラである(`evalWatched` が評価の間だけ入れる)。
-fn evalInSlices(interp: *sucheme.Interpreter, arena: std.mem.Allocator, source: []const u8, out: *std.Io.Writer, budget: u64) sucheme.Error!EvalEnd {
-    try interp.beginEval(arena, source, out);
-    while (true) switch (try interp.stepEval(budget)) {
-        .done => return .finished,
-        .more => {},
-        .interrupted => {
-            interp.abortEval();
-            return .interrupted;
-        },
-        // Why: 入力待ちを返すのは、ホストの入力(`useHostInput`)を使う WASM だけである(ADR-0055 の
-        // 決定2)。ネイティブは標準入力の読み手を持つので、読み取りは待たずに読む。
-        .needs_input => unreachable,
-    };
-}
 
 /// What the REPL says on stderr when an evaluation was stopped by `Ctrl-C`.
 ///
@@ -478,15 +438,16 @@ fn reportInterrupted(out: *std.Io.Writer, err: *std.Io.Writer) std.Io.Writer.Err
     try err.flush();
 }
 
-/// Evaluates `source` as `evalInSlices` does; when `watch`, a `Ctrl-C` during the evaluation sets
-/// `Context.interrupt` (`eval_interrupt`), and the evaluation stops.
+/// Evaluates the pending input of `session`; when `watch`, a `Ctrl-C` during the evaluation sets the
+/// session's interrupt request (`eval_interrupt`), and the evaluation stops.
 ///
 /// `watch` は対話の REPL(`rich`)のときだけ真にする。パイプやファイルの入力と、ファイルの実行では、
-/// `Ctrl-C` は、これまでどおり信号で sucheme を終える。
-fn evalWatched(interp: *sucheme.Interpreter, arena: std.mem.Allocator, source: []const u8, out: *std.Io.Writer, watch: bool) sucheme.Error!EvalEnd {
-    if (watch) eval_interrupt.arm(&interp.ctx.interrupt);
+/// `Ctrl-C` は、これまでどおり信号で sucheme を終える。信号は端末の仕組みなので、`Session` は知らず、
+/// ここで、評価の間だけ、要求の印へつなぐ。
+fn evalWatched(session: *Session, out: *std.Io.Writer, watch: bool) std.Io.Writer.Error!Session.Outcome {
+    if (watch) eval_interrupt.arm(session.interruptRequest());
     defer if (watch) eval_interrupt.disarm();
-    return evalInSlices(interp, arena, source, out, eval_step_budget);
+    return session.evalPending(out);
 }
 
 /// Runs the REPL over the lines `reader` gives; `in` is what the program's `read` reads.
@@ -495,90 +456,82 @@ fn evalWatched(interp: *sucheme.Interpreter, arena: std.mem.Allocator, source: [
 /// 式の全体を1つの行として返す。閉じた式は、行を改行でつないだ1項目として履歴に記録する。
 /// `Ctrl-C`(`interrupted`)は、保留を捨てて新しいプロンプトに戻る。
 pub fn replLines(gpa: std.mem.Allocator, files: ?sucheme.resolve.Files, process: Process, reader: *LineReader, in: *std.Io.Reader, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    var interp: sucheme.Interpreter = undefined;
-    try interp.initWithFiles(gpa, .{}, files);
-    defer interp.deinit();
-    process.give(&interp);
+    var session: Session = undefined;
     // プログラムの `read` は、REPL がまだ読んでいない行から読む(suchi/sucheme-zig#230)。
-    interp.console_in = in;
     // `current-error-port` への書き込みは、診断と同じ stderr に出す(スライス 5t)。
-    interp.console_err = err;
-    // 編集できる読み手には、`Enter` で式が閉じたかを、保留と同じ関数で判定させる。閉じていない
+    try session.init(gpa, .{
+        .files = files,
+        .console_in = in,
+        .console_err = err,
+        .command_line = process.command_line,
+        .environ = process.variables,
+    });
+    defer session.deinit();
+    // 編集できる読み手には、`Enter` で式が閉じたかを、保留と同じ判定で答えさせる。閉じていない
     // 式は、読み手の編集バッファの中で続き(複数行の編集)、閉じたときに全体が1つの行として返る。
-    // 返った全体は、下で `dumb` の1行と同じに保留へ足し、同じ `isIncomplete` を通る。
+    // 返った全体は、下で `dumb` の1行と同じに保留へ足し、同じ判定を通る。
     // 注意: `incomplete_ctx` はこの関数のスタックにあり、読み手は関数を出たあとも指したままである。
     // 戻ったあとに同じ読み手を使う呼び出しを足すときは、判定を外す(または作り直す)こと。
-    var incremental: sucheme.IncrementalCheck = .init(gpa);
-    defer incremental.deinit();
-    var incomplete_ctx: IncompleteCheck = .{ .incremental = &incremental };
+    var incomplete_ctx: IncompleteCheck = .{ .session = &session };
     reader.setIncomplete(.{ .ctx = &incomplete_ctx, .func = IncompleteCheck.isIncomplete });
-    // `Tab` の補完は、評価と同じインタプリタの束縛名を引く。
+    // `Tab` の補完は、評価と同じセッションの束縛名を引く。
     // 注意: `complete_ctx` も `incomplete_ctx` と同じく、この関数のスタックにあり、読み手は関数を出たあとも
     // 指したままである。戻ったあとに同じ読み手を使う呼び出しを足すときは、補完の問い合わせも外す(または作り直す)こと。
-    var complete_ctx: CompleteQuery = .{ .interp = &interp };
+    var complete_ctx: CompleteQuery = .{ .session = &session };
     reader.setComplete(.{ .ctx = &complete_ctx, .func = CompleteQuery.names });
     reader.setContinuationPrompt(continuation_prompt);
-    // 継続行の保留。エントリ層は確保を起動と終了に限るので、固定長にする。
-    var pending: [max_line]u8 = undefined;
-    var kept: usize = 0;
     while (true) {
-        const line = switch (try reader.read(out, if (kept == 0) prompt else continuation_prompt)) {
+        const line = switch (try reader.read(out, if (!session.hasPending()) prompt else continuation_prompt)) {
             .line => |l| l,
             .end => break,
             .interrupted => {
-                kept = 0;
+                session.discardPending();
                 continue;
             },
             .too_long => {
                 try err.print("error: the line does not fit in {d} bytes, newline included\n", .{max_line});
                 try err.flush();
                 // 続きを読んでも、保留していた式の残りが分からない。保留も捨てる。
-                kept = 0;
+                session.discardPending();
                 continue;
             },
         };
-        // `takeDelimiter` は改行を落とす。複数行の文字列リテラルが改行を含むように戻す。
-        if (kept + line.len + 1 > max_line) {
-            try err.print("error: the input does not fit in {d} bytes, newline included\n", .{max_line});
-            try err.flush();
-            kept = 0;
-            continue;
-        }
-        @memcpy(pending[kept..][0..line.len], line);
-        pending[kept + line.len] = '\n';
-        kept += line.len + 1;
-        // 足すたびに保留の全体を渡すが、読むのは足した分だけである(前回の止まった所から読み続ける)。
-        if (try incremental.check(pending[0..kept])) continue;
-        try reader.addHistory(pending[0..kept]);
-        _ = arena.reset(.retain_capacity);
-        const end = evalWatched(&interp, arena.allocator(), pending[0..kept], out, reader.* == .rich) catch |e| switch (e) {
-            error.WriteFailed => return e,
-            // `exit` は REPL を終わらせる。それまでの出力を書き出し、残りの入力は読まない。
-            error.Exited => {
-                try out.flush();
-                return exitStatus(interp.ctx.exit_code);
+        // `takeDelimiter` は改行を落とす。`feed` が、複数行の文字列リテラルが改行を含むように戻す。
+        switch (try session.feed(line)) {
+            .more => continue,
+            .overflow => {
+                // 保留は、`feed` が捨てた。
+                try err.print("error: the input does not fit in {d} bytes, newline included\n", .{max_line});
+                try err.flush();
+                continue;
             },
-            else => {
+            .ready => {},
+        }
+        try reader.addHistory(session.pendingText());
+        const outcome = try evalWatched(&session, out, reader.* == .rich);
+        switch (outcome) {
+            .finished => {},
+            // `exit` は REPL を終わらせる。それまでの出力を書き出し、残りの入力は読まない。
+            .exited => |code| {
+                try out.flush();
+                return exitStatus(code);
+            },
+            .failed => {
                 // エラーより前に書いた結果を先に出す。端末で2つのストリームの
                 // 順序が保たれるようにするためである。
                 try out.flush();
-                try err.print("error: {s}\n", .{interp.diagnostic()});
+                try err.print("error: {s}\n", .{session.diagnostic()});
                 try err.flush();
-                kept = 0;
-                continue;
             },
-        };
-        if (end == .interrupted) try reportInterrupted(out, err);
-        kept = 0;
+            .interrupted => try reportInterrupted(out, err),
+        }
     }
     // プロンプトの行を終わらせる。シェルのプロンプトがその行に続かないようにするためである。
     try out.writeAll("\n");
     try out.flush();
     // 入力が尽きたとき保留が残っていれば、その式はもう閉じられない。
     // 終了ステータスは変えない。エラーで終わったのは、REPL でなくその式である。
-    if (kept != 0) {
+    if (session.hasPending()) {
         try err.writeAll("error: unexpected end of input\n");
         try err.flush();
     }
@@ -854,99 +807,12 @@ test "the exit status of exit is the low 8 bits of its code" {
     try std.testing.expectEqual(@as(u8, 255), exitStatus(std.math.maxInt(i32)));
 }
 
-/// What one evaluation of `source` left behind: the output, how it ended, and the description.
-const Evaluated = struct {
-    out: []u8,
-    ended: []const u8,
-    diagnostic: []u8,
-
-    fn deinit(self: Evaluated) void {
-        std.testing.allocator.free(self.out);
-        std.testing.allocator.free(self.diagnostic);
-    }
-};
-
-/// Evaluates `source` in a new interpreter, `budget` machine steps at a time, or all at once with
-/// `evalPrint` when `budget` is null.
-fn evaluated(source: []const u8, budget: ?u64) !Evaluated {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var interp: sucheme.Interpreter = undefined;
-    try interp.initWithFiles(std.testing.allocator, .{}, null);
-    defer interp.deinit();
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    var ended: []const u8 = "ok";
-    var failed: ?sucheme.Error = null;
-    if (budget) |b| {
-        _ = evalInSlices(&interp, arena.allocator(), source, &out.writer, b) catch |e| {
-            failed = e;
-        };
-    } else interp.evalPrint(arena.allocator(), source, &out.writer) catch |e| {
-        failed = e;
-    };
-    if (failed) |e| ended = @errorName(e);
-    return .{
-        .out = try std.testing.allocator.dupe(u8, out.written()),
-        .ended = ended,
-        .diagnostic = try std.testing.allocator.dupe(u8, interp.diagnostic()),
-    };
-}
-
-test "evaluating a few steps at a time ends as evalPrint ends, with the same output and description, however the budget cuts it" {
-    const programs = [_][]const u8{
-        "(+ 1 2) (* 3 4)",
-        "(define (f n) (if (= n 0) 0 (+ 1 (f (- n 1))))) (f 100) (values 1 2) (values) 'last",
-        "(let loop ((i 0)) (if (< i 1000) (loop (+ i 1)) i))",
-        "(import (scheme write)) (display \"a\") 1 (display \"b\") (car 1) 2",
-        "(import (scheme process-context) (scheme write)) (display \"x\") (dynamic-wind (lambda () #f) (lambda () (exit 3)) (lambda () (display \"w\"))) 9",
-        "(foo)",
-        "1 )",
-        "(define-library (t a) (export v) (import (scheme base)) (begin (define v 5))) (import (t a)) v",
-        "",
-    };
-    for (programs) |source| {
-        const want = try evaluated(source, null);
-        defer want.deinit();
-        for ([_]u64{ 1, 2, 3, 7, 50, eval_step_budget }) |budget| {
-            const got = try evaluated(source, budget);
-            defer got.deinit();
-            try std.testing.expectEqualStrings(want.out, got.out);
-            try std.testing.expectEqualStrings(want.ended, got.ended);
-            try std.testing.expectEqualStrings(want.diagnostic, got.diagnostic);
-        }
-    }
-}
-
-comptime {
-    // 0 では、周回が1歩も進まない。
-    std.debug.assert(eval_step_budget > 0);
-}
-
-test "an evaluation longer than one slice gives control back after eval_step_budget steps, and goes on from there" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var interp: sucheme.Interpreter = undefined;
-    try interp.initWithFiles(std.testing.allocator, .{}, null);
-    defer interp.deinit();
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-    try interp.beginEval(arena.allocator(), "(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) i))", &out.writer);
-    try std.testing.expectEqual(.more, try interp.stepEval(eval_step_budget));
-    var rounds: usize = 1;
-    while (try interp.stepEval(eval_step_budget) == .more) rounds += 1;
-    try std.testing.expect(rounds > 1);
-    try std.testing.expectEqualStrings("200000\n", out.written());
-}
-
-/// A writer that, once it is given `trigger`, does `action` to the interpreter; it keeps what it was given.
+/// A writer that, once it is given `trigger`, sends `SIGINT` (Linux); it keeps what it was given.
 ///
-/// 評価の途中(`display` の書き込みの時点)に、割り込みの要求を立てるための試験の道具である。
+/// 評価の途中(`display` の書き込みの時点)に、端末の `Ctrl-C` の代わりの信号を送るための試験の道具である。
 /// 書き込みは、機械の歩の間に起きるので、要求は、次の歩の前に見える。
 const Trigger = struct {
-    interp: *sucheme.Interpreter,
     trigger: []const u8,
-    action: enum { set_flag, press_ctrl_c },
     seen: std.Io.Writer.Allocating,
     fired: bool = false,
     /// The `SIGINT` handler installed when the trigger fired.
@@ -955,11 +821,9 @@ const Trigger = struct {
     armed_at_fire: ?bool = null,
     interface: std.Io.Writer,
 
-    fn init(interp: *sucheme.Interpreter, trigger: []const u8, action: @FieldType(Trigger, "action")) Trigger {
+    fn init(trigger: []const u8) Trigger {
         return .{
-            .interp = interp,
             .trigger = trigger,
-            .action = action,
             .seen = .init(std.testing.allocator),
             .interface = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
         };
@@ -984,61 +848,17 @@ const Trigger = struct {
         if (!self.fired and std.mem.indexOf(u8, self.seen.written(), self.trigger) != null) {
             self.fired = true;
             self.armed_at_fire = eval_interrupt.isArmed();
-            switch (self.action) {
-                .set_flag => self.interp.ctx.interrupt.store(true, .monotonic),
-                .press_ctrl_c => if (builtin.os.tag == .linux) {
-                    var current: std.posix.Sigaction = undefined;
-                    std.posix.sigaction(.INT, null, &current);
-                    self.handler_at_fire = current;
-                    // 立てるだけでなく、実際の信号を送る(ハンドラが入っていれば、印が立つ)。
-                    std.posix.raise(.INT) catch {};
-                },
+            if (builtin.os.tag == .linux) {
+                var current: std.posix.Sigaction = undefined;
+                std.posix.sigaction(.INT, null, &current);
+                self.handler_at_fire = current;
+                // 実際の信号を送る(ハンドラが入っていれば、印が立つ)。
+                std.posix.raise(.INT) catch {};
             }
         }
         return n;
     }
 };
-
-/// Evaluates `source` in `interp` with `out`, and returns how it ended.
-fn evalWith(interp: *sucheme.Interpreter, source: []const u8, out: *std.Io.Writer, budget: u64) !EvalEnd {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    return evalInSlices(interp, arena.allocator(), source, out, budget);
-}
-
-test "a request in the interrupt flag stops the evaluation only: definitions stay, dynamic-wind and guard do not see it" {
-    var interp: sucheme.Interpreter = undefined;
-    try interp.initWithFiles(std.testing.allocator, .{}, null);
-    defer interp.deinit();
-    // どの予算の切り方でも、止まる。出力が評価の途中で起きるので、止まるのは、その後である。
-    for ([_]u64{ 1, 3, eval_step_budget }) |budget| {
-        var t: Trigger = .init(&interp, "go", .set_flag);
-        defer t.deinit();
-        const end = try evalWith(&interp, "(import (scheme base) (scheme write)) (define a 1) (dynamic-wind (lambda () (display \"in \")) (lambda () (guard (e (#t (display \"caught \"))) (display \"go\") (let loop () (loop)))) (lambda () (display \" after\")))", &t.interface, budget);
-        try std.testing.expectEqual(.interrupted, end);
-        // `after` も、`guard` の節も走らない。
-        try std.testing.expectEqualStrings("in go", t.seen.written());
-        try std.testing.expect(t.fired);
-        // 要求は、捨てられた評価のものとして降りている。
-        try std.testing.expect(!interp.ctx.interrupt.load(.monotonic));
-        // 定義は残り、次の評価は、止められずに最後まで進む。
-        var after: std.Io.Writer.Allocating = .init(std.testing.allocator);
-        defer after.deinit();
-        try std.testing.expectEqual(.finished, try evalWith(&interp, "a (+ 1 2)", &after.writer, budget));
-        try std.testing.expectEqualStrings("1\n3\n", after.written());
-    }
-}
-
-test "an interrupt is not an error: the evaluation ends without a diagnostic, and the interpreter goes on" {
-    var interp: sucheme.Interpreter = undefined;
-    try interp.initWithFiles(std.testing.allocator, .{}, null);
-    defer interp.deinit();
-    var t: Trigger = .init(&interp, "go", .set_flag);
-    defer t.deinit();
-    _ = try evalWith(&interp, "(import (scheme write)) (display \"go\") (car 1)", &t.interface, 1);
-    // 誤りの `(car 1)` へは進まない(進めば `evalInSlices` が誤りを返す)。
-    try std.testing.expectEqualStrings("", interp.diagnostic());
-}
 
 test "a Ctrl-C during a watched evaluation stops it through the signal handler, and an unwatched one leaves the handler alone" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
@@ -1050,15 +870,13 @@ test "a Ctrl-C during a watched evaluation stops it through the signal handler, 
     const dfl: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(.INT, &dfl, null);
 
-    var interp: sucheme.Interpreter = undefined;
-    try interp.initWithFiles(std.testing.allocator, .{}, null);
-    defer interp.deinit();
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var t: Trigger = .init(&interp, "go", .press_ctrl_c);
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var t: Trigger = .init("go");
     defer t.deinit();
-    const source = "(import (scheme write)) (display \"go\") (let loop () (loop))";
-    const end = try evalWatched(&interp, arena.allocator(), source, &t.interface, true);
+    try std.testing.expectEqual(.ready, try session.feed("(import (scheme write)) (display \"go\") (let loop () (loop))"));
+    const end = try evalWatched(&session, &t.interface, true);
     try std.testing.expectEqual(.interrupted, end);
     // 評価の間はハンドラが入り、終わると、前の設定に戻っている。
     try std.testing.expect(t.handler_at_fire.?.handler.handler != std.posix.SIG.DFL);
@@ -1069,12 +887,13 @@ test "a Ctrl-C during a watched evaluation stops it through the signal handler, 
     try std.testing.expect(after.handler.handler == std.posix.SIG.DFL);
 
     // 見ない評価では、ハンドラを入れない。信号は送らず、そのときの設定だけを見る。
-    var quiet: Trigger = .init(&interp, "go", .press_ctrl_c);
+    var quiet: Trigger = .init("go");
     defer quiet.deinit();
     const ign: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(.INT, &ign, null);
     // 信号を送ると、無視されて評価は止まらない。有限の式にして、設定だけを確かめる。
-    const finished = try evalWatched(&interp, arena.allocator(), "(import (scheme write)) (display \"go\")", &quiet.interface, false);
+    try std.testing.expectEqual(.ready, try session.feed("(import (scheme write)) (display \"go\")"));
+    const finished = try evalWatched(&session, &quiet.interface, false);
     try std.testing.expectEqual(.finished, finished);
     try std.testing.expect(quiet.handler_at_fire.?.handler.handler == std.posix.SIG.IGN);
     try std.testing.expectEqual(false, quiet.armed_at_fire.?);
@@ -1944,6 +1763,183 @@ test "Tab in the editing repl completes the names the session has bound, includi
     // 補った式 `(display zzz-long-name)` が評価され、7 が出る。
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "7") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "(display zzz-long-name)") != null);
+}
+
+// 10a の特性化テスト。`Session` の切り出し(計画書 0032)の前に、REPL の出力を固定する。
+// 期待値は、切り出しの前の実装が実際に出した値である。切り出しで変えてはならない。
+
+test "repl writes each of several values on its own line, and nothing for none or for an unspecified value" {
+    var ob: [256]u8 = undefined;
+    var eb: [256]u8 = undefined;
+    const r = try replOver("(values 1 2)\n(values)\n(if #f #f)\n(values 1 (if #f #f) 3)\n", &ob, &eb);
+    try std.testing.expectEqualStrings("> 1\n2\n> > > 1\n3\n> \n", r.out);
+    try std.testing.expectEqualStrings("", r.err);
+}
+
+test "repl writes the value of each kind of datum as write does" {
+    var ob: [512]u8 = undefined;
+    var eb: [256]u8 = undefined;
+    const r = try replOver("\"s\\n\"\n#\\a\n'sym\n'(1 \"x\" #\\b . 2)\n(vector 1 2)\n(lambda (x) x)\n3.5\n1/2\n", &ob, &eb);
+    try std.testing.expectEqualStrings("> \"s\\n\"\n> #\\a\n> sym\n> (1 \"x\" #\\b . 2)\n> #(1 2)\n> #<procedure>\n> 3.5\n> 1/2\n> \n", r.out);
+    try std.testing.expectEqualStrings("", r.err);
+}
+
+test "repl describes each kind of error on stderr, and goes on" {
+    var ob: [256]u8 = undefined;
+    var eb: [512]u8 = undefined;
+    const r = try replOver("(car 1)\n(error \"boom\" 1 \"two\")\n(raise 'oops)\n(vector-ref (vector 1) 5)\n(undefined-name)\n(+ 1 2)\n", &ob, &eb);
+    try std.testing.expectEqualStrings("> > > > > > 3\n> \n", r.out);
+    try std.testing.expectEqualStrings(
+        "error: 1:1: wrong type of argument to car 1\n" ++
+            "error: 1:1: boom 1 \"two\"\n" ++
+            "error: 1:1: oops\n" ++
+            "error: 1:1: argument out of range in vector-ref #(1) 5\n" ++
+            "error: unbound variable: undefined-name\n",
+        r.err,
+    );
+}
+
+test "repl keeps output that does not end a line, and the prompt follows it on the same line" {
+    var ob: [256]u8 = undefined;
+    var eb: [256]u8 = undefined;
+    const r = try replOver("(import (scheme write))\n(display \"x\")\n(begin (display \"y\") (newline))\n(+ 1 2)\n", &ob, &eb);
+    try std.testing.expectEqualStrings("> > x> y\n> 3\n> \n", r.out);
+    try std.testing.expectEqualStrings("", r.err);
+}
+
+/// A writer that raises `SIGINT` once it has been given `trigger`, and keeps what it was given.
+///
+/// 端末の `Ctrl-C` の代わりである。標準出力に書かれたものが、実際の信号を送る。
+const RaiseOnWrite = struct {
+    trigger: []const u8,
+    seen: std.Io.Writer.Allocating,
+    fired: bool = false,
+    interface: std.Io.Writer,
+
+    fn init(trigger: []const u8) RaiseOnWrite {
+        return .{
+            .trigger = trigger,
+            .seen = .init(std.testing.allocator),
+            .interface = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+        };
+    }
+
+    fn deinit(self: *RaiseOnWrite) void {
+        self.seen.deinit();
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *RaiseOnWrite = @fieldParentPtr("interface", w);
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            self.seen.writer.writeAll(d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            self.seen.writer.writeAll(last) catch return error.WriteFailed;
+            n += last.len;
+        }
+        if (!self.fired and std.mem.indexOf(u8, self.seen.written(), self.trigger) != null) {
+            self.fired = true;
+            if (builtin.os.tag == .linux) std.posix.raise(.INT) catch {};
+        }
+        return n;
+    }
+};
+
+test "Ctrl-C during an evaluation in the editing repl stops it, says interrupted on stderr, and the repl goes on" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // 起動したプロセスの `SIGINT` の設定を引き継がない(上の Ctrl-C の試験と同じ)。
+    var saved: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.INT, null, &saved);
+    defer std.posix.sigaction(.INT, &saved, null);
+    const dfl: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.INT, &dfl, null);
+
+    var out: RaiseOnWrite = .init("go!");
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err.deinit();
+    // 入力のエコーに `go!` は現れない。評価が書いたときだけ、信号が立つ。
+    var script: line_editor.line_reader.Script = .{ .bytes = "(import (scheme write))\r(begin (display (string-append \"g\" \"o!\")) (let loop () (loop)))\r(+ 1 2)\r\x04" };
+    var in: std.Io.Reader = .fixed("");
+    var reader: LineReader = .{ .rich = .{
+        .editor = .init(std.testing.allocator),
+        .terminal = script.terminal(),
+        .fallback = .{ .in = &in },
+    } };
+    defer reader.deinit();
+    _ = try replLines(std.testing.allocator, null, .{}, &reader, &in, &out.interface, &err.writer);
+    try std.testing.expect(out.fired);
+    try std.testing.expectEqualStrings("\ninterrupted\n", err.written());
+    // 中断のあとの式は、新しい入力として評価される。
+    try std.testing.expect(std.mem.indexOf(u8, out.seen.written(), "\n3\n") != null);
+    try std.testing.expect(!eval_interrupt.isArmed());
+}
+
+/// A buffered writer that logs what it drains as `<tag>text`, in one log shared with another writer.
+///
+/// 2つのストリームに、どの順に書き出されたか(`flush` の順)を見るための試験の道具である。
+/// 溜まったものは、`flush` か、バッファが満杯になったときに、ログへ移る。
+const OrderedSink = struct {
+    log: *std.ArrayList(u8),
+    tag: []const u8,
+    buf: [256]u8 = undefined,
+    interface: std.Io.Writer = undefined,
+
+    fn start(self: *OrderedSink) void {
+        self.interface = .{ .buffer = &self.buf, .vtable = &.{ .drain = drain } };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *OrderedSink = @fieldParentPtr("interface", w);
+        self.log.appendSlice(std.testing.allocator, self.tag) catch return error.WriteFailed;
+        self.log.appendSlice(std.testing.allocator, w.buffered()) catch return error.WriteFailed;
+        _ = w.consumeAll();
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            self.log.appendSlice(std.testing.allocator, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            self.log.appendSlice(std.testing.allocator, last) catch return error.WriteFailed;
+            n += last.len;
+        }
+        return n;
+    }
+};
+
+test "the repl flushes the output so far before it writes the description of an error, and before it exits" {
+    // 端末では、2つのストリームの順序が、書いた順に保たれなければならない。
+    var log: std.ArrayList(u8) = .empty;
+    defer log.deinit(std.testing.allocator);
+    var out: OrderedSink = .{ .log = &log, .tag = "<O>" };
+    out.start();
+    var err: OrderedSink = .{ .log = &log, .tag = "<E>" };
+    err.start();
+    var in: std.Io.Reader = .fixed("(import (scheme write))\n(begin (display \"mark\") (car 1))\n");
+    var reader: LineReader = .{ .dumb = .{ .in = &in } };
+    defer reader.deinit();
+    _ = try replLines(std.testing.allocator, null, .{}, &reader, &in, &out.interface, &err.interface);
+    const shown = std.mem.indexOf(u8, log.items, "mark") orelse return error.TestUnexpectedResult;
+    const described = std.mem.indexOf(u8, log.items, "<E>error:") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(shown < described);
+
+    var exit_log: std.ArrayList(u8) = .empty;
+    defer exit_log.deinit(std.testing.allocator);
+    var exit_out: OrderedSink = .{ .log = &exit_log, .tag = "<O>" };
+    exit_out.start();
+    var exit_err: OrderedSink = .{ .log = &exit_log, .tag = "<E>" };
+    exit_err.start();
+    var exit_in: std.Io.Reader = .fixed("(import (scheme process-context) (scheme write))\n(begin (display \"bye\") (exit 3))\n");
+    var exit_reader: LineReader = .{ .dumb = .{ .in = &exit_in } };
+    defer exit_reader.deinit();
+    const status = try replLines(std.testing.allocator, null, .{}, &exit_reader, &exit_in, &exit_out.interface, &exit_err.interface);
+    try std.testing.expectEqual(@as(u8, 3), status);
+    // 返る前に書き出してあるので、`exit` までの出力は、ログに届いている。
+    try std.testing.expect(std.mem.indexOf(u8, exit_log.items, "bye") != null);
 }
 
 test {

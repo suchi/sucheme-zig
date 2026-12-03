@@ -34,6 +34,12 @@ pub const isIncomplete = reader.isIncomplete;
 /// 定義は `reader.Incremental` にある。判定は `isIncomplete` と同じである。
 pub const IncrementalCheck = reader.Incremental;
 
+/// The entry a presentation layer runs Scheme through: evaluation, pending lines and the completeness
+/// check, and the names for completion, without a terminal or a screen (ADR-0059).
+///
+/// 型の定義は `session.zig` にある。表示の層は、`Interpreter` でなくこれだけを知る。
+pub const Session = @import("session.zig");
+
 const expand = @import("syntax/expand.zig");
 const library = @import("syntax/library.zig");
 /// Opens the files of libraries.
