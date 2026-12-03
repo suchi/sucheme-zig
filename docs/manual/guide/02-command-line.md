@@ -10,10 +10,11 @@
 | `sucheme <file>` | ファイルのプログラムを実行する([4 ファイルの実行](04-running-files.md)) |
 | `sucheme <file> <args>...` | 同じ。`<args>` はプログラムへの引数になる |
 | `sucheme -I <dir>` と `sucheme -I <dir> <file>` | ライブラリを探すディレクトリを足す(繰り返せる。[5 ライブラリ](05-libraries.md)) |
+| `sucheme --tui` | 端末の画面を出力欄と入力欄に分けた、全画面の REPL を走らせる(`-I <dir>` と併用できる。[3 REPL](03-repl.md) の「全画面の画面」) |
 | `sucheme --version` | 名前と版を出す |
 | `sucheme --help`、`sucheme -h` | 使い方を出す |
 
-オプションは、ファイル名より前に書きます。ファイル名の後ろは、`-` で始まるものも含めて、プログラムへの引数です。
+オプションは、ファイル名より前に書きます。ファイル名の後ろは、`-` で始まるものも含めて、プログラムへの引数です。`--tui` は、プログラムのファイルを取りません。`sucheme --tui prog.scm` は、64 で断ります。
 
 `--version` と `--help` の出力は、版が上がるたびに変わるので、この文書では例にしていません。
 
@@ -69,6 +70,8 @@ sucheme: reading a program from stdin is not implemented yet.
 Run with --help for the options available now.
 [exit 69]
 ```
+
+`--tui` は、標準入力と標準出力の両方が端末のときだけ動きます。どちらかがパイプやファイルのときは、`error: --tui needs a terminal on standard input and output` を標準エラーに出して、69 で終わります。普通の REPL には切り替わりません。
 
 プログラム自身が終了コードを決めることもあります。`exit` を呼ぶと、その引数から決まる値で終わります([4 ファイルの実行](04-running-files.md))。
 

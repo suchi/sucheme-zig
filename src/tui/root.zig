@@ -1,0 +1,14 @@
+//! The TUI: a full-screen presentation of the REPL (docs/plans/0032-phase10-tui-and-presentation-layers.md).
+//!
+//! TUI の部品をまとめるテストの根である。表示の層は、評価を `sucheme.Session` だけを通して行う
+//! (ADR-0059)。`sucheme` モジュールの外に置くのは、WASM に端末の制御を入れないためである。
+//! `src/main.zig` が取り込む。新しい部品のファイルは、ここに `pub const` で足す。
+
+const std = @import("std");
+
+pub const screen = @import("screen.zig");
+pub const app = @import("app.zig");
+
+test {
+    std.testing.refAllDecls(@This());
+}

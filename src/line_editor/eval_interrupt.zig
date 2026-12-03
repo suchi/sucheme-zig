@@ -22,6 +22,13 @@ const builtin = @import("builtin");
 
 const posix = std.posix;
 
+/// 2回目の `Ctrl-C` で、端末を戻すために呼ぶ(`restoreActive`)。
+///
+/// Why: 全画面の表示(TUI)は、評価の間も代替画面とスクロール領域を持つ。2回目の `Ctrl-C` は、この
+/// ファイルのハンドラがプロセスを終わらせるので、端末の部品のハンドラ(`term_posix.zig` の
+/// `onFatalSignal`)に届かず、代替画面が残る。生モードも代替画面も無いときは、何もしない。
+const term_os = if (builtin.os.tag == .windows) @import("term_windows.zig") else @import("term_posix.zig");
+
 /// Whether this OS has an implementation here.
 pub const supported = switch (builtin.os.tag) {
     .wasi, .freestanding => false,
@@ -54,8 +61,9 @@ var installed: bool = false;
 
 fn onSigint(sig: posix.SIG) callconv(.c) void {
     if (!raiseRequest()) return;
-    // 印が降りないままの2回目。既定の動作に戻して、同じ信号を自分に送り直す(`term_posix.zig` の
-    // `onFatalSignal` と同じ形。親のシェルから見た終了の状態が、信号で死んだものになる)。
+    // 印が降りないままの2回目。端末を戻してから、既定の動作に戻して、同じ信号を自分に送り直す
+    // (`term_posix.zig` の `onFatalSignal` と同じ形。親のシェルから見た終了の状態が、信号で死んだものになる)。
+    term_os.restoreActive();
     const dfl: posix.Sigaction = .{
         .handler = .{ .handler = posix.SIG.DFL },
         .mask = posix.sigemptyset(),
@@ -83,7 +91,10 @@ const ctrl_c_event: u32 = 0;
 /// (FALSE)ので、既定の処理が走り、プロセスが終わる。`Ctrl-Break` など、他のイベントにも触れない。
 fn onCtrlEvent(event: u32) callconv(.winapi) Bool {
     if (event != ctrl_c_event) return 0;
-    return if (raiseRequest()) 0 else 1;
+    if (!raiseRequest()) return 1;
+    // 印が降りないままの2回目。既定の処理がプロセスを終わらせる前に、端末を戻す。
+    term_os.restoreActive();
+    return 0;
 }
 
 // ---- boundary ----
@@ -141,6 +152,11 @@ pub fn disarm() void {
 // ---- tests ----
 
 const testing = std.testing;
+
+test {
+    // 他のファイルを読み込むファイルは、自分の宣言のテストを走らせる(`check-docs` の規則)。
+    std.testing.refAllDecls(@This());
+}
 
 /// `SIGINT` の設定を、試験の前に既定に揃える。起動したプロセスが無視にしていても、引き継がない
 /// (docs/review/process-lessons.md の `term_posix` の件)。戻す設定を返す。
@@ -260,6 +276,34 @@ test "a second Ctrl-C while the flag is still set ends the process by the signal
             try testing.expectEqual(@as(posix.SIG, .INT), linux.W.TERMSIG(st));
         }
     }
+}
+
+test "a second Ctrl-C leaves the alternate screen before it ends the process (10b)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const term_posix = @import("term_posix.zig");
+    const pty = try term_posix.Pty.open();
+    defer pty.close();
+    const rc = linux.fork();
+    if (posix.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    if (rc == 0) {
+        // 子: 評価の間のように、代替画面に入り、生モードは無い。印を降ろさずに `SIGINT` を2回受ける。
+        _ = sigintToDefault();
+        _ = term_posix.AltScreen.enter(pty.slave) catch linux.exit_group(98);
+        var flag: Request = .init(false);
+        arm(&flag);
+        _ = linux.kill(linux.getpid(), .INT);
+        _ = linux.kill(linux.getpid(), .INT);
+        linux.exit_group(99);
+    }
+    var status: i32 = 0;
+    try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, 0));
+    const st: u32 = @bitCast(status);
+    try testing.expect(linux.W.IFSIGNALED(st));
+    try testing.expectEqual(@as(posix.SIG, .INT), linux.W.TERMSIG(st));
+    var buf: [64]u8 = undefined;
+    const both = term_posix.alt_screen_on ++ term_posix.alt_screen_off;
+    try testing.expectEqualStrings(both, try pty.readWritten(&buf, both.len));
 }
 
 test "raiseRequest sets the flag and reports whether it was set already, on any OS" {
