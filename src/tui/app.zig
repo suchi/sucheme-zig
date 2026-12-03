@@ -9,17 +9,20 @@
 //!   評価だけを止める(`eval_interrupt`、ADR-0057)。
 //! - 入力欄: 行編集(`LineReader.rich`)をそのまま使う。端末を `PaneTerminal` で包み、行の高さを入力欄の
 //!   高さにして、読み始めと大きさの変化のたびに、画面全体を描き直す(`screen.draw`)。
-//! - 出力欄: 評価の結果、プログラムの出力、誤りの説明を、端末へは書かず、いったんバッファに受けて、
-//!   行に分けて `Transcript` に足す。次の読み始めに、全体を描き直す。
+//! - 履歴の欄: 評価の入力と、そこから出たもの(結果の値、プログラムの出力、標準エラーへの出力、誤りの説明)を、
+//!   組にして `History` に溜める。出たものは、端末へは書かず、種別つきの書き手(`recorder.Sink`)が、書かれた
+//!   順に受ける。次の読み始めに、全体を描き直す。
+//! - スクロール: `PageUp` と `PageDown` で、履歴の欄を上下する(`PaneTerminal`)。式を確定すると、末尾へ戻る。
 //!
 //! この版の制約: 評価の間は、画面が更新されず、端末が元の設定(エコーあり)に戻るので、打鍵のエコーが
-//! 画面に出うる。評価中のプログラムの `read` は標準入力から読む(入力欄は使わない)。結果と誤りの出力は、
-//! 見分けずに、書いた順(結果、続いて標準エラー)で並ぶ。履歴のスクロールと見分けは 10c の範囲である。
+//! 画面に出うる。評価中のプログラムの `read` は標準入力から読む(入力欄は使わない)。
 
 const std = @import("std");
 const sucheme = @import("sucheme");
 const line_editor = @import("../line_editor/root.zig");
 const screen = @import("screen.zig");
+const history = @import("history.zig");
+const recorder = @import("recorder.zig");
 
 const Session = sucheme.Session;
 const Allocator = std.mem.Allocator;
@@ -27,8 +30,8 @@ const lr = line_editor.line_reader;
 const term_os = lr.term_os;
 
 /// The prompt for the first line of an expression, and for the lines that follow while it is open.
-pub const prompt = "> ";
-pub const continuation_prompt = "... ";
+pub const prompt = screen.input_first;
+pub const continuation_prompt = screen.input_rest;
 
 /// The terminal wrapped for the input pane: the editor sees a terminal as high as the pane, and the whole
 /// screen is drawn when reading starts and when the size changes.
@@ -36,11 +39,24 @@ pub const continuation_prompt = "... ";
 /// 行編集は、描く位置を、カーソルの現在位置から数える。入力欄の先頭にカーソルを置くのは、画面を描く
 /// 関数(`screen.draw`)で、ここでは、読み始め(`begin`)と、大きさの変化(`readByte` の `Resized`)の
 /// あとに呼ぶ。大きさの変化を受けた読み手は、描画の状態を捨てて描き直す(`Editor.read`)。
+///
+/// 履歴のスクロール: `PageUp`(`ESC [ 5 ~`)と `PageDown`(`ESC [ 6 ~`)は、行編集に割り当てが無い(解読は
+/// 不明な列として捨てる)ので、`readByte` の層でとらえる。とらえたら、`scroll` を動かして、画面を描き直し、
+/// `Resized` で戻る。行編集は、`Resized` を受けて、描画の状態を捨てて描き直すので、入力欄が崩れない。
+/// `ESC` で始まるほかの列は、そのまま行編集へ渡す。
 pub const PaneTerminal = struct {
     inner: lr.Terminal,
     out: *std.Io.Writer,
-    transcript: *const screen.Transcript,
+    history: *const history.History,
     gpa: Allocator,
+    /// 履歴の欄の下端が、末尾から何行上か。0 は末尾。
+    scroll: usize = 0,
+    /// 履歴の行に、種別の色を付けるか。
+    color: bool = false,
+    /// `ESC` のあとを先読みして、行編集へ返さなかったバイト。次の読み取りが、先にこれを返す。
+    ahead: [4]u8 = undefined,
+    ahead_len: usize = 0,
+    ahead_pos: usize = 0,
 
     pub fn terminal(self: *PaneTerminal) lr.Terminal {
         return .{ .ctx = self, .vtable = &vtable };
@@ -62,8 +78,36 @@ pub const PaneTerminal = struct {
     /// Draws the whole screen. 書き込みの失敗は、描けなかっただけなので、読み取りの側では扱わない
     /// (出力が閉じていれば、次の描画か、読み手の描画が、同じ失敗を報告する)。
     fn repaint(self: *PaneTerminal) void {
-        screen.draw(self.out, self.gpa, self.currentLayout(), self.transcript) catch return;
+        // 履歴が許す範囲に詰められた位置を、覚え直す(末尾より下、先頭より上へは行かない)。
+        self.scroll = screen.draw(self.out, self.gpa, self.currentLayout(), self.history, .{ .scroll = self.scroll, .color = self.color }) catch return;
         self.out.flush() catch return;
+    }
+
+    /// Moves the history pane by a page: `up` toward older rows, else toward the end.
+    ///
+    /// 1回に動かすのは、履歴の欄の高さより1行少ない行数(前の画面の最後の行が、次の画面に残る)。
+    fn page(self: *PaneTerminal, up: bool) void {
+        const rows = @max(1, self.currentLayout().output_rows -| 1);
+        self.scroll = if (up) self.scroll +| rows else self.scroll -| rows;
+        self.repaint();
+    }
+
+    /// Keeps `bytes` to be given back by the next reads, before anything new is read.
+    fn putBack(self: *PaneTerminal, bytes: []const u8) void {
+        @memcpy(self.ahead[0..bytes.len], bytes);
+        self.ahead_len = bytes.len;
+        self.ahead_pos = 0;
+    }
+
+    /// Reads a byte from the terminal; a change of size redraws the screen and is reported to the reader.
+    fn readInner(self: *PaneTerminal) lr.ReadByteError!?u8 {
+        return self.inner.readByte() catch |e| switch (e) {
+            error.Resized => {
+                self.repaint();
+                return error.Resized;
+            },
+            error.ReadFailed => return error.ReadFailed,
+        };
     }
 
     fn beginFn(ctx: *anyopaque) error{Unavailable}!void {
@@ -81,13 +125,42 @@ pub const PaneTerminal = struct {
 
     fn readByteFn(ctx: *anyopaque) lr.ReadByteError!?u8 {
         const self: *PaneTerminal = @ptrCast(@alignCast(ctx));
-        return self.inner.readByte() catch |e| switch (e) {
-            error.Resized => {
-                self.repaint();
-                return error.Resized;
-            },
-            error.ReadFailed => return error.ReadFailed,
-        };
+        if (self.ahead_pos < self.ahead_len) {
+            const b = self.ahead[self.ahead_pos];
+            self.ahead_pos += 1;
+            return b;
+        }
+        const first = (try self.readInner()) orelse return null;
+        if (first != 0x1B) return first;
+        // `ESC` のあとが `[ 5 ~` か `[ 6 ~` なら、ページの移動である。違う時点で、読んだ分を戻して、`ESC` を返す。
+        // 行編集も、未完の列のあとの1バイトを待つので、ここで待っても、打鍵の扱いは変わらない。
+        var seq: [4]u8 = .{ 0x1B, 0, 0, 0 };
+        var n: usize = 1;
+        while (n < seq.len) {
+            const b = (self.readInner() catch |e| {
+                // 大きさの変化などで中断した。`ESC` から読み直せるように、読んだ分を全部戻す。
+                self.putBack(seq[0..n]);
+                return e;
+            }) orelse {
+                // 入力が尽きた。読んだ分は、`ESC` に続けて返し、そのあとで入力の終わりになる。
+                self.putBack(seq[1..n]);
+                return 0x1B;
+            };
+            const ok = switch (n) {
+                1 => b == '[',
+                2 => b == '5' or b == '6',
+                else => b == '~',
+            };
+            if (!ok) {
+                seq[n] = b;
+                self.putBack(seq[1 .. n + 1]);
+                return 0x1B;
+            }
+            seq[n] = b;
+            n += 1;
+        }
+        self.page(seq[2] == '5');
+        return error.Resized;
     }
 
     fn columnsFn(ctx: *anyopaque) usize {
@@ -164,27 +237,31 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     };
     defer alt.leave();
 
-    var transcript: screen.Transcript = .init(gpa);
-    defer transcript.deinit();
-    // 評価の出力は、端末へ書かず、ここに受ける。`current-error-port` への書き込みも、別のバッファに受ける。
-    // 大きさを決めて固定する。収まらない出力は、評価を止める(`evalAndShow`)。
-    const result_buffer = try gpa.alloc(u8, max_output_bytes);
-    defer gpa.free(result_buffer);
-    var result: std.Io.Writer = .fixed(result_buffer);
-    const diagnostics_buffer = try gpa.alloc(u8, max_diagnostic_bytes);
-    defer gpa.free(diagnostics_buffer);
-    var diagnostics: std.Io.Writer = .fixed(diagnostics_buffer);
+    var hist: history.History = .init(gpa);
+    defer hist.deinit();
+    // 評価の出力は、端末へ書かず、種別つきの書き手に受けて、履歴に溜める。収まらない出力は、評価を止める
+    // (`evalAndShow`)。
+    var rec: recorder.Recorder = .init(gpa, &hist, .{ .output = max_output_bytes, .stderr = max_diagnostic_bytes });
+    defer rec.deinit();
+    var sinks: Sinks = .init(&rec);
 
     var session: Session = undefined;
     try session.init(gpa, .{
         .files = options.files,
         .console_in = stdin,
-        .console_err = &diagnostics,
+        .console_out = &sinks.output.writer,
+        .console_err = &sinks.stderr.writer,
         .environ = options.environ,
     });
     defer session.deinit();
 
-    var pane: PaneTerminal = .{ .inner = os_terminal.terminal(), .out = out, .transcript = &transcript, .gpa = gpa };
+    var pane: PaneTerminal = .{
+        .inner = os_terminal.terminal(),
+        .out = out,
+        .history = &hist,
+        .gpa = gpa,
+        .color = colorEnabled(options.environ),
+    };
     var reader: lr.LineReader = .{ .rich = .{
         .editor = .init(gpa),
         .terminal = pane.terminal(),
@@ -207,75 +284,106 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
                 continue;
             },
             .too_long => {
-                try transcript.append("error: the line does not fit in the input\n");
+                try showError(gpa, &hist, "the line does not fit in the input", .{});
                 session.discardPending();
                 continue;
             },
         };
+        // 式を確定したら、履歴は末尾へ戻る(これから出る結果が見える)。
+        pane.scroll = 0;
         switch (try session.feed(line)) {
             .more => continue,
             .overflow => {
-                try showLine(gpa, &transcript, "error: the input does not fit in {d} bytes, newline included", .{Session.max_input});
+                try showError(gpa, &hist, "the input does not fit in {d} bytes, newline included", .{Session.max_input});
                 continue;
             },
             .ready => {},
         }
         try reader.addHistory(session.pendingText());
-        if (try evalAndShow(gpa, &session, &transcript, &result, &diagnostics, true)) |status| return status;
+        if (try evalAndShow(gpa, &session, &hist, &rec, &sinks.value.writer, true)) |status| return status;
     }
     return 0;
 }
 
-/// The most bytes the output of one evaluation can take, and the most it can write to `current-error-port`.
+/// The most bytes the output of one evaluation can take (the values and the program's output), and the most
+/// it can write to `current-error-port`.
 ///
-/// Why: 出力欄に見えるのは末尾の数行だけだが、評価の間、出力はバッファに溜まる。上限が無いと、出力し続ける
-/// 式が、メモリを使い続け、評価のあとの描き直しを遅らせる。収まらなくなったら、評価を止める。
+/// Why: 履歴の欄に見えるのは末尾の数行だけだが、評価の間、出力は溜まる。上限が無いと、出力し続ける式が、
+/// メモリを使い続け、評価のあとの描き直しを遅らせる。収まらなくなったら、評価を止める。
 pub const max_output_bytes: usize = 1024 * 1024;
 pub const max_diagnostic_bytes: usize = 64 * 1024;
 
-/// Evaluates the pending input of `session`, and adds the input, what it wrote and how it ended to `transcript`.
+/// Whether the history is drawn in color: unless `NO_COLOR` is set to something (https://no-color.org).
+///
+/// 色が無くても、種別は行の先頭の印で見分けられる(`screen.prefix`)。
+fn colorEnabled(environ: ?*const std.process.Environ.Map) bool {
+    const map = environ orelse return true;
+    const value = map.get("NO_COLOR") orelse return true;
+    return value.len == 0;
+}
+
+/// The three writers an evaluation writes to: the values, the program's output, and its standard error.
+const Sinks = struct {
+    value: recorder.Sink,
+    output: recorder.Sink,
+    stderr: recorder.Sink,
+
+    fn init(rec: *recorder.Recorder) Sinks {
+        return .{
+            .value = .init(rec, .value),
+            .output = .init(rec, .output),
+            .stderr = .init(rec, .stderr),
+        };
+    }
+};
+
+/// Evaluates the pending input of `session`, and adds the input, what it wrote and how it ended to `hist`.
 /// Returns the exit status when the program called `exit`, and null otherwise.
 ///
-/// `result` と `diagnostics` は、固定の大きさの書き手である。収まらなくなったとき、評価は誤りで止まり、
-/// そこまでに書いたものを足して、止めたことを書く。`watch` が真のとき、評価の間の `Ctrl-C` が評価を止める。
-fn evalAndShow(gpa: Allocator, session: *Session, transcript: *screen.Transcript, result: *std.Io.Writer, diagnostics: *std.Io.Writer, comptime watch: bool) !?u8 {
-    try transcript.appendPrefixed(prompt, continuation_prompt, session.pendingText());
-    result.end = 0;
-    diagnostics.end = 0;
-    const evaluated = if (watch) evalWatched(session, result) else session.evalPending(result);
+/// `value` は、結果の値の書き手で、プログラムの出力と標準エラーの書き手とともに、`rec` に書く。上限に
+/// 達したとき、評価は止まり、そこまでに書いたものを残して、止めたことを書く。`watch` が真のとき、評価の間の
+/// `Ctrl-C` が評価を止める。
+fn evalAndShow(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, comptime watch: bool) !?u8 {
+    try hist.begin(session.pendingText());
+    rec.reset();
+    const evaluated = if (watch) evalWatched(session, value) else session.evalPending(value);
     const outcome: ?Session.Outcome = evaluated catch |e| switch (e) {
         error.WriteFailed => null,
     };
-    try transcript.append(result.buffered());
-    try transcript.append(diagnostics.buffered());
+    try rec.flush();
     switch (outcome orelse {
-        // 書き込みに失敗した書き手は、容量いっぱいまで書いて止まる(`std.Io.Writer.fixed`)ので、満杯の方が原因である。
-        // 満杯でない書き手を、原因にしない。結果の書き手が満杯なら、そちらを先に疑う。
-        if (result.end == result.buffer.len) {
-            try showLine(gpa, transcript, "error: the output does not fit in {d} bytes; the evaluation was stopped", .{result.buffer.len});
-        } else {
-            try showLine(gpa, transcript, "error: the output to the standard error does not fit in {d} bytes; the evaluation was stopped", .{diagnostics.buffer.len});
+        // 書き込みの失敗は、上限に達したときに起きる。どちらの上限かは、記録の側が覚えている。
+        switch (rec.overflowed orelse .output) {
+            .output => try addError(gpa, hist, "the output does not fit in {d} bytes; the evaluation was stopped", .{rec.limits.output}),
+            .stderr => try addError(gpa, hist, "the output to the standard error does not fit in {d} bytes; the evaluation was stopped", .{rec.limits.stderr}),
         }
         return null;
     }) {
         .finished => {},
         .exited => |code| return exitStatus(code),
-        .failed => try showLine(gpa, transcript, "error: {s}", .{session.diagnostic()}),
-        .interrupted => try transcript.append("interrupted\n"),
+        .failed => try addError(gpa, hist, "{s}", .{session.diagnostic()}),
+        .interrupted => try hist.add(.note, "interrupted\n"),
     }
     return null;
 }
 
-/// Adds one formatted line to `transcript`.
-fn showLine(gpa: Allocator, transcript: *screen.Transcript, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+/// Adds an error message, as an error line, to the newest entry.
+fn addError(gpa: Allocator, hist: *history.History, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
     const text = try std.fmt.allocPrint(gpa, fmt ++ "\n", args);
     defer gpa.free(text);
-    try transcript.append(text);
+    try hist.add(.err, text);
+}
+
+/// Adds an error message that came with no input, as an entry of its own.
+fn showError(gpa: Allocator, hist: *history.History, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+    try hist.begin("");
+    try addError(gpa, hist, fmt, args);
 }
 
 // ---- tests ----
 
 const testing = std.testing;
+const Kind = history.Kind;
 
 test {
     // 他のファイルを読み込むファイルは、自分の宣言のテストを走らせる(`check-docs` の規則)。
@@ -289,12 +397,13 @@ fn scripted(script: *lr.Script) lr.Terminal {
 
 test "the pane terminal draws the screen when reading begins, and gives the editor the height of the input pane" {
     var script: lr.Script = .{ .bytes = "(+ 1 2)\r", .height = 24, .cols = 80 };
-    var transcript: screen.Transcript = .init(testing.allocator);
-    defer transcript.deinit();
-    try transcript.append("> (+ 1 1)\n2\n");
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try hist.begin("(+ 1 1)\n");
+    try hist.add(.value, "2\n");
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .transcript = &transcript, .gpa = testing.allocator };
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
     var editor: line_editor.line_reader.Editor = .init(testing.allocator);
     defer editor.deinit();
     const term = pane.terminal();
@@ -303,7 +412,7 @@ test "the pane terminal draws the screen when reading begins, and gives the edit
     try testing.expectEqual(@as(?usize, screen.input_height), term.rows());
     // 画面は、区切り線と入力欄の領域を含めて、1回描かれている。
     const frame = out.written();
-    try testing.expect(std.mem.indexOf(u8, frame, "\x1b[20;1H2\x1b[K") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "\x1b[20;1H=> 2\x1b[K") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "\x1b[22;24r\x1b[22;1H\x1b[J") != null);
     // 行編集は、その高さで描き、行を返す。
     const r = try editor.read(term, &out.writer, prompt);
@@ -312,11 +421,11 @@ test "the pane terminal draws the screen when reading begins, and gives the edit
 
 test "a resize redraws the whole screen for the new size before the editor draws again" {
     var script: lr.Script = .{ .bytes = "ab\r", .height = 24, .cols = 80, .resize_at = 1, .resize_to = .{ .height = 10, .cols = 40 } };
-    var transcript: screen.Transcript = .init(testing.allocator);
-    defer transcript.deinit();
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .transcript = &transcript, .gpa = testing.allocator };
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
     var editor: line_editor.line_reader.Editor = .init(testing.allocator);
     defer editor.deinit();
     const term = pane.terminal();
@@ -339,11 +448,11 @@ test "a resize redraws the whole screen for the new size before the editor draws
 
 test "a screen too small for three panes gives the editor a one-row input pane" {
     var script: lr.Script = .{ .bytes = "", .height = 4, .cols = 80 };
-    var transcript: screen.Transcript = .init(testing.allocator);
-    defer transcript.deinit();
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .transcript = &transcript, .gpa = testing.allocator };
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
     const term = pane.terminal();
     try term.begin();
     defer term.finish();
@@ -351,125 +460,269 @@ test "a screen too small for three panes gives the editor a one-row input pane" 
     try testing.expect(std.mem.indexOf(u8, out.written(), "terminal too small") != null);
 }
 
-/// What `evalAndShow` needs for one evaluation, set up as `run` does, with small buffers.
+/// A history of 60 one-line outputs, `l1` to `l60`; on a 24-row screen the history pane has 20 rows.
+fn longHistory(hist: *history.History) !void {
+    try hist.begin("");
+    var i: usize = 1;
+    while (i <= 60) : (i += 1) {
+        var buf: [8]u8 = undefined;
+        try hist.add(.output, try std.fmt.bufPrint(&buf, "l{d}\n", .{i}));
+    }
+}
+
+test "PageUp scrolls the history by a page and redraws, and the editor is told by a resize; PageDown comes back" {
+    var script: lr.Script = .{ .bytes = "\x1b[5~\x1b[6~x", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try longHistory(&hist);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    // 履歴の欄は 24 - 4 = 20 行。ページは 19 行。
+    try testing.expectEqual(@as(usize, 0), pane.scroll);
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expectEqual(@as(usize, 19), pane.scroll);
+    // 19 行上: 欄の下端が l41、上端が l22 になる。区切り線に、ずらした行数が出る。
+    const frame = out.written();
+    try testing.expect(std.mem.indexOf(u8, frame, "\x1b[1;1H| l22\x1b[K") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "\x1b[20;1H| l41\x1b[K") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "-- 19 rows above the end (PageDown) ") != null);
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expectEqual(@as(usize, 0), pane.scroll);
+    try testing.expectEqual(@as(?u8, 'x'), try term.readByte());
+}
+
+test "PageUp stops at the top of the history, and PageDown at the end" {
+    var script: lr.Script = .{ .bytes = "\x1b[5~\x1b[5~\x1b[5~\x1b[6~\x1b[6~\x1b[6~\x1b[6~", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try longHistory(&hist);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    // 60 行で欄は 20 行なので、最大で 40 行上まで。19、38、40(詰められる)。
+    for ([_]usize{ 19, 38, 40 }) |want| {
+        try testing.expectError(error.Resized, term.readByte());
+        try testing.expectEqual(want, pane.scroll);
+    }
+    // 下へは、21、2、0。末尾より下へは行かない。
+    for ([_]usize{ 21, 2, 0, 0 }) |want| {
+        try testing.expectError(error.Resized, term.readByte());
+        try testing.expectEqual(want, pane.scroll);
+    }
+}
+
+test "other sequences that start with ESC reach the editor untouched, and so does a PageUp with a modifier" {
+    var script: lr.Script = .{ .bytes = "\x1b[Ax\x1b[5;5~\x1bb\x1b[5", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try longHistory(&hist);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    const expected = "\x1b[Ax\x1b[5;5~\x1bb\x1b[5";
+    for (expected) |want| try testing.expectEqual(@as(?u8, want), try term.readByte());
+    // 入力が尽きたら、尽きたことが届く(先読みの途中でも、読んだ分は失われない)。
+    try testing.expectEqual(@as(?u8, null), try term.readByte());
+    try testing.expectEqual(@as(usize, 0), pane.scroll);
+}
+
+test "an editor that reads PageUp between keystrokes keeps its line and draws the input pane again" {
+    var script: lr.Script = .{ .bytes = "ab\x1b[5~c\r", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try longHistory(&hist);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    const r = try editor.read(term, &out.writer, prompt);
+    // `PageUp` は文字として入らず、その前後の入力がつながる。
+    try testing.expectEqualStrings("abc", r.line);
+    try testing.expectEqual(@as(usize, 19), pane.scroll);
+}
+
+test "colorEnabled is off only when NO_COLOR is set to something" {
+    try testing.expect(colorEnabled(null));
+    var none: std.process.Environ.Map = .init(testing.allocator);
+    defer none.deinit();
+    try testing.expect(colorEnabled(&none));
+    var empty: std.process.Environ.Map = .init(testing.allocator);
+    defer empty.deinit();
+    try empty.put("NO_COLOR", "");
+    try testing.expect(colorEnabled(&empty));
+    var set: std.process.Environ.Map = .init(testing.allocator);
+    defer set.deinit();
+    try set.put("NO_COLOR", "1");
+    try testing.expect(!colorEnabled(&set));
+}
+
+/// What `evalAndShow` needs for one evaluation, set up as `run` does, with small limits.
 const Rig = struct {
     session: Session = undefined,
-    transcript: screen.Transcript,
-    result_buffer: [64]u8 = undefined,
-    diagnostics_buffer: [64]u8 = undefined,
-    result: std.Io.Writer = undefined,
-    diagnostics: std.Io.Writer = undefined,
+    hist: history.History = undefined,
+    rec: recorder.Recorder = undefined,
+    sinks: Sinks = undefined,
 
-    /// 評価に使う書き手は、置き場所が決まってから(`start`)作る。書き手は、自分の持ち主のバッファを指す。
-    fn start(self: *Rig) !void {
-        self.transcript = .init(testing.allocator);
-        self.result = .fixed(&self.result_buffer);
-        self.diagnostics = .fixed(&self.diagnostics_buffer);
-        try self.session.init(testing.allocator, .{ .console_err = &self.diagnostics });
+    /// 書き手は、置き場所が決まってから(`start`)作る。書き手は、自分の持ち主を指す。
+    fn start(self: *Rig, limits: recorder.Limits) !void {
+        self.hist = .init(testing.allocator);
+        self.rec = .init(testing.allocator, &self.hist, limits);
+        self.sinks = .init(&self.rec);
+        try self.session.init(testing.allocator, .{ .console_out = &self.sinks.output.writer, .console_err = &self.sinks.stderr.writer });
     }
 
     fn deinit(self: *Rig) void {
         self.session.deinit();
-        self.transcript.deinit();
+        self.rec.deinit();
+        self.hist.deinit();
     }
 
     /// Feeds `line` and evaluates it, as `run` does for a closed expression.
     fn eval(self: *Rig, line: []const u8) !?u8 {
         try testing.expectEqual(Session.Feed.ready, try self.session.feed(line));
-        return evalAndShow(testing.allocator, &self.session, &self.transcript, &self.result, &self.diagnostics, false);
+        return evalAndShow(testing.allocator, &self.session, &self.hist, &self.rec, &self.sinks.value.writer, false);
     }
 
-    fn expectLines(self: *const Rig, expected: []const []const u8) !void {
-        try testing.expectEqual(expected.len, self.transcript.lines.items.len);
-        for (expected, self.transcript.lines.items) |e, line| try testing.expectEqualStrings(e, line);
+    /// Checks the newest entry: its input, and its parts as kind and text.
+    fn expectLast(self: *const Rig, input: []const u8, parts: []const struct { Kind, []const u8 }) !void {
+        const entry = self.hist.last().?;
+        try testing.expectEqualStrings(input, entry.input);
+        try testing.expectEqual(parts.len, entry.parts.items.len);
+        for (parts, entry.parts.items) |want, got| {
+            try testing.expectEqual(want[0], got.kind);
+            try testing.expectEqualStrings(want[1], got.text);
+        }
     }
 };
 
-test "an evaluation adds the input with its prompt, then the result" {
-    var rig: Rig = .{ .transcript = undefined };
-    try rig.start();
+/// Limits that no test but the ones about limits reaches.
+const roomy: recorder.Limits = .{ .output = 1 << 20, .stderr = 1 << 20 };
+
+test "an evaluation makes an entry with its input, then the value; an input of several lines is kept as it was" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
     defer rig.deinit();
     try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 1 2)"));
-    try rig.expectLines(&.{ "> (+ 1 2)", "3" });
-    // 閉じた式が複数の行にまたがるときは、2行目から継続のプロンプトを付ける。
+    try rig.expectLast("(+ 1 2)\n", &.{.{ .value, "3\n" }});
     try testing.expectEqual(@as(?u8, null), try rig.eval("(define\n  x 5)"));
-    try rig.expectLines(&.{ "> (+ 1 2)", "3", "> (define", "...   x 5)" });
+    try rig.expectLast("(define\n  x 5)\n", &.{});
+    // 組は、評価ごとに1つ。
+    try testing.expectEqual(@as(usize, 2), rig.hist.live().len);
 }
 
-test "an error adds its description after the input, and the session goes on" {
-    var rig: Rig = .{ .transcript = undefined };
-    try rig.start();
+test "an error is an error part after the input, and the session goes on" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
     defer rig.deinit();
     try testing.expectEqual(@as(?u8, null), try rig.eval("(car 5)"));
-    try testing.expectEqual(@as(usize, 2), rig.transcript.lines.items.len);
-    try testing.expectEqualStrings("> (car 5)", rig.transcript.lines.items[0]);
-    try testing.expect(std.mem.startsWith(u8, rig.transcript.lines.items[1], "error: "));
+    const entry = rig.hist.last().?;
+    try testing.expectEqualStrings("(car 5)\n", entry.input);
+    try testing.expectEqual(@as(usize, 1), entry.parts.items.len);
+    try testing.expectEqual(Kind.err, entry.parts.items[0].kind);
+    try testing.expect(entry.parts.items[0].text.len > 1);
     try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 1 1)"));
-    try testing.expectEqualStrings("2", rig.transcript.lines.items[rig.transcript.lines.items.len - 1]);
+    try rig.expectLast("(+ 1 1)\n", &.{.{ .value, "2\n" }});
 }
 
-test "what the program wrote comes before the error that ended it, and the standard error output follows the result" {
-    var rig: Rig = .{ .transcript = undefined };
-    try rig.start();
+test "the program's output, the values and the standard error keep the order they were written in" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
     defer rig.deinit();
     try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write))"));
-    try testing.expectEqual(@as(?u8, null), try rig.eval("(begin (display \"out\") (write-string \"err\\n\" (current-error-port)) (car 1))"));
-    const lines = rig.transcript.lines.items;
-    try testing.expectEqualStrings("out", lines[lines.len - 4 + 1]);
-    try testing.expectEqualStrings("err", lines[lines.len - 4 + 2]);
-    try testing.expect(std.mem.startsWith(u8, lines[lines.len - 1], "error: "));
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(display \"a\") 1 (display \"b\") 2"));
+    try rig.expectLast("(display \"a\") 1 (display \"b\") 2\n", &.{
+        .{ .output, "a" }, .{ .value, "1\n" }, .{ .output, "b" }, .{ .value, "2\n" },
+    });
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(begin (display \"out\") (write-string \"err\\n\" (current-error-port)) (display \"more\") (car 1))"));
+    const parts = rig.hist.last().?.parts.items;
+    try testing.expectEqual(@as(usize, 4), parts.len);
+    try testing.expectEqual(Kind.output, parts[0].kind);
+    try testing.expectEqualStrings("out", parts[0].text);
+    try testing.expectEqual(Kind.stderr, parts[1].kind);
+    try testing.expectEqualStrings("err\n", parts[1].text);
+    try testing.expectEqualStrings("more", parts[2].text);
+    // 誤りは、プログラムの出力のあとに来る。
+    try testing.expectEqual(Kind.err, parts[3].kind);
 }
 
 test "an output to the standard error that does not fit stops the evaluation, and the message names the standard error and its size" {
-    var rig: Rig = .{ .transcript = undefined };
-    try rig.start();
+    var rig: Rig = .{};
+    try rig.start(.{ .output = 1 << 20, .stderr = recorder.piece_cost + 25 });
     defer rig.deinit();
     try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write))"));
-    // 標準エラーの書き手は 64 バイト。結果の書き手(同じく 64 バイト)には、何も書かない。
     try testing.expectEqual(@as(?u8, null), try rig.eval("(let loop () (write-string \"0123456789\" (current-error-port)) (loop))"));
-    const lines = rig.transcript.lines.items;
-    try testing.expect(std.mem.startsWith(u8, lines[lines.len - 2], "0123456789"));
-    try testing.expectEqualStrings("error: the output to the standard error does not fit in 64 bytes; the evaluation was stopped", lines[lines.len - 1]);
-    // 結果の書き手が溢れたときは、結果の出力としての文言である(上のテストと同じ容量)。
+    const parts = rig.hist.last().?.parts.items;
+    try testing.expectEqual(@as(usize, 2), parts.len);
+    try testing.expectEqual(Kind.stderr, parts[0].kind);
+    try testing.expectEqualStrings("01234567890123456789" ++ "01234", parts[0].text);
+    try testing.expectEqual(Kind.err, parts[1].kind);
+    const stderr_message = std.fmt.comptimePrint("the output to the standard error does not fit in {d} bytes; the evaluation was stopped\n", .{recorder.piece_cost + 25});
+    try testing.expectEqualStrings(stderr_message, parts[1].text);
+}
+
+test "an output that does not fit stops the evaluation, keeps what fit, and says so; the session goes on" {
+    var rig: Rig = .{};
+    try rig.start(.{ .output = recorder.piece_cost + 25, .stderr = 1 << 20 });
+    defer rig.deinit();
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write))"));
     try testing.expectEqual(@as(?u8, null), try rig.eval("(let loop () (display \"0123456789\") (loop))"));
-    try testing.expectEqualStrings("error: the output does not fit in 64 bytes; the evaluation was stopped", rig.transcript.lines.items[rig.transcript.lines.items.len - 1]);
+    const parts = rig.hist.last().?.parts.items;
+    try testing.expectEqual(@as(usize, 2), parts.len);
+    try testing.expectEqualStrings("01234567890123456789" ++ "01234", parts[0].text);
+    const message = std.fmt.comptimePrint("the output does not fit in {d} bytes; the evaluation was stopped\n", .{recorder.piece_cost + 25});
+    try testing.expectEqualStrings(message, parts[1].text);
+    // 止めた評価のあとも、セッションは続き、定義も使える。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 20 22)"));
+    try rig.expectLast("(+ 20 22)\n", &.{.{ .value, "42\n" }});
 }
 
 test "what an evaluation wrote to the standard error is not shown again by the next evaluation" {
-    var rig: Rig = .{ .transcript = undefined };
-    try rig.start();
+    var rig: Rig = .{};
+    try rig.start(roomy);
     defer rig.deinit();
     try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write))"));
     try testing.expectEqual(@as(?u8, null), try rig.eval("(write-string \"first\\n\" (current-error-port))"));
+    try rig.expectLast("(write-string \"first\\n\" (current-error-port))\n", &.{.{ .stderr, "first\n" }});
     try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 1 1)"));
-    try rig.expectLines(&.{ "> (import (scheme write))", "> (write-string \"first\\n\" (current-error-port))", "first", "> (+ 1 1)", "2" });
+    try rig.expectLast("(+ 1 1)\n", &.{.{ .value, "2\n" }});
 }
 
-test "exit ends the loop with the status from its argument, and what it wrote is kept in the transcript" {
-    var rig: Rig = .{ .transcript = undefined };
-    try rig.start();
+test "exit ends the loop with the status from its argument, and what it wrote is kept in the history" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
     defer rig.deinit();
     try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write) (scheme process-context))"));
     try testing.expectEqual(@as(?u8, 3), try rig.eval("(begin (display \"bye\") (exit 3))"));
-    const lines = rig.transcript.lines.items;
-    try testing.expectEqualStrings("bye", lines[lines.len - 1]);
+    try rig.expectLast("(begin (display \"bye\") (exit 3))\n", &.{.{ .output, "bye" }});
     // 下位8ビットだけが終了ステータスになる。
     try testing.expectEqual(@as(?u8, 1), try rig.eval("(exit 257)"));
 }
 
-test "an output that does not fit stops the evaluation, keeps what fit, and says so; the session goes on" {
-    var rig: Rig = .{ .transcript = undefined };
-    try rig.start();
-    defer rig.deinit();
-    try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write))"));
-    // 結果の書き手は 64 バイト。止まらずに出し続ける式で、上限に届く。
-    try testing.expectEqual(@as(?u8, null), try rig.eval("(let loop () (display \"0123456789\") (loop))"));
-    const lines = rig.transcript.lines.items;
-    try testing.expect(std.mem.startsWith(u8, lines[lines.len - 2], "0123456789"));
-    try testing.expect(std.mem.startsWith(u8, lines[lines.len - 1], "error: the output does not fit in "));
-    // 止めた評価のあとも、セッションは続き、定義も使える。
-    try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 20 22)"));
-    try testing.expectEqualStrings("42", rig.transcript.lines.items[rig.transcript.lines.items.len - 1]);
+test "an error message with no input makes an entry of its own, and does not join the entry before it" {
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try hist.begin("(+ 1 2)\n");
+    try hist.add(.value, "3\n");
+    try showError(testing.allocator, &hist, "the line does not fit in {s}", .{"the input"});
+    try testing.expectEqual(@as(usize, 2), hist.live().len);
+    try testing.expectEqual(@as(usize, 1), hist.live()[0].parts.items.len);
+    try testing.expectEqualStrings("", hist.live()[1].input);
+    try testing.expectEqual(Kind.err, hist.live()[1].parts.items[0].kind);
+    try testing.expectEqualStrings("the line does not fit in the input\n", hist.live()[1].parts.items[0].text);
 }
 
 test "exitStatus keeps the low 8 bits of the exit code" {
