@@ -10,6 +10,9 @@
 //! | 未知のオプション(2文字以上で `-` から始まるもの) | stderr にその名前を出す | 64 |
 //! | `-I` が最後の引数で、ディレクトリが続かない | stderr にそのオプションの名前を出す | 64 |
 //! | なし、または `-I <dir>` だけ(繰り返せる) | stdin が尽きるまで REPL を走らせる | 0 |
+//! | `--tui`(`-I <dir>` が前後にあってもよい) | 端末の画面を出力欄と入力欄に分けて、REPL を走らせる(下の「全画面の REPL」)。入力が尽きたか、`exit` で終わる | 0 か、`exit` の引数から決まる値の下位8ビット |
+//! | `--tui` で、stdin か stdout が端末でない | stderr に `error: --tui needs a terminal on standard input and output` を出す。普通の REPL にはしない | 69 |
+//! | `--tui` の後ろにファイル名がある | stderr に、`--tui` はプログラムのファイルを取らないことを出す | 64 |
 //! | `<file>`(`-I <dir>` が前にあってもよい) | ファイルのプログラムを最後まで実行する | 0 |
 //! | 同上で、実行時エラーが起きた | stderr に `error: ` と説明を出して、そこで止める。プログラムの出力も stdout に書けなければ、続けて `error: cannot write to standard output` を出す | 1 |
 //! | 同上で、プログラムの出力を stdout に書けない(閉じている、満杯、パイプの先が閉じた) | stderr に `error: cannot write to standard output` を出して、そこで止める | 74 |
@@ -78,6 +81,17 @@
 //! 1項目ずつ追記し、起動時に読む(`src/line_editor/history_file.zig`)。保存先が決まらないとき、
 //! ファイルを読み書きできないときは、保存せずに続ける。それ以外(パイプ、ファイル)は、行をそのまま読む。
 //!
+//! 全画面の REPL(`--tui`。スライス 10b、`src/tui/`)は、端末の代替画面を使い、上から出力欄、区切り線、
+//! 入力欄の3つに分ける。出力欄は、評価した式、結果、プログラムの出力、エラーを、下に流して見せる
+//! (履歴のスクロールは未実装)。入力欄は、上の行を編集できる読み手(`Ctrl-C`、`Ctrl-D`、履歴、
+//! 補完、複数行の編集)をそのまま使う。評価は `Session` を通して行い、評価中の `Ctrl-C` は評価だけを
+//! 止める。端末の大きさが変わると、画面を描き直す(待ち時間つきの定期確認なので、気づくまでに最大で
+//! 0.1秒かかる)。画面が 6 行か 20 桁に満たないときは、案内の1行だけを出す。終わるとき(正常、
+//! `exit`、信号、panic)は、代替画面を出て、端末を元に戻す。制約: 評価の間は画面が更新されず、端末は
+//! 元の設定(エコーあり)に戻るので、打鍵が画面に出うる。評価中のプログラムの `read` は標準入力から
+//! 読む。`Tab` の候補の一覧は、入力欄の中に出る(欄の高さで切れる)。結果と標準エラーへの出力は、
+//! 見分けずに並ぶ(結果、続いて標準エラーの順)。Windows のコンソールでの動作は、実機では確かめていない。
+//!
 //! 構文エラー(`)` だけの行、`(a . )`、`#z`)は、続きを足しても直らないので、
 //! 継続行にならずにその行で報告される。
 //!
@@ -117,6 +131,7 @@ const Session = sucheme.Session;
 const line_editor = @import("line_editor/root.zig");
 const LineReader = line_editor.line_reader.LineReader;
 const eval_interrupt = line_editor.eval_interrupt;
+pub const tui = @import("tui/root.zig");
 
 /// The panic handler: puts the terminal back from raw mode, then panics as usual.
 ///
@@ -133,6 +148,10 @@ pub const Request = union(enum) {
     version,
     help,
     repl,
+    /// The full-screen REPL (`--tui`).
+    tui,
+    /// `--tui` with a program file after it, which the full-screen REPL does not take.
+    tui_with_file,
     /// Run the program in the file named by the argument at this index; the
     /// arguments after it are the program's.
     run_file: usize,
@@ -184,8 +203,9 @@ pub fn main(init: std.process.Init) !void {
         },
         .help => {
             try out.print(
-                "{s} {s}\n\nUsage: {s} [--version] [--help|-h] [-I <dir>]... [<file>]\n\n" ++
+                "{s} {s}\n\nUsage: {s} [--version] [--help|-h] [--tui] [-I <dir>]... [<file>]\n\n" ++
                     "With no argument, reads expressions from stdin and prints their values.\n" ++
+                    "--tui runs the REPL on a full screen (it needs a terminal; it takes no file).\n" ++
                     "With a file, runs the program in it; what the program writes goes to stdout,\n" ++
                     "and the values of its expressions are not printed.\n" ++
                     "-I <dir> adds a directory to search for the files of libraries; the working\n" ++
@@ -194,6 +214,32 @@ pub fn main(init: std.process.Init) !void {
                 .{ sucheme.name, sucheme.version, sucheme.name },
             );
             try out.flush();
+        },
+        .tui_with_file => {
+            try err.print("{s}: option {s} does not take a program file\n", .{ sucheme.name, tui_option });
+            try err.print("Run with --help for the options available now.\n", .{});
+            try err.flush();
+            std.process.exit(exit_usage);
+        },
+        .tui => {
+            // 画面を描くには、入力と出力の両方が端末(POSIX の端末か、Windows のコンソール)でなければならない。
+            // 普通の REPL に黙って落とさない(指定が効かないことが見えなくなるため)。
+            if (!line_editor.line_reader.term_os.isInteractive(io)) {
+                try err.print("error: {s} needs a terminal on standard input and output\n", .{tui_option});
+                try err.flush();
+                std.process.exit(tui.app.exit_unavailable);
+            }
+            var in_buf: [max_line]u8 = undefined;
+            var stdin = std.Io.File.Reader.initStreaming(.stdin(), io, &in_buf);
+            const roots = try searchRoots(init.arena.allocator(), rest);
+            const history_path = try line_editor.history_file.resolvePath(init.arena.allocator(), init.environ_map);
+            const status = try tui.app.run(std.heap.smp_allocator, .{
+                .io = io,
+                .files = .{ .io = io, .roots = roots },
+                .environ = init.environ_map,
+                .history_path = history_path,
+            }, &stdin.interface, out, err);
+            if (status != 0) std.process.exit(status);
         },
         .repl => {
             var in_buf: [max_line]u8 = undefined;
@@ -341,6 +387,9 @@ fn exitStatus(code: i32) u8 {
 /// The option that adds a directory to search for the files of libraries.
 pub const include_option = "-I";
 
+/// The option that runs the full-screen REPL.
+pub const tui_option = "--tui";
+
 /// Classifies the arguments after the program name.
 pub fn classify(args: []const []const u8) Request {
     var i: usize = 0;
@@ -348,6 +397,20 @@ pub fn classify(args: []const []const u8) Request {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--version")) return .version;
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return .help;
+        if (std.mem.eql(u8, arg, tui_option)) {
+            // 続く引数にファイルの名前があれば、全画面の REPL は、プログラムを取らないので断る。
+            // `-I` の次の引数はディレクトリで、ほかの `-` で始まる引数は調べない(要求は、最初の引数が決める)。
+            var j = i + 1;
+            while (j < args.len) : (j += 1) {
+                if (std.mem.eql(u8, args[j], include_option)) {
+                    j += 1;
+                    continue;
+                }
+                if (args[j].len > 1 and args[j][0] == '-') continue;
+                return .tui_with_file;
+            }
+            return .tui;
+        }
         if (std.mem.eql(u8, arg, include_option)) {
             // 次の引数は、`-` で始まっていても、ディレクトリの名前である。
             if (i + 1 == args.len) return .{ .missing_argument = arg };
@@ -675,6 +738,32 @@ test "classify takes -I and the directory after it as the search roots, not as a
     const unknown = classify(&.{ "-I", "lib", "--bogus" });
     try std.testing.expectEqualStrings("--bogus", unknown.unknown_option);
     try std.testing.expect(classify(&.{ "--version", "-I" }) == .version);
+}
+
+test "classify recognises --tui, with -I before or after it" {
+    try std.testing.expect(classify(&.{"--tui"}) == .tui);
+    try std.testing.expect(classify(&.{ "-I", "lib", "--tui" }) == .tui);
+    try std.testing.expect(classify(&.{ "--tui", "-I", "lib" }) == .tui);
+    // `-I` の次の引数は、`-` で始まらなくても、ファイルではなくディレクトリである。
+    try std.testing.expect(classify(&.{ "--tui", "-I", "prog.scm" }) == .tui);
+    // `-I` の次の引数が欠けても、`--tui` の判定は変わらない(欠けは、`--tui` の後ろでは調べない)。
+    try std.testing.expect(classify(&.{ "--tui", "-I" }) == .tui);
+}
+
+test "classify refuses a program file with --tui, wherever the file is" {
+    try std.testing.expect(classify(&.{ "--tui", "prog.scm" }) == .tui_with_file);
+    try std.testing.expect(classify(&.{ "--tui", "-I", "lib", "prog.scm" }) == .tui_with_file);
+    // 名前のほかの引数が間にあっても、後ろに名前があれば断る。
+    try std.testing.expect(classify(&.{ "--tui", "--bogus", "prog.scm" }) == .tui_with_file);
+    // ファイルの前の `--tui` は、プログラムへの引数でなく、`--tui` である。名前が先なら、ファイルの実行である。
+    try std.testing.expectEqual(@as(usize, 0), classify(&.{ "prog.scm", "--tui" }).run_file);
+}
+
+test "classify lets the first request decide with --tui, as with the other options" {
+    try std.testing.expect(classify(&.{ "--version", "--tui" }) == .version);
+    try std.testing.expect(classify(&.{ "--tui", "--version" }) == .tui);
+    try std.testing.expect(classify(&.{ "--tui", "--bogus" }) == .tui);
+    try std.testing.expectEqualStrings("--bogus", classify(&.{ "--bogus", "--tui" }).unknown_option);
 }
 
 test "classify reports -I without a directory, and does not accept the attached form" {
