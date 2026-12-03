@@ -249,7 +249,13 @@ fn evalAndShow(gpa: Allocator, session: *Session, transcript: *screen.Transcript
     try transcript.append(result.buffered());
     try transcript.append(diagnostics.buffered());
     switch (outcome orelse {
-        try showLine(gpa, transcript, "error: the output does not fit in {d} bytes; the evaluation was stopped", .{max_output_bytes});
+        // 書き込みに失敗した書き手は、容量いっぱいまで書いて止まる(`std.Io.Writer.fixed`)ので、満杯の方が原因である。
+        // 満杯でない書き手を、原因にしない。結果の書き手が満杯なら、そちらを先に疑う。
+        if (result.end == result.buffer.len) {
+            try showLine(gpa, transcript, "error: the output does not fit in {d} bytes; the evaluation was stopped", .{result.buffer.len});
+        } else {
+            try showLine(gpa, transcript, "error: the output to the standard error does not fit in {d} bytes; the evaluation was stopped", .{diagnostics.buffer.len});
+        }
         return null;
     }) {
         .finished => {},
@@ -412,6 +418,31 @@ test "what the program wrote comes before the error that ended it, and the stand
     try testing.expectEqualStrings("out", lines[lines.len - 4 + 1]);
     try testing.expectEqualStrings("err", lines[lines.len - 4 + 2]);
     try testing.expect(std.mem.startsWith(u8, lines[lines.len - 1], "error: "));
+}
+
+test "an output to the standard error that does not fit stops the evaluation, and the message names the standard error and its size" {
+    var rig: Rig = .{ .transcript = undefined };
+    try rig.start();
+    defer rig.deinit();
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write))"));
+    // 標準エラーの書き手は 64 バイト。結果の書き手(同じく 64 バイト)には、何も書かない。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(let loop () (write-string \"0123456789\" (current-error-port)) (loop))"));
+    const lines = rig.transcript.lines.items;
+    try testing.expect(std.mem.startsWith(u8, lines[lines.len - 2], "0123456789"));
+    try testing.expectEqualStrings("error: the output to the standard error does not fit in 64 bytes; the evaluation was stopped", lines[lines.len - 1]);
+    // 結果の書き手が溢れたときは、結果の出力としての文言である(上のテストと同じ容量)。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(let loop () (display \"0123456789\") (loop))"));
+    try testing.expectEqualStrings("error: the output does not fit in 64 bytes; the evaluation was stopped", rig.transcript.lines.items[rig.transcript.lines.items.len - 1]);
+}
+
+test "what an evaluation wrote to the standard error is not shown again by the next evaluation" {
+    var rig: Rig = .{ .transcript = undefined };
+    try rig.start();
+    defer rig.deinit();
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write))"));
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(write-string \"first\\n\" (current-error-port))"));
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 1 1)"));
+    try rig.expectLines(&.{ "> (import (scheme write))", "> (write-string \"first\\n\" (current-error-port))", "first", "> (+ 1 1)", "2" });
 }
 
 test "exit ends the loop with the status from its argument, and what it wrote is kept in the transcript" {
