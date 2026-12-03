@@ -497,6 +497,16 @@ test "draw makes control characters visible, and replaces invalid UTF-8 and C1 c
     try testing.expect(std.mem.indexOf(u8, d.text, "\x1b[2J") == null);
 }
 
+test "the C1 controls are replaced at both ends of their range, and the characters next to the range are kept" {
+    var h: History = .init(testing.allocator);
+    defer h.deinit();
+    // U+0080 と U+009F は置き換える。U+007F は `^?` になり、U+00A0 は残る。
+    try addEntry(&h, "", &.{.{ .output, "a\xc2\x80b\xc2\x9fc\xc2\xa0d\n" }});
+    const d = try drawn(8, 30, &h, .{});
+    defer d.deinit();
+    try testing.expect(std.mem.indexOf(u8, d.text, "| a\u{FFFD}b\u{FFFD}c\u{00A0}d\x1b[K") != null);
+}
+
 test "a line past the byte limit is cut and marked, and a cut inside a character gives U+FFFD" {
     var h: History = .init(testing.allocator);
     defer h.deinit();

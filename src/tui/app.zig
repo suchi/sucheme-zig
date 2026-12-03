@@ -57,6 +57,10 @@ pub const PaneTerminal = struct {
     ahead: [4]u8 = undefined,
     ahead_len: usize = 0,
     ahead_pos: usize = 0,
+    /// `ESC` で始まる列を照合している途中で、大きさの変化に中断されたとき、読んだ分(`ESC` から)とその長さ。
+    /// 長さ 0 は、照合の途中でないこと。
+    partial: [4]u8 = .{ 0, 0, 0, 0 },
+    partial_len: usize = 0,
 
     pub fn terminal(self: *PaneTerminal) lr.Terminal {
         return .{ .ctx = self, .vtable = &vtable };
@@ -130,16 +134,22 @@ pub const PaneTerminal = struct {
             self.ahead_pos += 1;
             return b;
         }
-        const first = (try self.readInner()) orelse return null;
-        if (first != 0x1B) return first;
         // `ESC` のあとが `[ 5 ~` か `[ 6 ~` なら、ページの移動である。違う時点で、読んだ分を戻して、`ESC` を返す。
         // 行編集も、未完の列のあとの1バイトを待つので、ここで待っても、打鍵の扱いは変わらない。
-        var seq: [4]u8 = .{ 0x1B, 0, 0, 0 };
-        var n: usize = 1;
+        // 列の途中で大きさの変化に中断されたときは、読んだ分を `partial` に覚え、次の読み取りが続きを照合する。
+        var seq: [4]u8 = self.partial;
+        var n: usize = self.partial_len;
+        self.partial_len = 0;
+        if (n == 0) {
+            const first = (try self.readInner()) orelse return null;
+            if (first != 0x1B) return first;
+            seq[0] = 0x1B;
+            n = 1;
+        }
         while (n < seq.len) {
             const b = (self.readInner() catch |e| {
-                // 大きさの変化などで中断した。`ESC` から読み直せるように、読んだ分を全部戻す。
-                self.putBack(seq[0..n]);
+                self.partial = seq;
+                self.partial_len = n;
                 return e;
             }) orelse {
                 // 入力が尽きた。読んだ分は、`ESC` に続けて返し、そのあとで入力の終わりになる。
@@ -533,6 +543,43 @@ test "other sequences that start with ESC reach the editor untouched, and so doe
     for (expected) |want| try testing.expectEqual(@as(?u8, want), try term.readByte());
     // 入力が尽きたら、尽きたことが届く(先読みの途中でも、読んだ分は失われない)。
     try testing.expectEqual(@as(?u8, null), try term.readByte());
+    try testing.expectEqual(@as(usize, 0), pane.scroll);
+}
+
+test "a resize in the middle of a PageUp sequence is reported at once, and the sequence is finished by the next reads" {
+    // `ESC [ 5` のあとで大きさが変わる(3バイト読んだ時点)。
+    var script: lr.Script = .{ .bytes = "\x1b[5~x", .height = 24, .cols = 80, .resize_at = 3, .resize_to = .{ .height = 24, .cols = 80 } };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try longHistory(&hist);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    try testing.expectError(error.Resized, term.readByte());
+    // まだ動いていない。読んだ `ESC [ 5` は、捨てられずに残っている。
+    try testing.expectEqual(@as(usize, 0), pane.scroll);
+    // 続く読み取りが、`~` を受けて、ページの移動として扱う。行編集には、`ESC` のどのバイトも届かない。
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expectEqual(@as(usize, 19), pane.scroll);
+    try testing.expectEqual(@as(?u8, 'x'), try term.readByte());
+}
+
+test "a resize in the middle of an ESC sequence that is not a PageUp passes the bytes on in order" {
+    var script: lr.Script = .{ .bytes = "\x1b[Ax", .height = 24, .cols = 80, .resize_at = 2, .resize_to = .{ .height = 24, .cols = 80 } };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try longHistory(&hist);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    try testing.expectError(error.Resized, term.readByte());
+    for ("\x1b[Ax") |want| try testing.expectEqual(@as(?u8, want), try term.readByte());
     try testing.expectEqual(@as(usize, 0), pane.scroll);
 }
 

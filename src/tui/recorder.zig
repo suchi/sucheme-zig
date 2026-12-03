@@ -222,6 +222,22 @@ test "a change of kind costs a piece, so alternating one-byte writes reach the l
     try testing.expectEqual(@as(usize, 3), i);
 }
 
+test "reset clears the use of the standard error and of the output, so the next evaluation has the whole limit again" {
+    var rig: Rig = .{ .h = undefined };
+    rig.start(.{ .output = piece_cost + 6, .stderr = piece_cost + 6 });
+    defer rig.deinit();
+    try rig.h.begin("");
+    // 枠の大部分を、それぞれに使う。
+    try rig.stderr.writer.writeAll("123456");
+    try rig.output.writer.writeAll("abcdef");
+    try rig.rec.flush();
+    rig.rec.reset();
+    // reset のあとは、同じ量を、もう一度書ける。
+    try rig.stderr.writer.writeAll("123456");
+    try rig.output.writer.writeAll("abcdef");
+    try testing.expectEqual(@as(?Stream, null), rig.rec.overflowed);
+}
+
 test "reset starts a new count, and what was pending is not lost" {
     var rig: Rig = .{ .h = undefined };
     rig.start(.{ .output = piece_cost + 3, .stderr = 1000 });
