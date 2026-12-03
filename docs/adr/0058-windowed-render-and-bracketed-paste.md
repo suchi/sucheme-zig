@@ -3,6 +3,8 @@
 - ステータス: 採用
 - 日付: 2026-11-30
 
+> 2026-12-03 追記: 結果の「高さの変更の検出は入れていない」と、将来の見直し条件の「端末の高さの変更を検出するとき」は、全画面の表示(TUI)について、[ADR-0060](0060-alternate-screen-owned-apart-from-raw-mode.md) の決定5が満たした。入力を待つあいだ、100ms ごとに端末の大きさを比べ、変わったら読み取りが `error.Resized` で戻り、描画の状態を捨てて描き直す。通常の REPL(行編集だけ)は、この検出を使わない(`OsTerminal` の `watch_size` が偽である)ので、この ADR の記述は、そちらについて変わらない。決定は変わらない。
+
 スライス 9c-2 と 9d([plans/0031-phase9-stage7-followups.md](../plans/0031-phase9-stage7-followups.md) の決定4と決定5)の記録である。計画書の合意で方針は決まっている。この ADR は、[ADR-0014](0014-repl-line-editor-boundary.md) と [ADR-0049](0049-line-editor-in-zig-minimal-core-first.md) のもとで、再描画を「毎回、全体を書き直す」としていた方針(`src/line_editor/render.zig` の冒頭)を、2点で広げたことと、端末の状態を変える括弧つき貼り付けの復元の経路を記録する。決定は変えない。
 
 ## 背景
