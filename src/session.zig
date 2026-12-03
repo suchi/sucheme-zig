@@ -38,6 +38,11 @@ pub const Options = struct {
     files: ?resolve.Files = null,
     /// What the program's `read` reads from, or null for no console input.
     console_in: ?*std.Io.Reader = null,
+    /// Where the program's console output (`display` and the like) writes to, or null to write where the results go.
+    ///
+    /// 表示の層が、プログラムの出力と結果の値を見分けるために渡す(スライス 10c)。同じ書き手を渡すか、null
+    /// なら、これまでどおり、結果と同じ書き手に、書いた順に並ぶ。
+    console_out: ?*std.Io.Writer = null,
     /// Where the program's `current-error-port` writes to, or null to write where the results go.
     console_err: ?*std.Io.Writer = null,
     /// What `(command-line)` gives: the name of the interpreter for a session without a program.
@@ -94,6 +99,7 @@ pub fn init(self: *Session, gpa: std.mem.Allocator, options: Options) error{OutO
     self.interp.console_in = options.console_in;
     // `current-error-port` への書き込みは、診断と同じ書き手に出す(スライス 5t)。
     self.interp.console_err = options.console_err;
+    self.interp.console_out = options.console_out;
     self.incremental = .init(gpa);
     self.kept = 0;
 }
@@ -544,6 +550,57 @@ test "the options reach the program: the command line, the error port and what r
     try std.testing.expectEqual(.finished, try session.eval("(import (scheme process-context) (scheme read) (scheme write)) (command-line) (read) (write-string \"to-err\" (current-error-port))", &out.writer));
     try std.testing.expectEqualStrings("(\"prog.scm\" \"x\")\n(a b)\n", out.written());
     try std.testing.expectEqualStrings("to-err", err.written());
+}
+
+/// A writer that appends what it is given to a shared list, each piece after a tag naming the writer.
+///
+/// 結果の書き手とプログラムの出力の書き手の、書かれた順序を見る試験の道具である。
+const Tagged = struct {
+    writer: std.Io.Writer,
+    log: *std.ArrayList(u8),
+    tag: u8,
+
+    fn init(log: *std.ArrayList(u8), tag: u8) Tagged {
+        return .{ .writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} }, .log = log, .tag = tag };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *Tagged = @fieldParentPtr("writer", w);
+        var n: usize = 0;
+        for (data, 0..) |piece, i| {
+            const times = if (i == data.len - 1) splat else 1;
+            for (0..times) |_| {
+                self.log.appendSlice(std.testing.allocator, &.{ '[', self.tag, ':' }) catch return error.WriteFailed;
+                self.log.appendSlice(std.testing.allocator, piece) catch return error.WriteFailed;
+                self.log.append(std.testing.allocator, ']') catch return error.WriteFailed;
+                n += piece.len;
+            }
+        }
+        return n;
+    }
+};
+
+test "with a console output writer, the program's output and the values go to their own writers, and keep the order they were written in" {
+    var log: std.ArrayList(u8) = .empty;
+    defer log.deinit(std.testing.allocator);
+    var results: Tagged = .init(&log, 'v');
+    var console: Tagged = .init(&log, 'o');
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{ .console_out = &console.writer });
+    defer session.deinit();
+    try std.testing.expectEqual(.finished, try session.eval("(import (scheme write)) (display \"a\") 1 (display \"b\") 2", &results.writer));
+    // 出力、値、出力、値の順に、書き手ごとの印つきで並ぶ。
+    try std.testing.expectEqualStrings("[o:a][v:1][v:\n][o:b][v:2][v:\n]", log.items);
+}
+
+test "without a console output writer, the output and the values share the writer of the results, as before" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(.finished, try session.eval("(import (scheme write)) (display \"a\") 1 (display \"b\") 2", &out.writer));
+    try std.testing.expectEqualStrings("a1\nb2\n", out.written());
 }
 
 test {
