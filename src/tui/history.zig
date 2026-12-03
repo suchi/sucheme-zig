@@ -238,6 +238,20 @@ test "the history drops the oldest entries past its byte limit, but never the ne
     try testing.expectEqual(@as(usize, 4 + 16), h.bytes);
 }
 
+test "the history keeps entries that hold exactly the byte limit, and exactly the entry limit" {
+    var h: History = .init(testing.allocator);
+    defer h.deinit();
+    h.max_bytes = 8;
+    h.max_entries = 2;
+    try h.begin("aaaa");
+    try h.begin("bbbb");
+    try testing.expectEqual(@as(usize, 2), h.live().len);
+    try testing.expectEqual(@as(usize, 8), h.bytes);
+    // 1バイト超えると、いちばん古い組が落ちる。
+    try h.add(.output, "x");
+    try testing.expectEqual(@as(usize, 1), h.live().len);
+}
+
 test "a long run of drops keeps the order and the byte total, and compacts the entries" {
     var h: History = .init(testing.allocator);
     defer h.deinit();
