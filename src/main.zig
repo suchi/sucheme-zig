@@ -24,7 +24,10 @@
 //!
 //! 要求を決める最初の引数が優先される。このため `--version --bogus` はバージョンを
 //! 出し、`--bogus --version` は未知のオプションとしてその名前を出す。未知の
-//! オプションも要求を決める。それ以降の引数は調べない。
+//! オプションも要求を決める。それ以降の引数は調べない。`--tui` だけは要求を決めず、REPL の画面を
+//! 全画面にする指定である。前後の引数は、`--tui` が無いときと同じ規則で調べる(`--tui --version` は
+//! バージョンを出し、`--tui --bogus` は未知のオプションとして、`--tui -I` はディレクトリのない
+//! `-I` として、どちらも 64 で断る)。
 //!
 //! `-I <dir>` は、ライブラリのファイルの探索ルートを足す。`import` が名指すライブラリは、
 //! 登録表に無ければ、探索ルートの配下の `foo/bar.sld`(`(foo bar)` の場合)から読まれる。
@@ -392,24 +395,17 @@ pub const tui_option = "--tui";
 
 /// Classifies the arguments after the program name.
 pub fn classify(args: []const []const u8) Request {
+    // `--tui` は、要求を決めずに、REPL の画面を全画面にする指定である。続く引数は、ほかのオプションと同じに
+    // 調べる(未知のオプションと、ディレクトリのない `-I` は、診断を出して断る)。
+    var tui_mode = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--version")) return .version;
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return .help;
         if (std.mem.eql(u8, arg, tui_option)) {
-            // 続く引数にファイルの名前があれば、全画面の REPL は、プログラムを取らないので断る。
-            // `-I` の次の引数はディレクトリで、ほかの `-` で始まる引数は調べない(要求は、最初の引数が決める)。
-            var j = i + 1;
-            while (j < args.len) : (j += 1) {
-                if (std.mem.eql(u8, args[j], include_option)) {
-                    j += 1;
-                    continue;
-                }
-                if (args[j].len > 1 and args[j][0] == '-') continue;
-                return .tui_with_file;
-            }
-            return .tui;
+            tui_mode = true;
+            continue;
         }
         if (std.mem.eql(u8, arg, include_option)) {
             // 次の引数は、`-` で始まっていても、ディレクトリの名前である。
@@ -423,9 +419,11 @@ pub fn classify(args: []const []const u8) Request {
         if (std.mem.eql(u8, arg, "-")) return .not_implemented;
         // 最初の名前がプログラムのファイルで、その後ろは、プログラムへの引数である
         // (`command-line`)。オプションとしては読まない。
+        // 全画面の REPL は、プログラムのファイルを取らない。
+        if (tui_mode) return .tui_with_file;
         return .{ .run_file = i };
     }
-    return .repl;
+    return if (tui_mode) .tui else .repl;
 }
 
 /// The directories the files of libraries are searched in: the working directory,
@@ -746,24 +744,37 @@ test "classify recognises --tui, with -I before or after it" {
     try std.testing.expect(classify(&.{ "--tui", "-I", "lib" }) == .tui);
     // `-I` の次の引数は、`-` で始まらなくても、ファイルではなくディレクトリである。
     try std.testing.expect(classify(&.{ "--tui", "-I", "prog.scm" }) == .tui);
-    // `-I` の次の引数が欠けても、`--tui` の判定は変わらない(欠けは、`--tui` の後ろでは調べない)。
-    try std.testing.expect(classify(&.{ "--tui", "-I" }) == .tui);
+    // 繰り返しても同じである。
+    try std.testing.expect(classify(&.{ "--tui", "--tui" }) == .tui);
+}
+
+test "classify checks the arguments after --tui as it does without it" {
+    // 未知のオプションと、ディレクトリのない `-I` は、`--tui` の前後を問わず、断る。
+    try std.testing.expectEqualStrings("--bogus", classify(&.{ "--tui", "--bogus" }).unknown_option);
+    try std.testing.expectEqualStrings("--bogus", classify(&.{ "--bogus", "--tui" }).unknown_option);
+    try std.testing.expectEqualStrings("-I", classify(&.{ "--tui", "-I" }).missing_argument);
+    try std.testing.expectEqualStrings("-I", classify(&.{ "-I", "--tui", "-I" }).missing_argument);
+    // `-I` の次の引数が `--tui` のときは、ディレクトリの名前で、`--tui` の指定ではない。
+    try std.testing.expect(classify(&.{ "-I", "--tui" }) == .repl);
+    // `-` だけは、名前として、まだ応えられない要求になる(`--tui` でも同じ)。ファイルとは数えない。
+    try std.testing.expect(classify(&.{ "--tui", "-" }) == .not_implemented);
+    // 情報を出す要求は、`--tui` の前後を問わず、先に出る。
+    try std.testing.expect(classify(&.{ "--tui", "--version" }) == .version);
+    try std.testing.expect(classify(&.{ "--tui", "-h" }) == .help);
 }
 
 test "classify refuses a program file with --tui, wherever the file is" {
     try std.testing.expect(classify(&.{ "--tui", "prog.scm" }) == .tui_with_file);
     try std.testing.expect(classify(&.{ "--tui", "-I", "lib", "prog.scm" }) == .tui_with_file);
-    // 名前のほかの引数が間にあっても、後ろに名前があれば断る。
-    try std.testing.expect(classify(&.{ "--tui", "--bogus", "prog.scm" }) == .tui_with_file);
+    // 名前は、`--tui` の前にあっても、後ろにあっても、同じである(名前が先なら、ファイルの実行になる)。
+    try std.testing.expect(classify(&.{ "--tui", "-I", "lib", "prog.scm", "x" }) == .tui_with_file);
     // ファイルの前の `--tui` は、プログラムへの引数でなく、`--tui` である。名前が先なら、ファイルの実行である。
     try std.testing.expectEqual(@as(usize, 0), classify(&.{ "prog.scm", "--tui" }).run_file);
 }
 
-test "classify lets the first request decide with --tui, as with the other options" {
+test "classify lets --version and --help win over --tui, wherever --tui is" {
     try std.testing.expect(classify(&.{ "--version", "--tui" }) == .version);
-    try std.testing.expect(classify(&.{ "--tui", "--version" }) == .tui);
-    try std.testing.expect(classify(&.{ "--tui", "--bogus" }) == .tui);
-    try std.testing.expectEqualStrings("--bogus", classify(&.{ "--bogus", "--tui" }).unknown_option);
+    try std.testing.expect(classify(&.{ "--tui", "--version" }) == .version);
 }
 
 test "classify reports -I without a directory, and does not accept the attached form" {
