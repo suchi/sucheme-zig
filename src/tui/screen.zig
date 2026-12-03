@@ -28,6 +28,12 @@ pub const min_cols: usize = 20;
 /// The most lines the transcript keeps; older lines are dropped.
 pub const default_max_lines: usize = 1000;
 
+/// The most bytes of one line the transcript keeps; the rest is cut and marked with `...`.
+///
+/// Why: 描画は、末尾の数行のために、その行の全体を折り返す。1行が大きいと、読み始めと大きさの変化の
+/// たびに、その全体を走査する。上限を決めて、描き直しの費用を、行数と行の長さの積で抑える。
+pub const default_max_line_bytes: usize = 4096;
+
 /// Where each pane is. Rows are counted from 1, as the terminal counts them.
 pub const Layout = struct {
     rows: usize,
@@ -68,6 +74,7 @@ pub const Transcript = struct {
     gpa: Allocator,
     lines: std.ArrayList([]u8) = .empty,
     max_lines: usize = default_max_lines,
+    max_line_bytes: usize = default_max_line_bytes,
 
     pub fn init(gpa: Allocator) Transcript {
         return .{ .gpa = gpa };
@@ -106,10 +113,14 @@ pub const Transcript = struct {
         }
     }
 
-    fn appendLine(self: *Transcript, raw: []const u8) Allocator.Error!void {
+    fn appendLine(self: *Transcript, whole: []const u8) Allocator.Error!void {
+        // 切った位置が文字の途中なら、`sanitize` が U+FFFD にする。
+        const cut = whole.len > self.max_line_bytes;
+        const raw = whole[0..@min(whole.len, self.max_line_bytes)];
         var clean: std.ArrayList(u8) = .empty;
         errdefer clean.deinit(self.gpa);
         try sanitize(self.gpa, &clean, raw);
+        if (cut) try clean.appendSlice(self.gpa, "...");
         const owned = try clean.toOwnedSlice(self.gpa);
         errdefer self.gpa.free(owned);
         try self.lines.append(self.gpa, owned);
@@ -308,6 +319,27 @@ test "appendPrefixed puts the first prefix before the first line and the other b
     try testing.expectEqual(@as(usize, 2), t.lines.items.len);
     try testing.expectEqualStrings("> (define x", t.lines.items[0]);
     try testing.expectEqualStrings("...   1)", t.lines.items[1]);
+}
+
+test "a line past the byte limit is cut and marked, and a cut inside a character gives U+FFFD" {
+    var t: Transcript = .init(testing.allocator);
+    defer t.deinit();
+    t.max_line_bytes = 4;
+    try t.append("abcd\n");
+    try t.append("abcde\n");
+    // "あい" は6バイト。4バイトで切ると、2文字目の途中になる。
+    try t.append("あい\n");
+    try testing.expectEqualStrings("abcd", t.lines.items[0]);
+    try testing.expectEqualStrings("abcd...", t.lines.items[1]);
+    try testing.expectEqualStrings("あ\u{FFFD}...", t.lines.items[2]);
+}
+
+test "a prefixed line is cut at the byte limit with its prefix counted" {
+    var t: Transcript = .init(testing.allocator);
+    defer t.deinit();
+    t.max_line_bytes = 5;
+    try t.appendPrefixed("> ", "... ", "abcdef\n");
+    try testing.expectEqualStrings("> abc...", t.lines.items[0]);
 }
 
 test "the transcript drops the oldest lines past its limit" {

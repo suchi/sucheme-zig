@@ -167,16 +167,19 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     var transcript: screen.Transcript = .init(gpa);
     defer transcript.deinit();
     // 評価の出力は、端末へ書かず、ここに受ける。`current-error-port` への書き込みも、別のバッファに受ける。
-    var result: std.Io.Writer.Allocating = .init(gpa);
-    defer result.deinit();
-    var diagnostics: std.Io.Writer.Allocating = .init(gpa);
-    defer diagnostics.deinit();
+    // 大きさを決めて固定する。収まらない出力は、評価を止める(`evalAndShow`)。
+    const result_buffer = try gpa.alloc(u8, max_output_bytes);
+    defer gpa.free(result_buffer);
+    var result: std.Io.Writer = .fixed(result_buffer);
+    const diagnostics_buffer = try gpa.alloc(u8, max_diagnostic_bytes);
+    defer gpa.free(diagnostics_buffer);
+    var diagnostics: std.Io.Writer = .fixed(diagnostics_buffer);
 
     var session: Session = undefined;
     try session.init(gpa, .{
         .files = options.files,
         .console_in = stdin,
-        .console_err = &diagnostics.writer,
+        .console_err = &diagnostics,
         .environ = options.environ,
     });
     defer session.deinit();
@@ -218,20 +221,43 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
             .ready => {},
         }
         try reader.addHistory(session.pendingText());
-        try transcript.appendPrefixed(prompt, continuation_prompt, session.pendingText());
-        result.writer.end = 0;
-        diagnostics.writer.end = 0;
-        const outcome = try evalWatched(&session, &result.writer);
-        try transcript.append(result.written());
-        try transcript.append(diagnostics.written());
-        switch (outcome) {
-            .finished => {},
-            .exited => |code| return exitStatus(code),
-            .failed => try showLine(gpa, &transcript, "error: {s}", .{session.diagnostic()}),
-            .interrupted => try transcript.append("interrupted\n"),
-        }
+        if (try evalAndShow(gpa, &session, &transcript, &result, &diagnostics, true)) |status| return status;
     }
     return 0;
+}
+
+/// The most bytes the output of one evaluation can take, and the most it can write to `current-error-port`.
+///
+/// Why: 出力欄に見えるのは末尾の数行だけだが、評価の間、出力はバッファに溜まる。上限が無いと、出力し続ける
+/// 式が、メモリを使い続け、評価のあとの描き直しを遅らせる。収まらなくなったら、評価を止める。
+pub const max_output_bytes: usize = 1024 * 1024;
+pub const max_diagnostic_bytes: usize = 64 * 1024;
+
+/// Evaluates the pending input of `session`, and adds the input, what it wrote and how it ended to `transcript`.
+/// Returns the exit status when the program called `exit`, and null otherwise.
+///
+/// `result` と `diagnostics` は、固定の大きさの書き手である。収まらなくなったとき、評価は誤りで止まり、
+/// そこまでに書いたものを足して、止めたことを書く。`watch` が真のとき、評価の間の `Ctrl-C` が評価を止める。
+fn evalAndShow(gpa: Allocator, session: *Session, transcript: *screen.Transcript, result: *std.Io.Writer, diagnostics: *std.Io.Writer, comptime watch: bool) !?u8 {
+    try transcript.appendPrefixed(prompt, continuation_prompt, session.pendingText());
+    result.end = 0;
+    diagnostics.end = 0;
+    const evaluated = if (watch) evalWatched(session, result) else session.evalPending(result);
+    const outcome: ?Session.Outcome = evaluated catch |e| switch (e) {
+        error.WriteFailed => null,
+    };
+    try transcript.append(result.buffered());
+    try transcript.append(diagnostics.buffered());
+    switch (outcome orelse {
+        try showLine(gpa, transcript, "error: the output does not fit in {d} bytes; the evaluation was stopped", .{max_output_bytes});
+        return null;
+    }) {
+        .finished => {},
+        .exited => |code| return exitStatus(code),
+        .failed => try showLine(gpa, transcript, "error: {s}", .{session.diagnostic()}),
+        .interrupted => try transcript.append("interrupted\n"),
+    }
+    return null;
 }
 
 /// Adds one formatted line to `transcript`.
@@ -317,6 +343,102 @@ test "a screen too small for three panes gives the editor a one-row input pane" 
     defer term.finish();
     try testing.expectEqual(@as(?usize, 1), term.rows());
     try testing.expect(std.mem.indexOf(u8, out.written(), "terminal too small") != null);
+}
+
+/// What `evalAndShow` needs for one evaluation, set up as `run` does, with small buffers.
+const Rig = struct {
+    session: Session = undefined,
+    transcript: screen.Transcript,
+    result_buffer: [64]u8 = undefined,
+    diagnostics_buffer: [64]u8 = undefined,
+    result: std.Io.Writer = undefined,
+    diagnostics: std.Io.Writer = undefined,
+
+    /// 評価に使う書き手は、置き場所が決まってから(`start`)作る。書き手は、自分の持ち主のバッファを指す。
+    fn start(self: *Rig) !void {
+        self.transcript = .init(testing.allocator);
+        self.result = .fixed(&self.result_buffer);
+        self.diagnostics = .fixed(&self.diagnostics_buffer);
+        try self.session.init(testing.allocator, .{ .console_err = &self.diagnostics });
+    }
+
+    fn deinit(self: *Rig) void {
+        self.session.deinit();
+        self.transcript.deinit();
+    }
+
+    /// Feeds `line` and evaluates it, as `run` does for a closed expression.
+    fn eval(self: *Rig, line: []const u8) !?u8 {
+        try testing.expectEqual(Session.Feed.ready, try self.session.feed(line));
+        return evalAndShow(testing.allocator, &self.session, &self.transcript, &self.result, &self.diagnostics, false);
+    }
+
+    fn expectLines(self: *const Rig, expected: []const []const u8) !void {
+        try testing.expectEqual(expected.len, self.transcript.lines.items.len);
+        for (expected, self.transcript.lines.items) |e, line| try testing.expectEqualStrings(e, line);
+    }
+};
+
+test "an evaluation adds the input with its prompt, then the result" {
+    var rig: Rig = .{ .transcript = undefined };
+    try rig.start();
+    defer rig.deinit();
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 1 2)"));
+    try rig.expectLines(&.{ "> (+ 1 2)", "3" });
+    // 閉じた式が複数の行にまたがるときは、2行目から継続のプロンプトを付ける。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(define\n  x 5)"));
+    try rig.expectLines(&.{ "> (+ 1 2)", "3", "> (define", "...   x 5)" });
+}
+
+test "an error adds its description after the input, and the session goes on" {
+    var rig: Rig = .{ .transcript = undefined };
+    try rig.start();
+    defer rig.deinit();
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(car 5)"));
+    try testing.expectEqual(@as(usize, 2), rig.transcript.lines.items.len);
+    try testing.expectEqualStrings("> (car 5)", rig.transcript.lines.items[0]);
+    try testing.expect(std.mem.startsWith(u8, rig.transcript.lines.items[1], "error: "));
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 1 1)"));
+    try testing.expectEqualStrings("2", rig.transcript.lines.items[rig.transcript.lines.items.len - 1]);
+}
+
+test "what the program wrote comes before the error that ended it, and the standard error output follows the result" {
+    var rig: Rig = .{ .transcript = undefined };
+    try rig.start();
+    defer rig.deinit();
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write))"));
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(begin (display \"out\") (write-string \"err\\n\" (current-error-port)) (car 1))"));
+    const lines = rig.transcript.lines.items;
+    try testing.expectEqualStrings("out", lines[lines.len - 4 + 1]);
+    try testing.expectEqualStrings("err", lines[lines.len - 4 + 2]);
+    try testing.expect(std.mem.startsWith(u8, lines[lines.len - 1], "error: "));
+}
+
+test "exit ends the loop with the status from its argument, and what it wrote is kept in the transcript" {
+    var rig: Rig = .{ .transcript = undefined };
+    try rig.start();
+    defer rig.deinit();
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write) (scheme process-context))"));
+    try testing.expectEqual(@as(?u8, 3), try rig.eval("(begin (display \"bye\") (exit 3))"));
+    const lines = rig.transcript.lines.items;
+    try testing.expectEqualStrings("bye", lines[lines.len - 1]);
+    // 下位8ビットだけが終了ステータスになる。
+    try testing.expectEqual(@as(?u8, 1), try rig.eval("(exit 257)"));
+}
+
+test "an output that does not fit stops the evaluation, keeps what fit, and says so; the session goes on" {
+    var rig: Rig = .{ .transcript = undefined };
+    try rig.start();
+    defer rig.deinit();
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write))"));
+    // 結果の書き手は 64 バイト。止まらずに出し続ける式で、上限に届く。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(let loop () (display \"0123456789\") (loop))"));
+    const lines = rig.transcript.lines.items;
+    try testing.expect(std.mem.startsWith(u8, lines[lines.len - 2], "0123456789"));
+    try testing.expect(std.mem.startsWith(u8, lines[lines.len - 1], "error: the output does not fit in "));
+    // 止めた評価のあとも、セッションは続き、定義も使える。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 20 22)"));
+    try testing.expectEqualStrings("42", rig.transcript.lines.items[rig.transcript.lines.items.len - 1]);
 }
 
 test "exitStatus keeps the low 8 bits of the exit code" {
