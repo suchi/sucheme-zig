@@ -10,6 +10,9 @@
 //! - `RawMode.enableBracketedPaste`: 括弧つき貼り付け(9d)を有効にする。戻す経路は、生モードと同じ。
 //! - `columns`: 端末の幅(列数)を取る。
 //! - `rows`: 端末の高さ(行数)を取る。分からないときは null で、呼び出し側はこれまでどおりに描く。
+//! - `AltScreen.enter` と `AltScreen.leave`: 代替画面に入る、出る(TUI。スライス 10b)。生モードとは別の
+//!   持ち主で、続いている間は、信号のハンドラも入れておく。戻す経路は、生モードと同じである。
+//! - `waitReadable`: 入力が読めるようになるか、時間が切れるまで待つ(画面の大きさの変化を、定期的に確かめるため)。
 //!
 //! Windows などの未対応の OS では、コンパイルは通り、`isInteractive` は常に false、
 //! `RawMode.enter` は `error.Unsupported` を返す。
@@ -159,6 +162,7 @@ var previous_actions: [fatal_signals.len]posix.Sigaction = undefined;
 pub fn restoreActive() void {
     if (!supported) return;
     disableBracketedPaste();
+    leaveAlternateScreen();
     const fd = active_fd.load(.acquire);
     if (fd < 0) return;
     posix.tcsetattr(fd, .DRAIN, active_saved) catch {};
@@ -190,6 +194,28 @@ fn disableBracketedPaste() void {
     const fd = paste_fd.swap(-1, .acq_rel);
     if (fd < 0) return;
     writeRaw(fd, bracketed_paste_off);
+}
+
+/// 代替画面(alternate screen)に入る、出る列(DEC の私的モード 1049)。
+///
+/// 出る列は、先にスクロール領域を解き(`CSI r`)、カーソルを表示に戻してから(`CSI ? 25 h`)、
+/// 代替画面を出る。TUI が領域の設定やカーソルの非表示を残したまま、元の画面に戻らないためである。
+pub const alt_screen_on = "\x1b[?1049h";
+pub const alt_screen_off = "\x1b[r\x1b[?25h\x1b[?1049l";
+
+/// 代替画面に入った出力の fd。入っていなければ -1 である。
+///
+/// Why: 生モードは1行を読むたびに出入りする(`RawMode.leave`)ので、代替画面を生モードの出入りに
+/// 結ぶと、評価の間に画面が戻る。代替画面は `AltScreen` が別に持つ。戻す経路(信号のハンドラ、panic)は
+/// 引数を持てないので、`paste_fd` と同じく、プロセス全体の状態に置き、戻す側が `swap` で -1 にして
+/// 二重に書かない。
+var alt_fd: std.atomic.Value(i32) = .init(-1);
+
+/// Leaves the alternate screen on the terminal where it was entered. Does nothing otherwise.
+fn leaveAlternateScreen() void {
+    const fd = alt_fd.swap(-1, .acq_rel);
+    if (fd < 0) return;
+    writeRaw(fd, alt_screen_off);
 }
 
 fn onFatalSignal(sig: posix.SIG) callconv(.c) void {
@@ -224,7 +250,7 @@ pub const RawMode = struct {
         active_fd.store(fd, .release);
         errdefer active_fd.store(-1, .release);
         posix.tcsetattr(fd, .DRAIN, makeRaw(saved)) catch return error.Unexpected;
-        installHandlers();
+        acquireHandlers();
         return .{ .fd = fd, .saved = saved };
     }
 
@@ -235,7 +261,7 @@ pub const RawMode = struct {
         self.left = true;
         disableBracketedPaste();
         posix.tcsetattr(self.fd, .DRAIN, self.saved) catch {};
-        removeHandlers();
+        releaseHandlers();
         active_fd.store(-1, .release);
     }
 
@@ -262,6 +288,61 @@ pub const RawMode = struct {
         };
     }
 };
+
+/// The alternate screen of a full-screen presentation (the TUI).
+///
+/// 生モード(`RawMode`)とは別の持ち主である。生モードは1行ごとに出入りし、評価の間は端末が元の
+/// 設定に戻るが、代替画面は、`leave` まで続く。続く間は、致命的な信号のハンドラも入れておく
+/// (評価の間に `SIGTERM` が来ても、代替画面から戻れるように)。元に戻す経路は、生モードと同じく
+/// 正常(`leave`)、信号、panic(`restoreActive`)である。
+pub const AltScreen = struct {
+    out: posix.fd_t,
+    left: bool = false,
+
+    /// Enters the alternate screen of the terminal behind `out`, and installs the signal handlers that leave it.
+    pub fn enter(out: posix.fd_t) EnterError!AltScreen {
+        if (!supported) return error.Unsupported;
+        if (alt_fd.load(.acquire) >= 0) return error.AlreadyActive;
+        // 先に印を立てる。書いたあとで信号が来ても、戻す側が出る列を書く。
+        alt_fd.store(out, .release);
+        acquireHandlers();
+        writeRaw(out, alt_screen_on);
+        return .{ .out = out };
+    }
+
+    /// Leaves the alternate screen and puts the previous signal handlers back. Safe to call more than once.
+    pub fn leave(self: *AltScreen) void {
+        if (!supported) return;
+        if (self.left) return;
+        self.left = true;
+        leaveAlternateScreen();
+        releaseHandlers();
+    }
+};
+
+/// Waits until `fd` has input to read, or `timeout_ms` milliseconds pass. Returns whether there is input.
+///
+/// 待ちが失敗したときも、真を返す。呼び出し側は、続けて読み、失敗は読み取りが報告する。
+pub fn waitReadable(fd: posix.fd_t, timeout_ms: i32) bool {
+    if (!supported) return true;
+    var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+    const n = posix.poll(&fds, timeout_ms) catch return true;
+    return n > 0;
+}
+
+/// ハンドラを使っている持ち主の数(`RawMode` と `AltScreen`)。0 から 1 になるときに入れ、0 に戻るときに外す。
+var handler_users: u32 = 0;
+
+fn acquireHandlers() void {
+    handler_users += 1;
+    if (handler_users == 1) installHandlers();
+}
+
+fn releaseHandlers() void {
+    if (handler_users == 0) return;
+    handler_users -= 1;
+    if (handler_users == 0) removeHandlers();
+}
 
 /// どの信号に、このファイルのハンドラを入れたか。`leave` が戻す対象である。
 var installed: [fatal_signals.len]bool = @splat(false);
@@ -544,6 +625,99 @@ test "a fatal signal turns bracketed paste off before it ends the process (9d)" 
 
 test "restoreActive does nothing when raw mode is not active" {
     restoreActive();
+}
+
+test "AltScreen writes the enter sequence, and leave writes the leave sequence once (10b)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try Pty.open();
+    defer pty.close();
+    var alt = try AltScreen.enter(pty.slave);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(alt_screen_on, try pty.readWritten(&buf, alt_screen_on.len));
+    // 二重に入れない。
+    try testing.expectError(error.AlreadyActive, AltScreen.enter(pty.slave));
+    alt.leave();
+    try testing.expectEqualStrings(alt_screen_off, try pty.readWritten(&buf, alt_screen_off.len));
+    // 2回目の `leave` と `restoreActive` は、もう書かない。
+    alt.leave();
+    restoreActive();
+    try testing.expectEqualStrings("", try pty.readWritten(&buf, 0));
+}
+
+test "restoreActive leaves the alternate screen without raw mode being active, and the later leave writes nothing (10b)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try Pty.open();
+    defer pty.close();
+    var alt = try AltScreen.enter(pty.slave);
+    defer alt.leave();
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(alt_screen_on, try pty.readWritten(&buf, alt_screen_on.len));
+    // 評価の間のように、生モードが無くても、panic のフックは代替画面から戻す。
+    try testing.expect(active_fd.load(.acquire) < 0);
+    restoreActive();
+    try testing.expectEqualStrings(alt_screen_off, try pty.readWritten(&buf, alt_screen_off.len));
+    alt.leave();
+    try testing.expectEqualStrings("", try pty.readWritten(&buf, 0));
+}
+
+test "the signal handlers stay while either of raw mode and the alternate screen is held (10b)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try Pty.open();
+    defer pty.close();
+    const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+    posix.sigaction(.TERM, &dfl, null);
+    var alt = try AltScreen.enter(pty.slave);
+    var raw = try RawMode.enter(pty.slave);
+    // 生モードだけが先に出ても(1行を読み終えるたびに起こる)、ハンドラは残る。
+    raw.leave();
+    var during: posix.Sigaction = undefined;
+    posix.sigaction(.TERM, null, &during);
+    try testing.expect(during.handler.handler == onFatalSignal);
+    alt.leave();
+    var after: posix.Sigaction = undefined;
+    posix.sigaction(.TERM, null, &after);
+    try testing.expect(after.handler.handler == posix.SIG.DFL);
+}
+
+test "a fatal signal during the alternate screen, with raw mode left, leaves the alternate screen before the process ends (10b)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    for ([_]posix.SIG{ .INT, .TERM, .HUP, .QUIT }) |sig| {
+        const pty = try Pty.open();
+        defer pty.close();
+        const rc = linux.fork();
+        if (posix.errno(rc) != .SUCCESS) return error.SkipZigTest;
+        if (rc == 0) {
+            const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+            posix.sigaction(sig, &dfl, null);
+            _ = AltScreen.enter(pty.slave) catch linux.exit_group(98);
+            // 評価の間のように、生モードに入って出たあとで、信号を受ける。
+            var raw = RawMode.enter(pty.slave) catch linux.exit_group(97);
+            raw.leave();
+            _ = linux.kill(linux.getpid(), sig);
+            linux.exit_group(99);
+        }
+        var status: i32 = 0;
+        try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, 0));
+        const st: u32 = @bitCast(status);
+        try testing.expect(linux.W.IFSIGNALED(st));
+        try testing.expectEqual(sig, linux.W.TERMSIG(st));
+        var buf: [64]u8 = undefined;
+        const both = alt_screen_on ++ alt_screen_off;
+        try testing.expectEqualStrings(both, try pty.readWritten(&buf, both.len));
+    }
+}
+
+test "waitReadable times out with no input, and returns at once when there is input (10b)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try Pty.open();
+    defer pty.close();
+    var raw = try RawMode.enter(pty.slave);
+    defer raw.leave();
+    try testing.expect(!waitReadable(pty.slave, 10));
+    const typed = "x";
+    try testing.expectEqual(typed.len, std.os.linux.write(pty.master, typed.ptr, typed.len));
+    try testing.expect(waitReadable(pty.slave, 1000));
 }
 
 test "a second leave on a finished RawMode does not disturb the raw mode that is active now" {

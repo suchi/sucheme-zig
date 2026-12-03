@@ -136,7 +136,10 @@ const k32 = struct {
     extern "kernel32" fn WriteFile(file: Handle, buf: [*]const u8, len: u32, written: ?*u32, overlapped: ?*anyopaque) callconv(.winapi) Bool;
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
     extern "kernel32" fn SetConsoleCtrlHandler(handler: ?*const fn (u32) callconv(.winapi) Bool, add: Bool) callconv(.winapi) Bool;
+    extern "kernel32" fn WaitForSingleObject(handle: Handle, milliseconds: u32) callconv(.winapi) u32;
 };
+
+const WAIT_OBJECT_0: u32 = 0;
 
 const ERROR_BROKEN_PIPE: u32 = 109;
 
@@ -225,8 +228,89 @@ fn restore(s: Saved) void {
 /// 入出力を使わない。有効でなければ何もしない。
 pub fn restoreActive() void {
     if (!supported) return;
+    leaveAlternateScreen();
     if (!active.load(.acquire)) return;
     restore(active_saved);
+}
+
+/// 代替画面に入る、出る列(`term_posix.zig` と同じ)。
+pub const alt_screen_on = "\x1b[?1049h";
+pub const alt_screen_off = "\x1b[r\x1b[?25h\x1b[?1049l";
+
+/// 代替画面に入っているか。`leaveAlternateScreen` が、入っていたときだけ出る列を書く。
+var alt_active: std.atomic.Value(bool) = .init(false);
+/// 代替画面に入った出力のハンドルと、入る前の出力のモード。`alt_active` が true の間だけ有効である。
+var alt_out: Handle = undefined;
+var alt_saved_mode: u32 = 0;
+
+/// Leaves the alternate screen, and puts the output mode back. Does nothing when it was not entered.
+///
+/// 終了イベントのハンドラ(別のスレッドで走る)からも呼ばれるので、メモリの確保や標準ライブラリの
+/// 入出力を使わない。出る列は、VT の処理が有効なうちに書き、そのあとでモードを戻す。
+fn leaveAlternateScreen() void {
+    if (!alt_active.swap(false, .acq_rel)) return;
+    writeConsole(alt_out, alt_screen_off);
+    _ = k32.SetConsoleMode(alt_out, alt_saved_mode);
+}
+
+/// コンソールの終了イベントのハンドラを使っている持ち主の数(`RawMode` と `AltScreen`)。
+var ctrl_users: u32 = 0;
+
+fn acquireCtrlHandler() void {
+    if (ctrl_users == 0) {
+        if (k32.SetConsoleCtrlHandler(onCtrlEvent, 1) != 0) ctrl_handler_installed = true;
+    }
+    ctrl_users += 1;
+}
+
+fn releaseCtrlHandler() void {
+    if (ctrl_users == 0) return;
+    ctrl_users -= 1;
+    if (ctrl_users == 0 and ctrl_handler_installed) {
+        _ = k32.SetConsoleCtrlHandler(onCtrlEvent, 0);
+        ctrl_handler_installed = false;
+    }
+}
+
+/// The alternate screen of a full-screen presentation (the TUI). `term_posix.zig` の `AltScreen` と同じ形である。
+///
+/// 出力のハンドルの VT の処理を有効にしてから入り(`RawMode` は1行ごとに出入りして、そのたびに出力の
+/// モードを保存して戻すので、先に有効にしておくと、戻る先も有効になる)、`leave` で元のモードに戻す。
+/// 動作は、Windows の実機では確かめていない(スライス 9y と同じ扱い)。
+pub const AltScreen = struct {
+    left: bool = false,
+
+    pub fn enter(out: Handle) EnterError!AltScreen {
+        if (!supported) return error.Unsupported;
+        if (alt_active.load(.acquire)) return error.AlreadyActive;
+        var mode: u32 = undefined;
+        if (k32.GetConsoleMode(out, &mode) == 0) return error.NotATerminal;
+        alt_out = out;
+        alt_saved_mode = mode;
+        if (k32.SetConsoleMode(out, rawOutputMode(mode)) == 0) return error.Unexpected;
+        alt_active.store(true, .release);
+        acquireCtrlHandler();
+        writeConsole(out, alt_screen_on);
+        return .{};
+    }
+
+    /// Leaves the alternate screen and removes the event handler. Safe to call more than once.
+    pub fn leave(self: *AltScreen) void {
+        if (!supported) return;
+        if (self.left) return;
+        self.left = true;
+        leaveAlternateScreen();
+        releaseCtrlHandler();
+    }
+};
+
+/// Waits until the console input `in` has input, or `timeout_ms` milliseconds pass. Returns whether there is input.
+///
+/// 入力のハンドルは、読めるイベントが溜まると待ちを抜ける。キー以外のイベントでも抜けうるかは、
+/// 実機では確かめていない(抜けたあとの `ReadFile` が止まる可能性は、9y と同じく未確認である)。
+pub fn waitReadable(in: Handle, timeout_ms: u32) bool {
+    if (!supported) return true;
+    return k32.WaitForSingleObject(in, timeout_ms) == WAIT_OBJECT_0;
 }
 
 /// Restores the console on `Ctrl-Break`, closing the window, logoff and shutdown, then lets the
@@ -273,7 +357,7 @@ pub const RawMode = struct {
         _ = k32.SetConsoleOutputCP(CP_UTF8);
         if (k32.SetConsoleMode(in, rawInputMode(in_mode)) == 0) return error.Unexpected;
         if (k32.SetConsoleMode(out, rawOutputMode(out_mode)) == 0) return error.Unexpected;
-        if (k32.SetConsoleCtrlHandler(onCtrlEvent, 1) != 0) ctrl_handler_installed = true;
+        acquireCtrlHandler();
         return .{ .saved = saved };
     }
 
@@ -283,10 +367,7 @@ pub const RawMode = struct {
         if (self.left) return;
         self.left = true;
         restore(self.saved);
-        if (ctrl_handler_installed) {
-            _ = k32.SetConsoleCtrlHandler(onCtrlEvent, 0);
-            ctrl_handler_installed = false;
-        }
+        releaseCtrlHandler();
         active.store(false, .release);
     }
 

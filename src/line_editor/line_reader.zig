@@ -91,6 +91,13 @@ pub const Dumb = struct {
     }
 };
 
+/// What `Terminal.readByte` can fail with besides the end of input.
+pub const ReadByteError = error{
+    ReadFailed,
+    /// 端末の大きさが変わった。バイトは読んでいない。
+    Resized,
+};
+
 /// The terminal under the editing reader. 生モードの出入り、1バイトの読み取り、幅を受け持つ。
 ///
 /// 本物の端末(`OsTerminal`)と、テストの台本の端末の、2つの実装がある。
@@ -103,8 +110,9 @@ pub const Terminal = struct {
         begin: *const fn (ctx: *anyopaque) error{Unavailable}!void,
         /// 生モードを出る。
         finish: *const fn (ctx: *anyopaque) void,
-        /// 1バイトを読む。入力の終わりは null である。
-        readByte: *const fn (ctx: *anyopaque) error{ReadFailed}!?u8,
+        /// 1バイトを読む。入力の終わりは null である。`error.Resized` は、端末の大きさが変わったことを
+        /// 伝える(バイトは読んでいない)。受けた読み手は、描画の状態を捨てて描き直し、読み続ける。
+        readByte: *const fn (ctx: *anyopaque) ReadByteError!?u8,
         /// 端末の桁数。
         columns: *const fn (ctx: *anyopaque) usize,
         /// 端末の高さ(行数)。分からないときは null で、呼び出し側は高さを仮定せずにこれまでどおり描く。
@@ -112,20 +120,21 @@ pub const Terminal = struct {
         rows: *const fn (ctx: *anyopaque) ?usize,
     };
 
-    fn begin(self: Terminal) error{Unavailable}!void {
+    pub fn begin(self: Terminal) error{Unavailable}!void {
         return self.vtable.begin(self.ctx);
     }
-    fn finish(self: Terminal) void {
+    pub fn finish(self: Terminal) void {
         self.vtable.finish(self.ctx);
     }
-    fn readByte(self: Terminal) error{ReadFailed}!?u8 {
+    /// 公開するのは、端末を包む部品(TUI)が、中の端末の `Resized` を受けて、包んだ側へ渡すためである。
+    pub fn readByte(self: Terminal) ReadByteError!?u8 {
         return self.vtable.readByte(self.ctx);
     }
-    fn columns(self: Terminal) usize {
+    pub fn columns(self: Terminal) usize {
         return self.vtable.columns(self.ctx);
     }
     /// 描画のたびに、窓の高さを尋ねる(9c-2)。
-    fn rows(self: Terminal) ?usize {
+    pub fn rows(self: Terminal) ?usize {
         return self.vtable.rows(self.ctx);
     }
 };
@@ -144,6 +153,22 @@ pub const OsTerminal = struct {
     in_fd: std.posix.fd_t,
     out_fd: std.posix.fd_t,
     raw: ?term_os.RawMode = null,
+    /// 真なら、入力を待つあいだ `watch_interval_ms` ごとに端末の大きさを見て、変わったら
+    /// `error.Resized` で読み取りから戻る(TUI。スライス 10b)。偽なら、これまでどおり、入力が来るまで待つ。
+    watch_size: bool = false,
+    /// 最後に見た大きさ(高さ、幅)。`begin` が取り、変化を見つけるたびに取り直す。
+    last_size: [2]usize = .{ 0, 0 },
+
+    /// How often the size is looked at while waiting for input, in milliseconds.
+    ///
+    /// Why: 信号(`SIGWINCH`)やコンソールのイベントを使わず、待ち時間つきで入力を待って、時間が切れるたびに
+    /// 大きさを比べる。どの OS でも同じ形で、台本の端末でも試せる。代償は、変化に気づくまでの最大の遅れと、
+    /// 待っている間の毎秒 10 回の起床である。
+    pub const watch_interval_ms = 100;
+
+    fn currentSize(self: *const OsTerminal) [2]usize {
+        return .{ term_os.rows(self.out_fd) orelse 0, term_os.columns(self.out_fd) orelse 0 };
+    }
 
     pub fn terminal(self: *OsTerminal) Terminal {
         return .{ .ctx = self, .vtable = &vtable };
@@ -165,6 +190,7 @@ pub const OsTerminal = struct {
             term_os.RawMode.enter(self.in_fd)) catch return error.Unavailable;
         // 括弧つき貼り付け(9d)。戻すのは `RawMode.leave`、信号、panic の復元で、生モードと同じ経路である。
         self.raw.?.enableBracketedPaste(self.out_fd);
+        if (self.watch_size) self.last_size = self.currentSize();
     }
 
     fn finishFn(ctx: *anyopaque) void {
@@ -173,7 +199,7 @@ pub const OsTerminal = struct {
         self.raw = null;
     }
 
-    fn readByteFn(ctx: *anyopaque) error{ReadFailed}!?u8 {
+    fn readByteFn(ctx: *anyopaque) ReadByteError!?u8 {
         const self: *OsTerminal = @ptrCast(@alignCast(ctx));
         if (self.in.bufferedLen() > 0) {
             const b = self.in.buffered()[0];
@@ -181,6 +207,15 @@ pub const OsTerminal = struct {
             return b;
         }
         const raw = &(self.raw orelse return null);
+        if (self.watch_size) {
+            while (!term_os.waitReadable(self.in_fd, watch_interval_ms)) {
+                const now = self.currentSize();
+                if (now[0] != self.last_size[0] or now[1] != self.last_size[1]) {
+                    self.last_size = now;
+                    return error.Resized;
+                }
+            }
+        }
         // Why: 1バイトずつ読む。`Enter` のあとに続けて届いたバイト(貼り付けた複数の行)を、
         // ここに読み溜めずに端末に残すと、評価中のプログラムの `read` が、その続きを読める。
         var b: [1]u8 = undefined;
@@ -332,7 +367,16 @@ pub const Editor = struct {
         var n: usize = 0;
         try self.draw(term, out, prompt, true);
         while (true) {
-            const byte = try term.readByte() orelse {
+            const byte = (term.readByte() catch |e| switch (e) {
+                error.ReadFailed => return error.ReadFailed,
+                // 端末の大きさが変わった。端末を包んだ側が画面を作り直し、描く位置を決め直している。
+                // 前回の描画の状態(カーソルの行、窓の先頭)は、もう当たらないので捨てて、描き直す。
+                error.Resized => {
+                    self.view = .{};
+                    try self.draw(term, out, prompt, true);
+                    continue;
+                },
+            }) orelse {
                 // 入力が尽きた(端末が切れた)。編集中の行は捨てて終わる。
                 return .end;
             };
@@ -901,6 +945,10 @@ pub const Script = struct {
     began: usize = 0,
     finished: usize = 0,
     refuse: bool = false,
+    /// 設定すると、`pos` がこの位置に来たとき、1回だけ `error.Resized` を返す(大きさの変化の試験)。
+    /// 返す直前に、`height` と `cols` を `resize_to` に変える。
+    resize_at: ?usize = null,
+    resize_to: struct { height: ?usize, cols: usize } = .{ .height = null, .cols = 80 },
 
     pub fn terminal(self: *Script) Terminal {
         return .{ .ctx = self, .vtable = &vtable };
@@ -923,8 +971,16 @@ pub const Script = struct {
         const self: *Script = @ptrCast(@alignCast(ctx));
         self.finished += 1;
     }
-    fn readByteFn(ctx: *anyopaque) error{ReadFailed}!?u8 {
+    fn readByteFn(ctx: *anyopaque) ReadByteError!?u8 {
         const self: *Script = @ptrCast(@alignCast(ctx));
+        if (self.resize_at) |at| {
+            if (self.pos == at) {
+                self.resize_at = null;
+                self.height = self.resize_to.height;
+                self.cols = self.resize_to.cols;
+                return error.Resized;
+            }
+        }
         if (self.pos >= self.bytes.len) return null;
         defer self.pos += 1;
         return self.bytes[self.pos];
@@ -998,6 +1054,23 @@ fn expectLines(bytes: []const u8, expected: []const []const u8) !void {
 
 test "typed characters make the line, and Enter as CR or LF ends it" {
     try expectLines("abc\r(+ 1 2)\n", &.{ "abc", "(+ 1 2)" });
+}
+
+test "a resize in the middle of a line redraws it from a fresh state and keeps the text (10b)" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    // "ab" を打ったあとで大きさが変わり、続けて "c" と Enter を打つ。
+    var script: Script = .{ .bytes = "ab" ++ "c\r", .height = 10, .cols = 80, .resize_at = 2, .resize_to = .{ .height = 3, .cols = 40 } };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const r = try editor.read(script.terminal(), &out.writer, "> ");
+    try testing.expectEqualStrings("abc", r.line);
+    // 変化のあとの描画は、前回の状態を引き継がない(上へ戻る `CSI A` を含まない)ので、
+    // 変化の直後の描画の先頭から "> ab" が1つ現れる。
+    const text = out.written();
+    const resized_draw = std.mem.indexOf(u8, text, "\r\x1b[J> ab") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, text[resized_draw..], "\x1b[1A") == null);
+    try testing.expectEqual(@as(?usize, 3), script.height);
 }
 
 test "the line accepts UTF-8 characters" {
