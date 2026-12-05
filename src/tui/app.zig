@@ -21,6 +21,7 @@ const std = @import("std");
 const sucheme = @import("sucheme");
 const line_editor = @import("../line_editor/root.zig");
 const screen = @import("screen.zig");
+const names = @import("names.zig");
 const history = @import("history.zig");
 const recorder = @import("recorder.zig");
 
@@ -61,6 +62,26 @@ pub const PaneTerminal = struct {
     /// 長さ 0 は、照合の途中でないこと。
     partial: [4]u8 = .{ 0, 0, 0, 0 },
     partial_len: usize = 0,
+    /// 束縛名の欄(10d)。`query` が null なら、欄は無い。`editor` は、入力欄の語(絞り込みの元)を読むためだけに持つ。
+    query: ?lr.Complete = null,
+    editor: ?*const lr.Editor = null,
+    /// 欄が絞り込んでいる語と、選択の状態。
+    prefix: std.ArrayList(u8) = .empty,
+    selection: Selection = .{},
+    /// 選んだ名前を行編集へ渡す、括弧つき貼り付けの列と、次に渡す位置。
+    inject: std.ArrayList(u8) = .empty,
+    inject_pos: usize = 0,
+
+    const Selection = struct {
+        /// 選択モード(Ctrl-O で入り、出る)。
+        focused: bool = false,
+        selected: usize = 0,
+    };
+
+    pub fn deinit(self: *PaneTerminal) void {
+        self.prefix.deinit(self.gpa);
+        self.inject.deinit(self.gpa);
+    }
 
     pub fn terminal(self: *PaneTerminal) lr.Terminal {
         return .{ .ctx = self, .vtable = &vtable };
@@ -76,15 +97,129 @@ pub const PaneTerminal = struct {
 
     /// The panes for the size the terminal has now. 高さが分からないときは、24 行とみなす。
     fn currentLayout(self: *const PaneTerminal) screen.Layout {
-        return screen.layout(self.inner.rows() orelse 24, self.inner.columns());
+        const lay = screen.layout(self.inner.rows() orelse 24, self.inner.columns());
+        return if (self.query == null) lay else names.fit(lay);
     }
 
     /// Draws the whole screen. 書き込みの失敗は、描けなかっただけなので、読み取りの側では扱わない
     /// (出力が閉じていれば、次の描画か、読み手の描画が、同じ失敗を報告する)。
     fn repaint(self: *PaneTerminal) void {
+        const lay = self.currentLayout();
         // 履歴が許す範囲に詰められた位置を、覚え直す(末尾より下、先頭より上へは行かない)。
-        self.scroll = screen.draw(self.out, self.gpa, self.currentLayout(), self.history, .{ .scroll = self.scroll, .color = self.color }) catch return;
+        self.scroll = screen.draw(self.out, self.gpa, lay, self.history, .{ .scroll = self.scroll, .color = self.color }) catch return;
+        // 束縛名の欄は、画面の描画のあとに書き、カーソルを入力欄の先頭へ戻す。
+        if (names.geometry(lay)) |geo| {
+            self.drawNames(geo) catch return;
+            self.out.print("\x1b[{d};1H", .{lay.input_top}) catch return;
+        }
         self.out.flush() catch return;
+    }
+
+    /// Writes the names pane for the word it is narrowed by now. 欄は、評価のたびに変わる名前を問い合わせ、
+    /// 描いたら捨てる。問い合わせに失敗したら、空の一覧を描く。
+    fn drawNames(self: *PaneTerminal, geo: names.Geometry) std.Io.Writer.Error!void {
+        const query = self.query orelse return;
+        const list = names.collect(self.gpa, query, self.prefix.items) catch &.{};
+        defer if (list.len > 0) self.gpa.free(list);
+        try names.draw(self.out, geo, .{
+            .prefix = self.prefix.items,
+            .names = list,
+            .selected = self.selection.selected,
+            .focused = self.selection.focused,
+            .color = self.color,
+        });
+    }
+
+    /// Redraws only the names pane, and puts the cursor back where the editor left it (`ESC 7` and `ESC 8`).
+    fn repaintNames(self: *PaneTerminal) void {
+        const geo = names.geometry(self.currentLayout()) orelse return;
+        self.out.writeAll("\x1b7") catch return;
+        self.drawNames(geo) catch return;
+        self.out.writeAll("\x1b8") catch return;
+        self.out.flush() catch return;
+    }
+
+    /// The word the names are narrowed by: the one before the cursor in the editor's line, as `Tab` completes it.
+    fn typedWord(self: *const PaneTerminal) []const u8 {
+        const e = self.editor orelse return "";
+        return names.wordPrefix(e.buf.text(), e.buf.cursor);
+    }
+
+    /// Redraws the names pane when the word it is narrowed by has changed since it was drawn.
+    fn refreshNames(self: *PaneTerminal) void {
+        if (self.query == null) return;
+        const word = self.typedWord();
+        if (std.mem.eql(u8, word, self.prefix.items)) return;
+        self.prefix.clearRetainingCapacity();
+        self.prefix.appendSlice(self.gpa, word) catch return;
+        self.selection.selected = 0;
+        self.repaintNames();
+    }
+
+    /// Whether the names pane is on the screen at its size now.
+    fn namesShown(self: *const PaneTerminal) bool {
+        return self.query != null and names.geometry(self.currentLayout()) != null;
+    }
+
+    /// Takes a key of the names pane out of the input: Ctrl-O enters and leaves the selection mode, and in it
+    /// the keys choose a name. Returns whether the key was taken; the others reach the editor.
+    fn nameKey(self: *PaneTerminal, b: u8) bool {
+        if (!self.namesShown()) return false;
+        if (!self.selection.focused) {
+            // 逆引きの検索の間は、行編集のキーが先である。
+            const e = self.editor orelse return false;
+            if (b != 0x0F or e.search != null) return false;
+            self.selection.focused = true;
+            self.repaintNames();
+            return true;
+        }
+        switch (b) {
+            0x0E => self.moveSelection(true),
+            0x10 => self.moveSelection(false),
+            0x0D, 0x0A, 0x09 => self.insertSelected(),
+            0x0F, 0x07 => {
+                self.selection.focused = false;
+                self.repaintNames();
+            },
+            else => return false,
+        }
+        return true;
+    }
+
+    fn moveSelection(self: *PaneTerminal, down: bool) void {
+        const query = self.query orelse return;
+        const list = names.collect(self.gpa, query, self.prefix.items) catch return;
+        defer self.gpa.free(list);
+        self.selection.selected = names.moved(self.selection.selected, list.len, down);
+        self.repaintNames();
+    }
+
+    /// Leaves the selection mode, and queues the rest of the chosen name for the editor: the part after the word
+    /// already typed, as a bracketed paste, so that the editor draws once and takes it back in one step.
+    fn insertSelected(self: *PaneTerminal) void {
+        self.selection.focused = false;
+        defer self.repaintNames();
+        const query = self.query orelse return;
+        const e = self.editor orelse return;
+        if (e.search != null) return;
+        const list = names.collect(self.gpa, query, self.prefix.items) catch return;
+        defer self.gpa.free(list);
+        if (list.len == 0) return;
+        const name = list[@min(self.selection.selected, list.len - 1)];
+        const rest = name[self.prefix.items.len..];
+        if (rest.len == 0) return;
+        self.queueInject(rest) catch {
+            // 途中までの列を残すと、行編集が貼り付けの途中のまま止まる。
+            self.inject.clearRetainingCapacity();
+        };
+    }
+
+    fn queueInject(self: *PaneTerminal, text: []const u8) Allocator.Error!void {
+        self.inject.clearRetainingCapacity();
+        self.inject_pos = 0;
+        try self.inject.appendSlice(self.gpa, "\x1b[200~");
+        try self.inject.appendSlice(self.gpa, text);
+        try self.inject.appendSlice(self.gpa, "\x1b[201~");
     }
 
     /// Moves the history pane by a page: `up` toward older rows, else toward the end.
@@ -119,6 +254,11 @@ pub const PaneTerminal = struct {
         // 先に端末を生モードにして、大きさを覚えさせる。そのあとで描く。描いている間に大きさが変わっても、
         // 覚えた大きさと違うので、読み取りが `Resized` で気づく。
         try self.inner.begin();
+        // 欄の状態は、1行ごとに初めから。行編集の本文は、読み始めのあとで空になるので、語も空から始める。
+        self.selection = .{};
+        self.prefix.clearRetainingCapacity();
+        self.inject.clearRetainingCapacity();
+        self.inject_pos = 0;
         self.repaint();
     }
 
@@ -129,48 +269,97 @@ pub const PaneTerminal = struct {
 
     fn readByteFn(ctx: *anyopaque) lr.ReadByteError!?u8 {
         const self: *PaneTerminal = @ptrCast(@alignCast(ctx));
-        if (self.ahead_pos < self.ahead_len) {
-            const b = self.ahead[self.ahead_pos];
-            self.ahead_pos += 1;
-            return b;
-        }
-        // `ESC` のあとが `[ 5 ~` か `[ 6 ~` なら、ページの移動である。違う時点で、読んだ分を戻して、`ESC` を返す。
-        // 行編集も、未完の列のあとの1バイトを待つので、ここで待っても、打鍵の扱いは変わらない。
-        // 列の途中で大きさの変化に中断されたときは、読んだ分を `partial` に覚え、次の読み取りが続きを照合する。
-        var seq: [4]u8 = self.partial;
-        var n: usize = self.partial_len;
-        self.partial_len = 0;
-        if (n == 0) {
-            const first = (try self.readInner()) orelse return null;
-            if (first != 0x1B) return first;
-            seq[0] = 0x1B;
-            n = 1;
-        }
-        while (n < seq.len) {
-            const b = (self.readInner() catch |e| {
-                self.partial = seq;
-                self.partial_len = n;
-                return e;
-            }) orelse {
-                // 入力が尽きた。読んだ分は、`ESC` に続けて返し、そのあとで入力の終わりになる。
-                self.putBack(seq[1..n]);
-                return 0x1B;
-            };
-            const ok = switch (n) {
-                1 => b == '[',
-                2 => b == '5' or b == '6',
-                else => b == '~',
-            };
-            if (!ok) {
-                seq[n] = b;
-                self.putBack(seq[1 .. n + 1]);
-                return 0x1B;
+        while (true) {
+            // 選んだ名前の列は、先に行編集へ渡す。渡している間は、欄を描き直さない。
+            if (self.inject_pos < self.inject.items.len) {
+                const b = self.inject.items[self.inject_pos];
+                self.inject_pos += 1;
+                return b;
             }
-            seq[n] = b;
-            n += 1;
+            if (self.ahead_pos < self.ahead_len) {
+                const b = self.ahead[self.ahead_pos];
+                self.ahead_pos += 1;
+                return b;
+            }
+            // `ESC` のあとが、欄の外では `[ 5 ~` か `[ 6 ~`(ページの移動)、選択モードでは `[ A`、`[ B`、`O A`、`O B`
+            // (選択の移動)なら、キーを受ける。違う時点で、読んだ分を戻して、`ESC` を返す。
+            // 行編集も、未完の列のあとの1バイトを待つので、ここで待っても、打鍵の扱いは変わらない。
+            // 列の途中で大きさの変化に中断されたときは、読んだ分を `partial` に覚え、次の読み取りが続きを照合する。
+            var seq: [4]u8 = self.partial;
+            var n: usize = self.partial_len;
+            self.partial_len = 0;
+            if (n == 0) {
+                // 行編集が1つのキーを処理し終えて、次を待つ時点で、語が変わっていれば欄を描き直す。
+                self.refreshNames();
+                const first = (try self.readInner()) orelse return null;
+                if (first != 0x1B) {
+                    if (self.nameKey(first)) continue;
+                    return first;
+                }
+                seq[0] = 0x1B;
+                n = 1;
+            }
+            const key: SeqKey = while (true) {
+                const state = self.classify(seq[0..n]);
+                if (state != .more) break state;
+                const b = (self.readInner() catch |e| {
+                    self.partial = seq;
+                    self.partial_len = n;
+                    return e;
+                }) orelse {
+                    // 入力が尽きた。読んだ分は、`ESC` に続けて返し、そのあとで入力の終わりになる。
+                    self.putBack(seq[1..n]);
+                    return 0x1B;
+                };
+                seq[n] = b;
+                n += 1;
+            };
+            switch (key) {
+                .more => unreachable,
+                .none => {
+                    // 照合が外れた。最後に読んだバイトまで、`ESC` のあとを、行編集へ戻す。
+                    self.putBack(seq[1..n]);
+                    return 0x1B;
+                },
+                .page_up, .page_down => {
+                    self.page(key == .page_up);
+                    return error.Resized;
+                },
+                .select_up, .select_down => self.moveSelection(key == .select_down),
+            }
         }
-        self.page(seq[2] == '5');
-        return error.Resized;
+    }
+
+    /// What a start of an `ESC` sequence is.
+    const SeqKey = enum { more, none, page_up, page_down, select_up, select_down };
+
+    /// Matches the bytes read after `ESC` against the keys this layer takes. `more` is the start of one of them.
+    fn classify(self: *const PaneTerminal, seq: []const u8) SeqKey {
+        const select = self.selection.focused and self.namesShown();
+        switch (seq.len) {
+            1 => return .more,
+            2 => return switch (seq[1]) {
+                '[' => .more,
+                'O' => if (select) .more else .none,
+                else => .none,
+            },
+            3 => {
+                if (seq[1] == '[' and (seq[2] == '5' or seq[2] == '6')) return .more;
+                if (!select) return .none;
+                return switch (seq[2]) {
+                    'A' => .select_up,
+                    'B' => .select_down,
+                    else => .none,
+                };
+            },
+            else => {
+                if (seq[1] == '[' and seq[3] == '~') {
+                    if (seq[2] == '5') return .page_up;
+                    if (seq[2] == '6') return .page_down;
+                }
+                return .none;
+            },
+        }
     }
 
     fn columnsFn(ctx: *anyopaque) usize {
@@ -272,6 +461,7 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
         .gpa = gpa,
         .color = colorEnabled(options.environ),
     };
+    defer pane.deinit();
     var reader: lr.LineReader = .{ .rich = .{
         .editor = .init(gpa),
         .terminal = pane.terminal(),
@@ -283,6 +473,9 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     reader.setIncomplete(.{ .ctx = &incomplete_ctx, .func = IncompleteCheck.isIncomplete });
     var complete_ctx: CompleteQuery = .{ .session = &session };
     reader.setComplete(.{ .ctx = &complete_ctx, .func = CompleteQuery.names });
+    // 束縛名の欄は、Tab 補完と同じ問い合わせで一覧を作り、入力欄の語を読んで絞り込む。
+    pane.query = .{ .ctx = &complete_ctx, .func = CompleteQuery.names };
+    pane.editor = &reader.rich.editor;
     reader.setContinuationPrompt(continuation_prompt);
 
     while (true) {
@@ -600,6 +793,203 @@ test "an editor that reads PageUp between keystrokes keeps its line and draws th
     // `PageUp` は文字として入らず、その前後の入力がつながる。
     try testing.expectEqualStrings("abc", r.line);
     try testing.expectEqual(@as(usize, 19), pane.scroll);
+}
+
+/// The names the tests choose from, in the order `boundNames` gives them.
+const test_names = [_][]const u8{ "cadr", "call/cc", "car", "cdr" };
+
+const NameSet = struct {
+    fn query(self: *NameSet) lr.Complete {
+        return .{ .ctx = self, .func = answer };
+    }
+
+    fn answer(_: *anyopaque, alloc: Allocator, prefix: []const u8) Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer out.deinit(alloc);
+        for (test_names) |n| if (std.mem.startsWith(u8, n, prefix)) try out.append(alloc, n);
+        return out.toOwnedSlice(alloc);
+    }
+};
+
+/// Reads one line through a pane with the names pane, from the keys in `bytes`, on a screen `cols` wide.
+/// Returns the line and what was written to the screen; the caller frees both.
+fn readWithNames(bytes: []const u8, cols: usize, out: *std.Io.Writer.Allocating) ![]u8 {
+    var script: lr.Script = .{ .bytes = bytes, .height = 24, .cols = cols };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var set: NameSet = .{};
+    var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    defer pane.deinit();
+    pane.query = set.query();
+    pane.editor = &editor;
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    const r = try editor.read(term, &out.writer, prompt);
+    return testing.allocator.dupe(u8, r.line);
+}
+
+test "the names pane narrows to the word before the cursor as it is typed, without moving the editor's cursor" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const line = try readWithNames("(ca\r", 80, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(ca", line);
+    const text = out.written();
+    // 80 桁の画面: 区切りは 54 桁目。読み始めは全部の名前(4件)、`(ca` を打つと `ca` で始まる 3 件。
+    try testing.expect(std.mem.indexOf(u8, text, "\x1b[1;54H:  names: * (4)") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\x1b[1;54H:  names: ca* (3)") != null);
+    // 欄だけを描き直すときは、カーソルを保存して、戻す。
+    try testing.expect(std.mem.indexOf(u8, text, "\x1b7\x1b[1;54H:  names: ca* (3)") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\x1b8") != null);
+}
+
+test "Ctrl-O enters the selection mode, the arrows move, and Enter inserts the rest of the name" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // `ca` の候補は cadr、call/cc、car。2つ下の car を選ぶ。入れたあと、`\r` で行を確定する。
+    const line = try readWithNames("(ca\x0f\x1b[B\x1b[B\r\r", 80, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(car", line);
+    const text = out.written();
+    try testing.expect(std.mem.indexOf(u8, text, "\x1b[1;54H:> names: ca* (3)") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\x1b[4;54H:> car") != null);
+}
+
+test "Ctrl-N and Ctrl-P and the application-mode arrows move the selection too" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // 下、下、上(Ctrl-P)、下(SS3)、上(SS3)、で 2 つ目の call/cc。Tab で入れる。
+    const line = try readWithNames("(ca\x0f\x0e\x0e\x10\x1bOB\x1bOA\t\r", 80, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(call/cc", line);
+}
+
+test "the selection stops at both ends of the list" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const last = try readWithNames("(c\x0f\x0e\x0e\x0e\x0e\x0e\x0e\r\r", 80, &out);
+    defer testing.allocator.free(last);
+    try testing.expectEqualStrings("(cdr", last);
+    var out2: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out2.deinit();
+    const first = try readWithNames("(c\x0f\x10\x10\r\r", 80, &out2);
+    defer testing.allocator.free(first);
+    try testing.expectEqualStrings("(cadr", first);
+}
+
+test "Ctrl-O and Ctrl-G leave the selection mode without inserting, and then Enter ends the line" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const a = try readWithNames("(ca\x0f\x0e\x0f\r", 80, &out);
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings("(ca", a);
+    var out2: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out2.deinit();
+    const b = try readWithNames("(ca\x0f\x0e\x07\r", 80, &out2);
+    defer testing.allocator.free(b);
+    try testing.expectEqualStrings("(ca", b);
+}
+
+test "typing in the selection mode goes to the editor and narrows the list; the selection starts again" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // `c` の 4 件から 2 つ下に動かし、`a` `r` を打つ。`car` だけが残り、選択は先頭に戻る。
+    const line = try readWithNames("(c\x0f\x0e\x0ear\r\r", 80, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(car", line);
+    // 打ち終えた語と同じ名前を選んでも、足す文字は無く、行は変わらない。
+    var out2: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out2.deinit();
+    const same = try readWithNames("(car\x0f\r\r", 80, &out2);
+    defer testing.allocator.free(same);
+    try testing.expectEqualStrings("(car", same);
+}
+
+test "a name is inserted at the cursor, after the word typed before it, and the text after the cursor stays" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // `(ca 1)` の `ca` の直後にカーソルを置く(Left を 3 回)。
+    const line = try readWithNames("(ca 1)\x1b[D\x1b[D\x1b[D\x0f\r\r", 80, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(cadr 1)", line);
+}
+
+test "a name that is inserted is one undo step" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const line = try readWithNames("(call/c\x0f\r\x1f\r", 80, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(call/c", line);
+}
+
+test "on a screen narrower than the names pane needs, there is no pane, and Ctrl-O does nothing" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const line = try readWithNames("(ca\x0f\r", 59, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(ca", line);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "names:") == null);
+}
+
+test "the keys the pane takes are left to the editor while the selection mode is off" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // 選択モードの外の Enter は行を確定し、矢印は編集に使われる(Left、右の入力)。
+    const line = try readWithNames("(ca\x1b[Dx\x0e\r", 80, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(cxa", line);
+}
+
+test "PageUp still scrolls the history in the selection mode, and an ESC sequence the pane does not take reaches the editor" {
+    var script: lr.Script = .{ .bytes = "\x0f\x1b[5~\x1b[1;5Cx\x1bbz", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try longHistory(&hist);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var set: NameSet = .{};
+    var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    defer pane.deinit();
+    pane.query = set.query();
+    pane.editor = &editor;
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expect(pane.selection.focused);
+    try testing.expectEqual(@as(usize, 19), pane.scroll);
+    for ("\x1b[1;5Cx\x1bbz") |want| try testing.expectEqual(@as(?u8, want), try term.readByte());
+}
+
+test "the names pane takes room from the history: lines wrap at the history's width" {
+    var script: lr.Script = .{ .bytes = "", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try hist.begin("");
+    // 60 個の `x` は、印の 2 桁を足して、履歴の 53 桁で 2 行になる。
+    const x60: [60]u8 = @splat('x');
+    const x51: [51]u8 = @splat('x');
+    const x9: [9]u8 = @splat('x');
+    try hist.add(.output, &(x60 ++ "\n".*));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var set: NameSet = .{};
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    defer pane.deinit();
+    pane.query = set.query();
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    const text = out.written();
+    try testing.expect(std.mem.indexOf(u8, text, "\x1b[19;1H| " ++ x51 ++ "\x1b[K") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\x1b[20;1H" ++ x9 ++ "\x1b[K") != null);
+    // 欄を描いたあとに、カーソルは入力欄の先頭へ戻る。
+    try testing.expect(std.mem.endsWith(u8, text, "\x1b[22;1H"));
 }
 
 test "colorEnabled is off only when NO_COLOR is set to something" {

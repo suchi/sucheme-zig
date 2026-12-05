@@ -70,6 +70,8 @@ fn color(kind: Kind) ?[]const u8 {
 pub const Layout = struct {
     rows: usize,
     cols: usize,
+    /// 履歴の欄の桁数(折り返しの幅)。右に別の欄(`names.fit`)が並ぶとき、`cols` より小さい。
+    history_cols: usize,
     /// 履歴の欄は 1 行目から `output_rows` 行目まで。
     output_rows: usize,
     /// 区切り線の行。画面が小さいときは 0(描かない)。
@@ -85,12 +87,13 @@ pub const Layout = struct {
 pub fn layout(rows: usize, cols: usize) Layout {
     const r = @max(rows, 1);
     if (r < min_rows or cols < min_cols) {
-        return .{ .rows = r, .cols = cols, .output_rows = r - 1, .separator_row = 0, .input_top = r, .input_rows = 1, .small = true };
+        return .{ .rows = r, .cols = cols, .history_cols = cols, .output_rows = r - 1, .separator_row = 0, .input_top = r, .input_rows = 1, .small = true };
     }
     const separator = r - input_height;
     return .{
         .rows = r,
         .cols = cols,
+        .history_cols = cols,
         .output_rows = separator - 1,
         .separator_row = separator,
         .input_top = separator + 1,
@@ -260,7 +263,7 @@ pub fn draw(w: *std.Io.Writer, gpa: Allocator, lay: Layout, h: *const History, v
     try w.writeAll("\x1b[r");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const shown: Window = if (lay.small) .{ .rows = &.{}, .scroll = 0 } else try window(arena.allocator(), h, lay.cols, lay.output_rows, view.scroll);
+    const shown: Window = if (lay.small) .{ .rows = &.{}, .scroll = 0 } else try window(arena.allocator(), h, lay.history_cols, lay.output_rows, view.scroll);
     const blank = lay.output_rows - shown.rows.len;
     var row: usize = 1;
     while (row <= lay.output_rows) : (row += 1) {
