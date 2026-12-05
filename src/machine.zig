@@ -73,6 +73,8 @@ pub const Machine = struct {
     regs: Registers = .{ .control = null },
     /// Whether `begin` has started a run that `step` has not ended yet.
     active: bool = false,
+    /// The lexical frame of the current step, held while nested library work runs.
+    current_env: ?*Frame = null,
 
     /// What `step` reports when it gives control back.
     pub const Outcome = union(enum) {
@@ -230,6 +232,7 @@ pub const Machine = struct {
     /// 無く、すぐに `error.Raised` を返す。
     fn handOver(self: *Machine, regs: *Registers) Error!void {
         const ctx = self.ctx;
+        self.current_env = regs.env;
         while (true) {
             const raised = ctx.raised.?;
             ctx.raised = null;
@@ -319,6 +322,7 @@ pub const Machine = struct {
             budget.* -= start - left;
         }
         while (true) {
+            self.current_env = env;
             if (watch and ctx.interrupt.load(.monotonic)) {
                 ctx.interrupt.store(false, .monotonic);
                 return .interrupted;
@@ -450,8 +454,9 @@ pub const Machine = struct {
                             // `kont` に残っているものである。
                             // 適用が送出したら、この呼び出しの位置を、診断のために残す(ADR-0054)。
                             // 手続きの本体の誤りは、本体の中の呼び出しが、後のステップで残す。
+                            const call_at = call.at;
                             const applied = self.apply(&kont, &dyn, args, received - 1, .limit) catch |e| {
-                                if (e == error.Raised) ctx.noteRaisedCall(call.at);
+                                if (e == error.Raised) ctx.noteRaisedCall(call_at);
                                 return e;
                             };
                             take(applied, &env, &control, &value);
@@ -1284,7 +1289,7 @@ pub const Machine = struct {
     /// 継続と動的点と引数を辿るよう、先に `Context.suspended` に積む。
     fn makeEnvironment(self: *Machine, kont: ?*const Kont, dyn: ?*const DynPoint, args: *const Args, count: usize) Error!Value {
         const ctx = self.ctx;
-        const waiting: context.Context.Suspended = .{ .kont = kont, .dyn = dyn, .args = args, .next = ctx.suspended };
+        const waiting: context.Context.Suspended = .{ .env = self.current_env, .kont = kont, .dyn = dyn, .args = args, .next = ctx.suspended };
         ctx.suspended = &waiting;
         defer ctx.suspended = waiting.next;
         var local = self.localScratch();
