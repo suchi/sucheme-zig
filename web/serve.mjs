@@ -29,10 +29,10 @@ const CONTENT_TYPES = new Map([
 ]);
 
 /**
- * Finds the file a URL path names inside one of the roots, or null.
+ * Finds and opens the file a URL path names inside one of the roots, or null.
  *
  * ルートの外へ出る参照(`..`、エンコードした `..`、NUL)は null にする。ルートは順に探し、
- * 最初に見つかったファイルを返す。
+ * 最初に見つかったファイルを開く。返した記述子は呼び出し側が閉じる。
  */
 function resolveFile(roots, urlPath) {
   let decoded;
@@ -45,15 +45,37 @@ function resolveFile(roots, urlPath) {
   if (decoded.endsWith("/")) decoded += "index.html";
   for (const root of roots) {
     const file = path.resolve(root, "." + decoded);
-    const relative = path.relative(root, file);
-    if (relative === "" || relative.startsWith("..") || path.isAbsolute(relative)) continue;
+    let fd;
     try {
-      if (fs.statSync(file).isFile()) return file;
+      const realRoot = fs.realpathSync(root);
+      const realFile = fs.realpathSync(file);
+      if (!isWithinRoot(root, file) || !isWithinRoot(realRoot, realFile)) continue;
+      const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+      const nonblocking = fs.constants.O_NONBLOCK ?? 0;
+      fd = fs.openSync(realFile, fs.constants.O_RDONLY | noFollow | nonblocking);
+      const opened = fs.fstatSync(fd);
+      const currentPath = fs.realpathSync(file);
+      const current = fs.statSync(file);
+      if (
+        !opened.isFile() ||
+        !isWithinRoot(realRoot, currentPath) ||
+        opened.dev !== current.dev ||
+        opened.ino !== current.ino
+      ) {
+        fs.closeSync(fd);
+        continue;
+      }
+      return { fd, file: realFile };
     } catch {
-      // 次のルートを探す。
+      if (fd !== undefined) fs.closeSync(fd);
     }
   }
   return null;
+}
+
+function isWithinRoot(root, file) {
+  const relative = path.relative(root, file);
+  return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 /** Makes a server over `roots`, a list of directories searched in order. */
@@ -65,19 +87,21 @@ function createServer(roots) {
       return;
     }
     const urlPath = (req.url ?? "/").split(/[?#]/, 1)[0];
-    const file = resolveFile(resolvedRoots, urlPath);
-    if (file === null) {
+    const opened = resolveFile(resolvedRoots, urlPath);
+    if (opened === null) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }).end("not found\n");
       return;
     }
     let body;
     try {
-      body = fs.readFileSync(file);
+      body = fs.readFileSync(opened.fd);
     } catch {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }).end("not found\n");
       return;
+    } finally {
+      fs.closeSync(opened.fd);
     }
-    const type = CONTENT_TYPES.get(path.extname(file).toLowerCase()) ?? "application/octet-stream";
+    const type = CONTENT_TYPES.get(path.extname(opened.file).toLowerCase()) ?? "application/octet-stream";
     res.writeHead(200, {
       "Content-Type": type,
       "Content-Length": body.length,
@@ -129,11 +153,19 @@ async function selfTest() {
   fs.mkdirSync(wasmDir);
   fs.writeFileSync(path.join(webDir, "index.html"), "<!doctype html><title>t</title>");
   fs.writeFileSync(path.join(webDir, "style.css"), "body {}");
-  fs.writeFileSync(path.join(webDir, "app.js"), "export {};");
   fs.writeFileSync(path.join(webDir, "worker.mjs"), "export {};");
   fs.writeFileSync(path.join(wasmDir, "sucheme.wasm"), Buffer.from([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]));
+  const appPath = path.join(webDir, "app.js");
+  fs.writeFileSync(appPath, "export {};");
   // ルートの外にあるファイルは、どの綴りでも取れない。
   fs.writeFileSync(path.join(dir, "secret.txt"), "secret");
+  let canCreateSymlink = true;
+  try {
+    fs.symlinkSync(path.join(dir, "secret.txt"), path.join(webDir, "leak.txt"));
+  } catch (e) {
+    if (e.code === "EPERM" || e.code === "EACCES" || e.code === "ENOSYS") canCreateSymlink = false;
+    else throw e;
+  }
 
   const server = createServer([webDir, wasmDir]);
   const port = await listen(server, 0);
@@ -156,6 +188,20 @@ async function selfTest() {
     // 両方にあるときは、サーバが返すのと同じ先頭のルートのものを選ぶ。
     check("wasm in both roots", findWasm([flatDir, wasmDir]), path.join(flatDir, "sucheme.wasm"));
 
+    const opened = resolveFile([webDir], "/app.js");
+    assert(opened !== null);
+    const movedAppPath = path.join(webDir, "app-original.js");
+    try {
+      fs.renameSync(appPath, movedAppPath);
+      if (canCreateSymlink) fs.symlinkSync(path.join(dir, "secret.txt"), appPath);
+      else fs.writeFileSync(appPath, "replacement");
+      check("an opened file is read from its descriptor after its path changes", fs.readFileSync(opened.fd).toString(), "export {};");
+    } finally {
+      fs.closeSync(opened.fd);
+      if (fs.existsSync(appPath)) fs.unlinkSync(appPath);
+      if (fs.existsSync(movedAppPath)) fs.renameSync(movedAppPath, appPath);
+    }
+
     const get = async (p) => {
       const r = await rawGet(port, p);
       return [r.status, r.type];
@@ -174,6 +220,7 @@ async function selfTest() {
     check("/%2e%2e/secret.txt", (await get("/%2e%2e/secret.txt"))[0], 404);
     check("/..%2fsecret.txt", (await get("/..%2fsecret.txt"))[0], 404);
     check("/wasm/../../secret.txt", (await get("/wasm/../../secret.txt"))[0], 404);
+    if (canCreateSymlink) check("symlink to a file outside the roots", (await get("/leak.txt"))[0], 404);
     check("NUL byte", (await get("/index.html%00"))[0], 404);
     check("bad escape", (await get("/%zz"))[0], 404);
     check("query string is ignored", (await get("/index.html?v=1"))[0], 200);

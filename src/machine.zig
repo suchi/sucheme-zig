@@ -1243,7 +1243,11 @@ pub const Machine = struct {
             const cell = try ctx.create(value_mod.Pair, .{ .car = data[i], .cdr = rest });
             rest = .{ .pair = cell };
         }
-        return self.nextLoaded(kont, data[0], rest, where, name);
+        const loaded_name = if (rest.kind() == .empty_list)
+            name
+        else
+            value_mod.Value.fromString(ctx.heap.createString(text) catch |e| return ctx.heapFailure(e));
+        return self.nextLoaded(kont, data[0], rest, where, loaded_name);
     }
 
     /// Gives the node of `form`, a form of the file `name` that `load` reads,
@@ -1704,6 +1708,18 @@ const Fixture = struct {
         try std.testing.expectEqualStrings(message, self.ctx.diagnostic());
     }
 };
+
+test "load keeps the original file name after a loaded form mutates it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var tree: resolve.Tree = undefined;
+    try tree.init(std.testing.allocator);
+    defer tree.deinit(std.testing.allocator);
+    f.ctx.files = .{ .io = std.testing.io, .roots = &tree.roots };
+    try tree.write("load.scm", "(string-set! filename 0 #\\/) (define loaded 42)");
+    try f.expectInt(42, "(define filename (string-copy \"load.scm\")) (load filename) loaded");
+}
 
 test "a constant is its own value, and a primitive is applied to its operands" {
     var f: Fixture = undefined;
