@@ -972,6 +972,26 @@ test "PageUp still scrolls the history in the selection mode, and an ESC sequenc
     for ("\x1b[1;5Cx\x1bbz") |want| try testing.expectEqual(@as(?u8, want), try term.readByte());
 }
 
+test "outside the selection mode the up and down arrows, in both forms, reach the editor" {
+    var script: lr.Script = .{ .bytes = "\x1b[A\x1b[B\x1bOA\x1bOB", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var set: NameSet = .{};
+    var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    defer pane.deinit();
+    pane.query = set.query();
+    pane.editor = &editor;
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    for ("\x1b[A\x1b[B\x1bOA\x1bOB") |want| try testing.expectEqual(@as(?u8, want), try term.readByte());
+    try testing.expect(!pane.selection.focused);
+}
+
 test "the names pane takes room from the history: lines wrap at the history's width" {
     var script: lr.Script = .{ .bytes = "", .height = 24, .cols = 80 };
     var hist: history.History = .init(testing.allocator);
