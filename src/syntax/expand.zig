@@ -457,8 +457,13 @@ const Expander = struct {
     /// 読めるが形式ではないので、ここで失敗する。
     fn itemsOf(self: *Expander, form: Value) Error![]const Value {
         var items: std.ArrayList(Value) = .empty;
+        var visited: std.AutoHashMapUnmanaged(usize, void) = .empty;
         var rest = form;
-        while (rest.asPair()) |p| : (rest = p.cdr) try items.append(self.scratch, p.car);
+        while (rest.asPair()) |p| : (rest = p.cdr) {
+            if ((try visited.getOrPut(self.scratch, @intFromPtr(p))).found_existing)
+                return self.ctx.raise("circular reference outside a literal", .{});
+            try items.append(self.scratch, p.car);
+        }
         if (rest.kind() != .empty_list)
             return self.ctx.raise("bad syntax: a form must be a proper list", .{});
         return items.items;
@@ -1435,6 +1440,16 @@ test "quote gives its datum unexpanded" {
     try f.expectExpands("'(a (b 2) ())", "(const (a (b 2) ()))");
     // quote の中の形式はデータなので、呼び出しとして読まれない。
     try f.expectExpands("'(if 1)", "(const (if 1))");
+}
+
+test "a circular datum is rejected when quote is shadowed" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.expectFails(
+        "(lambda (quote) (quote #0=(1 . #0#)))",
+        "circular reference outside a literal",
+    );
 }
 
 test "a call has the operator first and the operands in order" {
