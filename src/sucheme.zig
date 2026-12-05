@@ -180,7 +180,10 @@ pub const Interpreter = struct {
         needs_input,
     };
 
-    const ErrorAt = struct { file: []const u8, location: positions_mod.Location };
+    /// `current` says that the place is in the input of the evaluation itself (the nameless file of this
+    /// evaluation), and not in an earlier one: a call that was expanded by an earlier input has the place of
+    /// that input.
+    const ErrorAt = struct { file: []const u8, location: positions_mod.Location, current: bool };
     const InputAt = struct { location: positions_mod.Location, body: usize };
 
     pub fn init(self: *Interpreter, gpa: std.mem.Allocator) error{OutOfMemory}!void {
@@ -334,6 +337,8 @@ pub const Interpreter = struct {
         self.diagnostic_text = "";
         self.error_at = null;
         self.diagnostic_input = null;
+        // 名前のない入力の位置は、評価ごとに別の番号になる(`positions.Names.nextInput`)。
+        self.ctx.source_names.nextInput();
         // Why: 文字列・文字・シンボル名は妥当な UTF-8 であり(ADR-0008)、プログラムの
         // バイト列が入ってくるのはここ1か所だけである。検査は標準ライブラリのものを
         // 使い、不正になりうる形を並べたりしない(docs/design/platform-and-web.md)。
@@ -511,7 +516,8 @@ pub const Interpreter = struct {
                 else
                     w.writer.print("{s}:{d}:{d}: ", .{ at.file, at.location.line, at.location.column });
                 printed catch |failed| break :blk failed;
-                if (at.file.len == 0) input = .{ .location = at.location, .body = w.written().len };
+                // 前の入力が展開した呼び出しの位置は、今の入力の位置ではない。本文に前置きを残す。
+                if (at.file.len == 0 and at.current) input = .{ .location = at.location, .body = w.written().len };
             }
             break :blk describeRaised(&w.writer, &self.ctx.heap, v);
         } else w.writer.writeAll(describe(e));
@@ -587,7 +593,8 @@ pub const Interpreter = struct {
         if (self.callSpotAt()) |at| {
             self.error_at = at;
         } else if (self.ctx.raisedPosition()) |p| {
-            self.error_at = .{ .file = table.fileName(p.file), .location = p.location };
+            // 展開の誤りの位置は、この評価の入力の表から引いたものである。
+            self.error_at = .{ .file = table.fileName(p.file), .location = p.location, .current = true };
         }
         return e;
     }
@@ -596,7 +603,11 @@ pub const Interpreter = struct {
     /// 名前はコンテキストの表にあり、インタプリタが解放されるまで有効である。
     fn callSpotAt(self: *const Interpreter) ?ErrorAt {
         const spot = self.ctx.raisedCallSpot() orelse return null;
-        return .{ .file = self.ctx.source_names.nameOf(spot.file), .location = .{ .line = spot.line, .column = spot.column } };
+        return .{
+            .file = self.ctx.source_names.nameOf(spot.file),
+            .location = .{ .line = spot.line, .column = spot.column },
+            .current = self.ctx.source_names.isCurrentInput(spot.file),
+        };
     }
 
     /// Writes `v`, a result of a form, and a newline, unless it is the

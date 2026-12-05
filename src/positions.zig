@@ -82,11 +82,39 @@ pub const Table = struct {
 /// 入力より長く生きるので、節点の `Spot` は、こちらの番号を使う。同じ名前は1つにまとめる。
 pub const Names = struct {
     items: std.ArrayList([]u8) = .empty,
+    /// The number of the nameless file (the name is empty) of the input being evaluated, or null when
+    /// no spot of this input has asked for it yet.
+    /// Why: REPL の入力は、どれも名前のないファイルで、同じ名前では、位置がどの入力のものか分からない。
+    /// 関数を定義した入力の位置が、あとの入力の誤りに付いても、今の入力の行と桁とは区別できない。
+    /// 入力ごとに別の番号を割り当て(`nextInput`)、名前は空のままにする(診断の文面は変わらない)。
+    current_input: ?u16 = null,
+
+    /// Starts a new input: the next spot of a nameless file gets a number of its own, and the spots
+    /// of the inputs before it stay with theirs.
+    pub fn nextInput(self: *Names) void {
+        self.current_input = null;
+    }
+
+    /// Whether `file` is the nameless file of the input being evaluated.
+    pub fn isCurrentInput(self: *const Names, file: u16) bool {
+        return self.current_input == file;
+    }
 
     /// The number of the file named `name`, for `Spot.file`, or null when there are too many
     /// files for a number (the spots of a file that does not fit are none).
     /// 名前は写して持つ。確保は、上限に数える割り当て器(`Context.resident`)で行う。
+    /// 名前が空のファイルは、入力ごとに1つの番号である(`nextInput`)。名前のあるファイルは、
+    /// 同じ名前を1つにまとめる。
     pub fn intern(self: *Names, alloc: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?u16 {
+        if (name.len == 0) {
+            if (self.current_input) |known| return known;
+            const number = std.math.cast(u16, self.items.items.len) orelse return null;
+            const copy = try alloc.dupe(u8, name);
+            errdefer alloc.free(copy);
+            try self.items.append(alloc, copy);
+            self.current_input = number;
+            return number;
+        }
         for (self.items.items, 0..) |known, i| {
             if (std.mem.eql(u8, known, name)) return @intCast(i);
         }
@@ -210,6 +238,53 @@ test "names gives one number to each name, from 0, and keeps the names" {
     try std.testing.expectEqualStrings("b.scm", names.nameOf(b));
     try std.testing.expectEqualStrings("", names.nameOf(empty));
     try std.testing.expectEqual(3, names.items.items.len);
+}
+
+test "the nameless file gets a number for each input, which nextInput starts, and names of files keep theirs" {
+    var names: Names = .{};
+    defer names.deinit(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    const lib = (try names.intern(alloc, "lib.scm")).?;
+    // 同じ入力の中では、名前のないファイルは1つの番号である。
+    const first = (try names.intern(alloc, "")).?;
+    try std.testing.expectEqual(first, (try names.intern(alloc, "")).?);
+    try std.testing.expect(names.isCurrentInput(first));
+    try std.testing.expect(!names.isCurrentInput(lib));
+    // 次の入力は、別の番号になる。前の入力の番号は、今の入力のものではない。名前は、どちらも空である。
+    names.nextInput();
+    try std.testing.expect(!names.isCurrentInput(first));
+    const second = (try names.intern(alloc, "")).?;
+    try std.testing.expect(second != first);
+    try std.testing.expect(names.isCurrentInput(second));
+    try std.testing.expect(!names.isCurrentInput(first));
+    try std.testing.expectEqualStrings("", names.nameOf(first));
+    try std.testing.expectEqualStrings("", names.nameOf(second));
+    // 名前のあるファイルは、入力が変わっても、同じ番号である。
+    try std.testing.expectEqual(lib, (try names.intern(alloc, "lib.scm")).?);
+    names.nextInput();
+    try std.testing.expectEqual(lib, (try names.intern(alloc, "lib.scm")).?);
+    // 番号を頼まれない入力には、今の入力の番号が無い。
+    try std.testing.expect(!names.isCurrentInput(second));
+    try std.testing.expect(!names.isCurrentInput(lib));
+    try std.testing.expectEqual(3, names.items.items.len);
+}
+
+test "a full table gives no number to the nameless file of a new input, and the input before it keeps its own" {
+    var names: Names = .{};
+    defer names.deinit(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    // Why: 表を直接満たす(`intern` の線形の探索で 65536 回呼ぶと、2 乗の時間になる)。
+    try names.items.ensureTotalCapacity(alloc, std.math.maxInt(u16) + 1);
+    while (names.items.items.len < std.math.maxInt(u16)) names.items.appendAssumeCapacity(try alloc.dupe(u8, "x"));
+    // 最後の1つの番号は、入力のものになる。
+    const last = (try names.intern(alloc, "")).?;
+    try std.testing.expectEqual(std.math.maxInt(u16), last);
+    try std.testing.expectEqual(last, (try names.intern(alloc, "")).?);
+    // 次の入力は、番号が無い(位置は付かない)。今の入力の番号も、無い。
+    names.nextInput();
+    try std.testing.expectEqual(@as(?u16, null), try names.intern(alloc, ""));
+    try std.testing.expect(!names.isCurrentInput(last));
+    try std.testing.expectEqual(std.math.maxInt(u16) + 1, names.items.items.len);
 }
 
 test "names refuses a number for the 65537th name" {

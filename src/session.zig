@@ -463,6 +463,30 @@ test "an error in the input gives its place as a value, and the message without 
     try std.testing.expectEqualStrings("", session.diagnosticMessage());
 }
 
+test "a runtime error in a call that an earlier input expanded has no place in this input, and keeps its place in the message" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(.finished, try session.eval("(define (f x)\n  (+ 1 (car x)))", &out.writer));
+    // `(car x)` の位置(2 行目の 8 桁目)は、定義した入力のものである。今の入力は 1 行で、位置を持たない。
+    try std.testing.expectEqual(.failed, try session.eval("(f 5)", &out.writer));
+    try std.testing.expectEqualStrings("2:8: wrong type of argument to car 5", session.diagnostic());
+    try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
+    try std.testing.expectEqualStrings(session.diagnostic(), session.diagnosticMessage());
+    // 今の入力の呼び出しは、今の入力の位置を持つ。前の入力の定義があっても、同じである。
+    try std.testing.expectEqual(.failed, try session.eval("(car 7)", &out.writer));
+    try std.testing.expectEqual(positions.Location{ .line = 1, .column = 1 }, session.diagnosticAt().?);
+    // 同じ入力で定義して呼べば、位置は今の入力のものである。
+    try std.testing.expectEqual(.failed, try session.eval("(define (g x)\n  (+ 1 (car x)))\n(g 5)", &out.writer));
+    try std.testing.expectEqual(positions.Location{ .line = 2, .column = 8 }, session.diagnosticAt().?);
+    // その定義を、次の入力で呼ぶと、また前の入力の位置である。
+    try std.testing.expectEqual(.failed, try session.eval("(g 6)", &out.writer));
+    try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
+    try std.testing.expectEqualStrings("2:8: wrong type of argument to car 6", session.diagnostic());
+}
+
 test "an error whose place is in a named file keeps the place in its message and gives no place in the input" {
     var session: Session = undefined;
     try session.init(std.testing.allocator, .{});
