@@ -148,12 +148,24 @@ pub const PaneTerminal = struct {
     /// Redraws the names pane when the word it is narrowed by has changed since it was drawn.
     fn refreshNames(self: *PaneTerminal) void {
         if (self.query == null) return;
+        // 選択モードの間に逆引きの検索が始まったら、モードを出る。検索の間のキーは、行編集のものである。
+        // 検索が終わっても、モードは戻らない(Ctrl-O で入り直す)。
+        if (self.selection.focused and self.searching()) {
+            self.selection.focused = false;
+            self.repaintNames();
+        }
         const word = self.typedWord();
         if (std.mem.eql(u8, word, self.prefix.items)) return;
         self.prefix.clearRetainingCapacity();
         self.prefix.appendSlice(self.gpa, word) catch return;
         self.selection.selected = 0;
         self.repaintNames();
+    }
+
+    /// Whether the editor is in a reverse search, whose keys are the editor's.
+    fn searching(self: *const PaneTerminal) bool {
+        const e = self.editor orelse return false;
+        return e.search != null;
     }
 
     /// Whether the names pane is on the screen at its size now.
@@ -335,7 +347,7 @@ pub const PaneTerminal = struct {
 
     /// Matches the bytes read after `ESC` against the keys this layer takes. `more` is the start of one of them.
     fn classify(self: *const PaneTerminal, seq: []const u8) SeqKey {
-        const select = self.selection.focused and self.namesShown();
+        const select = self.selection.focused and self.namesShown() and !self.searching();
         switch (seq.len) {
             1 => return .more,
             2 => return switch (seq[1]) {
@@ -953,6 +965,64 @@ test "during a reverse search Ctrl-O is left to the editor, and the selection mo
     defer testing.allocator.free(line);
     try testing.expectEqualStrings("(ca", line);
     try testing.expect(std.mem.indexOf(u8, out.written(), "> names:") == null);
+}
+
+test "a reverse search that starts in the selection mode ends the mode, and its keys are the editor's" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // 検索の Enter は、検索を確定する(欄に取られて、検索が残ることは無い)。そのあと、Enter で行を確定する。
+    const line = try readWithNames("(ca\x0f\x12\r\r", 80, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(ca", line);
+    // 検索の間の矢印は、選択を動かさない(動かすと、欄の見出しの `> ` が描き直される)。
+    var out2: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out2.deinit();
+    const arrows = try readWithNames("(ca\x0f\x12\x1b[B\r\r", 80, &out2);
+    defer testing.allocator.free(arrows);
+    try testing.expectEqualStrings("(ca", arrows);
+    try testing.expect(std.mem.indexOf(u8, out2.written(), "\x1b[3;54H:\x1b[7m> ") == null);
+}
+
+test "Enter in the selection mode with no name to choose ends the mode and changes nothing" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const line = try readWithNames("(zz\x0f\r\r", 80, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(zz", line);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "names: zz* (0)") != null);
+}
+
+test "each line starts with the selection mode off, an empty word and nothing queued" {
+    var script: lr.Script = .{ .bytes = "(ca\x0f\x03(ca\r", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var set: NameSet = .{};
+    var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    defer pane.deinit();
+    pane.query = set.query();
+    pane.editor = &editor;
+    const term = pane.terminal();
+    // 1行目: 選択モードのまま、Ctrl-C で捨てる。
+    try term.begin();
+    const first = try editor.read(term, &out.writer, prompt);
+    term.finish();
+    try testing.expect(first == .interrupted);
+    try testing.expect(pane.selection.focused);
+    // 前の行の名前が渡されないまま残っている場合も、2行目に混ざらない。
+    try pane.queueInject("xyz");
+    const mark = out.written().len;
+    try term.begin();
+    defer term.finish();
+    try testing.expect(!pane.selection.focused);
+    // 2行目の最初の描画は、語が空の欄である。
+    try testing.expect(std.mem.indexOf(u8, out.written()[mark..], "names: * (4)") != null);
+    const second = try editor.read(term, &out.writer, prompt);
+    // 選択モードが残っていれば、Enter が欄に取られて、行は確定しない。
+    try testing.expectEqualStrings("(ca", second.line);
 }
 
 test "the keys the pane takes are left to the editor while the selection mode is off" {
