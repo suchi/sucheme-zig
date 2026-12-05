@@ -900,6 +900,12 @@ test "typing in the selection mode goes to the editor and narrows the list; the 
     const line = try readWithNames("(c\x0f\x0e\x0ear\r\r", 80, &out);
     defer testing.allocator.free(line);
     try testing.expectEqualStrings("(car", line);
+    // 語が変わると、選択は先頭に戻る(戻らなければ、`ca` の 3 件の 3 つ目の `car` になる)。
+    var out3: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out3.deinit();
+    const reset = try readWithNames("(c\x0f\x0e\x0ea\r\r", 80, &out3);
+    defer testing.allocator.free(reset);
+    try testing.expectEqualStrings("(cadr", reset);
     // 打ち終えた語と同じ名前を選んでも、足す文字は無く、行は変わらない。
     var out2: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out2.deinit();
