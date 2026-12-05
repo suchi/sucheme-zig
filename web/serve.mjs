@@ -45,11 +45,14 @@ function resolveFile(roots, urlPath) {
   if (decoded.endsWith("/")) decoded += "index.html";
   for (const root of roots) {
     const file = path.resolve(root, "." + decoded);
+    const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+    if (!file.startsWith(rootPrefix)) continue;
     let fd;
     try {
       const realRoot = fs.realpathSync(root);
+      const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
       const realFile = fs.realpathSync(file);
-      if (!isWithinRoot(root, file) || !isWithinRoot(realRoot, realFile)) continue;
+      if (!realFile.startsWith(realRootPrefix)) continue;
       const noFollow = fs.constants.O_NOFOLLOW ?? 0;
       const nonblocking = fs.constants.O_NONBLOCK ?? 0;
       fd = fs.openSync(realFile, fs.constants.O_RDONLY | noFollow | nonblocking);
@@ -58,7 +61,7 @@ function resolveFile(roots, urlPath) {
       const current = fs.statSync(file);
       if (
         !opened.isFile() ||
-        !isWithinRoot(realRoot, currentPath) ||
+        !currentPath.startsWith(realRootPrefix) ||
         opened.dev !== current.dev ||
         opened.ino !== current.ino
       ) {
@@ -71,11 +74,6 @@ function resolveFile(roots, urlPath) {
     }
   }
   return null;
-}
-
-function isWithinRoot(root, file) {
-  const relative = path.relative(root, file);
-  return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 /** Makes a server over `roots`, a list of directories searched in order. */
