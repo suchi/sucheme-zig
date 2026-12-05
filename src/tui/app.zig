@@ -865,6 +865,12 @@ test "Ctrl-N and Ctrl-P and the application-mode arrows move the selection too" 
     const line = try readWithNames("(ca\x0f\x0e\x0e\x10\x1bOB\x1bOA\t\r", 80, &out);
     defer testing.allocator.free(line);
     try testing.expectEqualStrings("(call/cc", line);
+    // Ctrl-J(0x0A)も、Enter と同じに入れる。
+    var out2: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out2.deinit();
+    const lf = try readWithNames("(ca\x0f\n\r", 80, &out2);
+    defer testing.allocator.free(lf);
+    try testing.expectEqualStrings("(cadr", lf);
 }
 
 test "the selection stops at both ends of the list" {
@@ -938,6 +944,15 @@ test "on a screen narrower than the names pane needs, there is no pane, and Ctrl
     defer testing.allocator.free(line);
     try testing.expectEqualStrings("(ca", line);
     try testing.expect(std.mem.indexOf(u8, out.written(), "names:") == null);
+}
+
+test "during a reverse search Ctrl-O is left to the editor, and the selection mode is not entered" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const line = try readWithNames("(ca\x12\x0f\r", 80, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(ca", line);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "> names:") == null);
 }
 
 test "the keys the pane takes are left to the editor while the selection mode is off" {
