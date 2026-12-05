@@ -24,6 +24,7 @@ const screen = @import("screen.zig");
 const names = @import("names.zig");
 const history = @import("history.zig");
 const recorder = @import("recorder.zig");
+const caret = @import("caret.zig");
 
 const Session = sucheme.Session;
 const Allocator = std.mem.Allocator;
@@ -576,7 +577,7 @@ fn evalAndShow(gpa: Allocator, session: *Session, hist: *history.History, rec: *
     }) {
         .finished => {},
         .exited => |code| return exitStatus(code),
-        .failed => try addError(gpa, hist, "{s}", .{session.diagnostic()}),
+        .failed => try addFailure(gpa, hist, session),
         .interrupted => try hist.add(.note, "interrupted\n"),
     }
     return null;
@@ -585,6 +586,17 @@ fn evalAndShow(gpa: Allocator, session: *Session, hist: *history.History, rec: *
 /// Adds an error message, as an error line, to the newest entry.
 fn addError(gpa: Allocator, hist: *history.History, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
     const text = try std.fmt.allocPrint(gpa, fmt ++ "\n", args);
+    defer gpa.free(text);
+    try hist.add(.err, text);
+}
+
+/// Adds the description of the error `session` ended with, as an error line. When the place of the error in the
+/// input is known, the line of the input and a mark under the column follow the message (`caret.describe`).
+/// 入力は、履歴の最新の組が持つ(評価した文字列と同じ)。位置が分からない誤りは、説明だけである。
+fn addFailure(gpa: Allocator, hist: *history.History, session: *const Session) Allocator.Error!void {
+    const at = session.diagnosticAt() orelse return addError(gpa, hist, "{s}", .{session.diagnostic()});
+    const input = if (hist.last()) |entry| entry.input else "";
+    const text = try caret.describe(gpa, input, at, session.diagnosticMessage());
     defer gpa.free(text);
     try hist.add(.err, text);
 }
@@ -1184,6 +1196,21 @@ test "an error is an error part after the input, and the session goes on" {
     try testing.expect(entry.parts.items[0].text.len > 1);
     try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 1 1)"));
     try rig.expectLast("(+ 1 1)\n", &.{.{ .value, "2\n" }});
+}
+
+test "an error whose place is in the input shows the line of the input and a mark; any other error is its description alone" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 1 (car 5))"));
+    try rig.expectLast("(+ 1 (car 5))\n", &.{.{ .err, "wrong type of argument to car 5\n  1 | (+ 1 (car 5))\n           ^\n" }});
+    // 位置の無い誤りは、説明だけである。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(foo)"));
+    try rig.expectLast("(foo)\n", &.{.{ .err, "unbound variable: foo\n" }});
+    // 前の入力が展開した呼び出しの誤りは、今の入力に印を付けず、説明の前置きの位置を残す。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(define (f x) (car x))"));
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(f 5)"));
+    try rig.expectLast("(f 5)\n", &.{.{ .err, "1:15: wrong type of argument to car 5\n" }});
 }
 
 test "the program's output, the values and the standard error keep the order they were written in" {

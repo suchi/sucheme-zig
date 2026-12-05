@@ -10,6 +10,7 @@ pub const history = @import("history.zig");
 pub const recorder = @import("recorder.zig");
 pub const screen = @import("screen.zig");
 pub const names = @import("names.zig");
+pub const caret = @import("caret.zig");
 pub const app = @import("app.zig");
 
 test {
