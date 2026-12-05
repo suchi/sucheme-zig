@@ -3229,7 +3229,7 @@ test "environment keeps a tail caller alive while loading a library" {
     try interp.initWithOptions(std.testing.allocator, .{ .stress = true });
     defer interp.deinit();
     try expectLinePrints(&interp, "(import (scheme eval))", "");
-    try expectLinePrints(&interp, "((lambda (kept) (eval '(display \"hi\") (environment '(scheme base) '(scheme write))) 1))", "hi");
+    try expectLinePrints(&interp, "((lambda (kept) (eval '(display \"hi\") (environment '(scheme base) '(scheme write)))) 1)", "hi");
 }
 
 test "environment does not pile up its work in the scratch arena of the program" {
