@@ -12,6 +12,7 @@
 const std = @import("std");
 const sucheme = @import("sucheme.zig");
 const resolve = @import("resolve.zig");
+const positions = @import("positions.zig");
 
 /// The most bytes of pending input a session holds, newline included.
 ///
@@ -31,6 +32,9 @@ comptime {
     // 0 では、周回が1歩も進まない。
     std.debug.assert(eval_step_budget > 0);
 }
+
+/// A place in the input: a line and a column, both counted from 1, the column in characters.
+pub const Location = positions.Location;
 
 /// What `Session.init` takes besides the allocator.
 pub const Options = struct {
@@ -192,6 +196,22 @@ pub fn eval(self: *Session, source: []const u8, out: *std.Io.Writer) error{Write
 /// The description of the error the last evaluation ended with, valid until the next evaluation.
 pub fn diagnostic(self: *const Session) []const u8 {
     return self.interp.diagnostic();
+}
+
+/// Where in the input of the last evaluation its error was raised, or null when that is not known (an unbound
+/// variable, a syntax error of the reader) or is in a file that has a name.
+///
+/// 行と桁は 1 から数え、桁は文字(コードポイント)で数える。入力は、`eval` に渡した文字列である(`evalPending`
+/// では `pendingText` だった文字列)。`diagnostic` の前置きと同じ位置を、文字列に頼らず値で返す。
+pub fn diagnosticAt(self: *const Session) ?positions.Location {
+    return self.interp.diagnosticInputAt();
+}
+
+/// The description of the error the last evaluation ended with, without the place `diagnosticAt` returns.
+///
+/// `diagnosticAt` が null のときは、`diagnostic` と同じである(ファイルの名前つきの位置は、本文に残る)。
+pub fn diagnosticMessage(self: *const Session) []const u8 {
+    return self.interp.diagnosticMessage();
 }
 
 /// How `evalInSlices` ended, when it did not fail.
@@ -413,6 +433,86 @@ test "eval ends as finished, failed or exited, and a failure leaves the output b
     try std.testing.expectEqual(.failed, try session.eval("(foo)", &out.writer));
     try std.testing.expectEqualStrings("unbound variable: foo", session.diagnostic());
     try std.testing.expectEqual(Outcome{ .exited = 300 }, try session.eval("(import (scheme process-context)) (exit 300)", &out.writer));
+}
+
+test "an error in the input gives its place as a value, and the message without it; one without a place gives the whole description" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    // 3 行目の 6 桁目。全角の文字は 1 桁と数える。
+    try std.testing.expectEqual(.failed, try session.eval("(define (f x)\n  (+ 1\n     (car x)))\n\"\u{3042}\u{3044}\" (f 5)", &out.writer));
+    try std.testing.expectEqual(positions.Location{ .line = 3, .column = 6 }, session.diagnosticAt().?);
+    try std.testing.expectEqualStrings("wrong type of argument to car 5", session.diagnosticMessage());
+    try std.testing.expectEqualStrings("3:6: wrong type of argument to car 5", session.diagnostic());
+    try std.testing.expectEqual(.failed, try session.eval("\"\u{3042}\u{3044}\" (car 7)", &out.writer));
+    try std.testing.expectEqual(positions.Location{ .line = 1, .column = 6 }, session.diagnosticAt().?);
+    // 位置の無い誤り(未束縛の変数、リーダの誤り)は、位置を返さず、本文は説明の全体である。
+    try std.testing.expectEqual(.failed, try session.eval("(foo)", &out.writer));
+    try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
+    try std.testing.expectEqualStrings("unbound variable: foo", session.diagnosticMessage());
+    try std.testing.expectEqual(.failed, try session.eval(")", &out.writer));
+    try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
+    try std.testing.expectEqualStrings("unexpected )", session.diagnosticMessage());
+    // 次の評価の成功で、位置は残らない。
+    try std.testing.expectEqual(.failed, try session.eval("(car 1)", &out.writer));
+    try std.testing.expect(session.diagnosticAt() != null);
+    try std.testing.expectEqual(.finished, try session.eval("1", &out.writer));
+    try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
+    try std.testing.expectEqualStrings("", session.diagnosticMessage());
+}
+
+test "a syntax error found while expanding gives its place in this input, also after an earlier input" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(.finished, try session.eval("(define x 1)", &out.writer));
+    // 展開の誤りの位置は、この評価の入力の表から引くので、前の入力があっても、いまの入力の位置である。
+    try std.testing.expectEqual(.failed, try session.eval("x\n  (if)", &out.writer));
+    try std.testing.expectEqual(positions.Location{ .line = 2, .column = 3 }, session.diagnosticAt().?);
+    try std.testing.expectEqualStrings("bad if: expected (if test consequent) or (if test consequent alternative)", session.diagnosticMessage());
+    try std.testing.expectEqualStrings("2:3: bad if: expected (if test consequent) or (if test consequent alternative)", session.diagnostic());
+}
+
+test "a runtime error in a call that an earlier input expanded has no place in this input, and keeps its place in the message" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(.finished, try session.eval("(define (f x)\n  (+ 1 (car x)))", &out.writer));
+    // `(car x)` の位置(2 行目の 8 桁目)は、定義した入力のものである。今の入力は 1 行で、位置を持たない。
+    try std.testing.expectEqual(.failed, try session.eval("(f 5)", &out.writer));
+    try std.testing.expectEqualStrings("2:8: wrong type of argument to car 5", session.diagnostic());
+    try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
+    try std.testing.expectEqualStrings(session.diagnostic(), session.diagnosticMessage());
+    // 今の入力の呼び出しは、今の入力の位置を持つ。前の入力の定義があっても、同じである。
+    try std.testing.expectEqual(.failed, try session.eval("(car 7)", &out.writer));
+    try std.testing.expectEqual(positions.Location{ .line = 1, .column = 1 }, session.diagnosticAt().?);
+    // 同じ入力で定義して呼べば、位置は今の入力のものである。
+    try std.testing.expectEqual(.failed, try session.eval("(define (g x)\n  (+ 1 (car x)))\n(g 5)", &out.writer));
+    try std.testing.expectEqual(positions.Location{ .line = 2, .column = 8 }, session.diagnosticAt().?);
+    // その定義を、次の入力で呼ぶと、また前の入力の位置である。
+    try std.testing.expectEqual(.failed, try session.eval("(g 6)", &out.writer));
+    try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
+    try std.testing.expectEqualStrings("2:8: wrong type of argument to car 6", session.diagnostic());
+}
+
+test "an error whose place is in a named file keeps the place in its message and gives no place in the input" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    // 名前のあるファイルの位置は、入力の中の位置ではない。`Interpreter.file_name` が名前を置く。
+    session.interp.file_name = "prog.scm";
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(.failed, try session.eval("(car 1)", &out.writer));
+    try std.testing.expectEqualStrings("prog.scm:1:1: wrong type of argument to car 1", session.diagnostic());
+    try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
+    try std.testing.expectEqualStrings(session.diagnostic(), session.diagnosticMessage());
 }
 
 test "the arena of an evaluation is reset for the next one, so its size does not grow with the number of evaluations" {

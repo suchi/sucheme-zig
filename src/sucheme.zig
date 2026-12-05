@@ -118,6 +118,11 @@ pub const Interpreter = struct {
     /// Where in a file the error the last `evalPrint` returned was raised, if
     /// it is known.
     error_at: ?ErrorAt,
+    /// Where in the input itself (a file of no name: a line of the REPL, of WASM, the standard input) the error the
+    /// last evaluation ended with was raised, and where in `diagnostic_text` its message starts after the place.
+    /// 表示の層が、位置を文字列から取り出さずに使うために覚える(スライス 10e)。ファイルの名前がある位置
+    /// (ライブラリのファイルなど)は、入力の中の位置ではないので、覚えない。
+    diagnostic_input: ?InputAt,
     /// Where what the program writes to the console goes, or null for the writer that
     /// `evalPrint` writes the results to.
     /// ファイルの実行は、式の値を捨てるが、プログラムの出力は標準出力に出す(src/main.zig の
@@ -175,7 +180,11 @@ pub const Interpreter = struct {
         needs_input,
     };
 
-    const ErrorAt = struct { file: []const u8, location: positions_mod.Location };
+    /// `current` says that the place is in the input of the evaluation itself (the nameless file of this
+    /// evaluation), and not in an earlier one: a call that was expanded by an earlier input has the place of
+    /// that input.
+    const ErrorAt = struct { file: []const u8, location: positions_mod.Location, current: bool };
+    const InputAt = struct { location: positions_mod.Location, body: usize };
 
     pub fn init(self: *Interpreter, gpa: std.mem.Allocator) error{OutOfMemory}!void {
         return self.initWithOptions(gpa, .{});
@@ -250,6 +259,7 @@ pub const Interpreter = struct {
         self.file_name = null;
         self.fold_case = false;
         self.error_at = null;
+        self.diagnostic_input = null;
         self.console_out = null;
         self.console_err = null;
         self.console_in = null;
@@ -326,6 +336,9 @@ pub const Interpreter = struct {
         self.ctx.clearDiagnostic();
         self.diagnostic_text = "";
         self.error_at = null;
+        self.diagnostic_input = null;
+        // 名前のない入力の位置は、評価ごとに別の番号になる(`positions.Names.nextInput`)。
+        self.ctx.source_names.nextInput();
         // Why: 文字列・文字・シンボル名は妥当な UTF-8 であり(ADR-0008)、プログラムの
         // バイト列が入ってくるのはここ1か所だけである。検査は標準ライブラリのものを
         // 使い、不正になりうる形を並べたりしない(docs/design/platform-and-web.md)。
@@ -493,6 +506,8 @@ pub const Interpreter = struct {
     /// 数える確保で持つ(スライス 5j)ので、2つ目の引数は使わない。
     fn keepDiagnostic(self: *Interpreter, _: std.mem.Allocator, e: Error) void {
         self.diagnostic_buffer.clearRetainingCapacity();
+        self.diagnostic_input = null;
+        var input: ?InputAt = null;
         var w: std.Io.Writer.Allocating = .fromArrayList(self.arena.child_allocator, &self.diagnostic_buffer);
         const written = if (self.ctx.raised) |v| blk: {
             if (self.error_at) |at| {
@@ -501,11 +516,32 @@ pub const Interpreter = struct {
                 else
                     w.writer.print("{s}:{d}:{d}: ", .{ at.file, at.location.line, at.location.column });
                 printed catch |failed| break :blk failed;
+                // 前の入力が展開した呼び出しの位置は、今の入力の位置ではない。本文に前置きを残す。
+                if (at.file.len == 0 and at.current) input = .{ .location = at.location, .body = w.written().len };
             }
             break :blk describeRaised(&w.writer, &self.ctx.heap, v);
         } else w.writer.writeAll(describe(e));
         self.diagnostic_buffer = w.toArrayList();
-        self.diagnostic_text = if (written) |_| self.diagnostic_buffer.items else |_| "out of memory";
+        if (written) |_| {
+            self.diagnostic_text = self.diagnostic_buffer.items;
+            self.diagnostic_input = input;
+        } else |_| self.diagnostic_text = "out of memory";
+    }
+
+    /// Where in the input the error the last evaluation ended with was raised, or null when the place is not
+    /// known or is in a file that has a name (`diagnostic` then names the file).
+    ///
+    /// 行と桁は 1 から数え、桁は文字(コードポイント)で数える。入力は、`beginEval` に渡した文字列である。
+    pub fn diagnosticInputAt(self: *const Interpreter) ?positions_mod.Location {
+        const at = self.diagnostic_input orelse return null;
+        return at.location;
+    }
+
+    /// The message of `diagnostic` without the place `diagnosticInputAt` returns, or the whole of `diagnostic`
+    /// when there is no such place.
+    pub fn diagnosticMessage(self: *const Interpreter) []const u8 {
+        const at = self.diagnostic_input orelse return self.diagnostic_text;
+        return self.diagnostic_text[at.body..];
     }
 
     /// Sets the most steps one top-level form may take, or null for no limit.
@@ -557,7 +593,8 @@ pub const Interpreter = struct {
         if (self.callSpotAt()) |at| {
             self.error_at = at;
         } else if (self.ctx.raisedPosition()) |p| {
-            self.error_at = .{ .file = table.fileName(p.file), .location = p.location };
+            // 展開の誤りの位置は、この評価の入力の表から引いたものである。
+            self.error_at = .{ .file = table.fileName(p.file), .location = p.location, .current = true };
         }
         return e;
     }
@@ -566,7 +603,11 @@ pub const Interpreter = struct {
     /// 名前はコンテキストの表にあり、インタプリタが解放されるまで有効である。
     fn callSpotAt(self: *const Interpreter) ?ErrorAt {
         const spot = self.ctx.raisedCallSpot() orelse return null;
-        return .{ .file = self.ctx.source_names.nameOf(spot.file), .location = .{ .line = spot.line, .column = spot.column } };
+        return .{
+            .file = self.ctx.source_names.nameOf(spot.file),
+            .location = .{ .line = spot.line, .column = spot.column },
+            .current = self.ctx.source_names.isCurrentInput(spot.file),
+        };
     }
 
     /// Writes `v`, a result of a form, and a newline, unless it is the
