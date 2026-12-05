@@ -463,6 +463,20 @@ test "an error in the input gives its place as a value, and the message without 
     try std.testing.expectEqualStrings("", session.diagnosticMessage());
 }
 
+test "a syntax error found while expanding gives its place in this input, also after an earlier input" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(.finished, try session.eval("(define x 1)", &out.writer));
+    // 展開の誤りの位置は、この評価の入力の表から引くので、前の入力があっても、いまの入力の位置である。
+    try std.testing.expectEqual(.failed, try session.eval("x\n  (if)", &out.writer));
+    try std.testing.expectEqual(positions.Location{ .line = 2, .column = 3 }, session.diagnosticAt().?);
+    try std.testing.expectEqualStrings("bad if: expected (if test consequent) or (if test consequent alternative)", session.diagnosticMessage());
+    try std.testing.expectEqualStrings("2:3: bad if: expected (if test consequent) or (if test consequent alternative)", session.diagnostic());
+}
+
 test "a runtime error in a call that an earlier input expanded has no place in this input, and keeps its place in the message" {
     var session: Session = undefined;
     try session.init(std.testing.allocator, .{});
