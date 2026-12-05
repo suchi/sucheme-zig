@@ -10,7 +10,7 @@
 | `sucheme <file>` | ファイルのプログラムを実行する([4 ファイルの実行](04-running-files.md)) |
 | `sucheme <file> <args>...` | 同じ。`<args>` はプログラムへの引数になる |
 | `sucheme -I <dir>` と `sucheme -I <dir> <file>` | ライブラリを探すディレクトリを足す(繰り返せる。[5 ライブラリ](05-libraries.md)) |
-| `sucheme --tui` | 端末の画面を出力欄と入力欄に分けた、全画面の REPL を走らせる(`-I <dir>` と併用できる。[3 REPL](03-repl.md) の「全画面の画面」) |
+| `sucheme --tui` | 端末の画面を履歴の欄と入力欄に分けた、全画面の REPL を走らせる(`-I <dir>` と併用できる。[3 REPL](03-repl.md) の「全画面の画面」) |
 | `sucheme --version` | 名前と版を出す |
 | `sucheme --help`、`sucheme -h` | 使い方を出す |
 
