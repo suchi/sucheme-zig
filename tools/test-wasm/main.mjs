@@ -26,7 +26,7 @@ import {
   stopTimeoutMs,
   isStopKey,
 } from "../../web/stop.mjs";
-import { runEvaluation } from "../../web/runner.mjs";
+import { runEvaluation, MAX_OUTPUT_LENGTH } from "../../web/runner.mjs";
 import { lineToSend, isEofKey } from "../../web/stdin.mjs";
 import { Sucheme } from "../../web/sucheme.js";
 
@@ -1731,6 +1731,24 @@ test("runEvaluation gives control back between slices, and gives the same result
   assert.ok(yields > 50, `control came back ${yields} times`);
   const whole = (await loadSucheme()).eval(program);
   assert.deepEqual({ status: result.status, output: result.output }, whole);
+});
+
+test("runEvaluation caps accumulated output and aborts the evaluation", async () => {
+  let aborted = false;
+  const fake = {
+    begin: () => ({ status: Status.CONTINUE, output: "x".repeat(MAX_OUTPUT_LENGTH - 2) }),
+    step: () => ({ status: Status.CONTINUE, output: "more" }),
+    abort: () => {
+      aborted = true;
+      return OK;
+    },
+  };
+  const result = await runEvaluation(fake, "", noWait);
+  assert.equal(result.status, SCHEME_ERROR);
+  assert.equal(result.output.length, MAX_OUTPUT_LENGTH);
+  assert.match(result.output, /error: output limit exceeded\n$/);
+  assert.equal(result.stopped, false);
+  assert.equal(aborted, true);
 });
 
 test("runEvaluation stops a non-terminating evaluation at a slice, keeps the definitions and the output so far", async () => {

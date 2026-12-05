@@ -373,23 +373,44 @@ fn openChildDir(io: std.Io, parent: Dir, name: []const u8) OpenError!?Dir {
 fn openChildFile(io: std.Io, parent: Dir, name: []const u8) OpenError!?File {
     const kind = (try kindOf(io, parent, name)) orelse return null;
     if (isLink(kind)) return error.LinkRefused;
-    // Why: 開く前に種別を見るのは、FIFO を開いて書き手を待ち続けないためである。
+    // Why: 事前の種別確認に加えて open を非ブロッキングにし、確認後の差し替えにも備える。
     if (kind == .directory) return null;
     if (kind != .file) return error.NotRegularFile;
-    const file = parent.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false }) catch |e| switch (e) {
+    const file = try openFileWithoutBlocking(io, parent, name);
+    if (file == null) return null;
+    const opened = file.?;
+    const stat = opened.stat(io) catch {
+        opened.close(io);
+        return error.Unreadable;
+    };
+    if (stat.kind != .file) {
+        opened.close(io);
+        return if (isLink(stat.kind)) error.LinkRefused else error.NotRegularFile;
+    }
+    return opened;
+}
+
+/// Opens a child without waiting for a writer if it was replaced with a FIFO.
+fn openFileWithoutBlocking(io: std.Io, parent: Dir, name: []const u8) OpenError!?File {
+    if (comptime builtin.os.tag == .linux or builtin.os.tag == .macos) {
+        const handle = std.posix.openat(parent.handle, name, .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+            .NONBLOCK = true,
+            .NOFOLLOW = true,
+        }, 0) catch |e| switch (e) {
+            error.SymLinkLoop => return error.LinkRefused,
+            error.FileNotFound, error.NotDir, error.IsDir => return null,
+            else => return error.Unreadable,
+        };
+        return .{ .handle = handle, .flags = .{ .nonblocking = true } };
+    }
+
+    return parent.openFile(io, name, .{ .follow_symlinks = false, .allow_directory = false }) catch |e| switch (e) {
         error.SymLinkLoop => return error.LinkRefused,
         error.FileNotFound, error.IsDir => return null,
         else => return error.Unreadable,
     };
-    const stat = file.stat(io) catch {
-        file.close(io);
-        return error.Unreadable;
-    };
-    if (stat.kind != .file) {
-        file.close(io);
-        return if (isLink(stat.kind)) error.LinkRefused else error.NotRegularFile;
-    }
-    return file;
 }
 
 /// Why a file a program names could not be opened (docs/design/frontend.md, the
@@ -765,6 +786,22 @@ test "a FIFO where the file should be is refused, not opened" {
     const rc = std.os.linux.mknodat(tree.tmp.dir.handle, "fifo/p.sld", std.os.linux.S.IFIFO | 0o600, 0);
     try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
     try expectOpenFails(&.{tree.path}, &.{ "fifo", "p" }, error.NotRegularFile);
+}
+
+test "opening a FIFO does not wait for a writer" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var tree: Tree = undefined;
+    try tree.init(testing.allocator);
+    defer tree.deinit(testing.allocator);
+    try tree.tmp.dir.createDirPath(testing.io, "fifo");
+    const rc = std.os.linux.mknodat(tree.tmp.dir.handle, "fifo/p.sld", std.os.linux.S.IFIFO | 0o600, 0);
+    try testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(rc));
+
+    var dir = try tree.tmp.dir.openDir(testing.io, "fifo", .{});
+    defer dir.close(testing.io);
+    const file = (try openFileWithoutBlocking(testing.io, dir, "p.sld")).?;
+    defer file.close(testing.io);
+    try testing.expectEqual(File.Kind.named_pipe, (try file.stat(testing.io)).kind);
 }
 
 test "the root itself may be a link, and a name that is refused opens nothing" {

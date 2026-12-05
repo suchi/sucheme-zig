@@ -14,6 +14,10 @@ export const STEP_BUDGET = 20000;
 /** How long (ms) to run before giving control back to the event loop. */
 export const SLICE_MS = 16;
 
+/** The maximum number of UTF-16 code units retained from one evaluation. */
+export const MAX_OUTPUT_LENGTH = 1024 * 1024;
+const OUTPUT_LIMIT_ERROR = "\nerror: output limit exceeded\n";
+
 /**
  * Evaluates `text` and resolves to `{ status, output, stopped }`.
  *
@@ -40,7 +44,24 @@ export async function runEvaluation(sucheme, text, options) {
     budget = STEP_BUDGET,
     sliceMs = SLICE_MS,
   } = options;
-  let { status, output } = sucheme.begin(text);
+  let output = "";
+  const appendOutput = (chunk) => {
+    const remaining = MAX_OUTPUT_LENGTH - output.length;
+    if (chunk.length <= remaining) {
+      output += chunk;
+      return false;
+    }
+    output = output.slice(0, MAX_OUTPUT_LENGTH - OUTPUT_LIMIT_ERROR.length);
+    const available = MAX_OUTPUT_LENGTH - OUTPUT_LIMIT_ERROR.length - output.length;
+    output += chunk.slice(0, available) + OUTPUT_LIMIT_ERROR;
+    return true;
+  };
+  const begun = sucheme.begin(text);
+  let { status } = begun;
+  if (appendOutput(begun.output)) {
+    if (status === Status.CONTINUE || status === Status.WAITING_INPUT) sucheme.abort();
+    return { status: Status.SCHEME_ERROR, output, stopped: false };
+  }
   while (status === Status.CONTINUE || (status === Status.WAITING_INPUT && requestInput !== undefined)) {
     if (shouldStop()) {
       sucheme.abort();
@@ -52,10 +73,16 @@ export async function runEvaluation(sucheme, text, options) {
         sucheme.abort();
         return { status: Status.OK, output, stopped: true };
       }
+      if (answer.eof !== true && appendOutput(answer.text)) {
+        if (status === Status.CONTINUE || status === Status.WAITING_INPUT) sucheme.abort();
+        return { status: Status.SCHEME_ERROR, output, stopped: false };
+      }
       const given = answer.eof === true ? sucheme.provideEof() : sucheme.provideInput(answer.text);
       // 写しは、渡した入力の説明(失敗の理由)より前に置く。
-      if (answer.eof !== true) output += answer.text;
-      output += given.output;
+      if (appendOutput(given.output)) {
+        if (given.status === Status.CONTINUE || given.status === Status.WAITING_INPUT) sucheme.abort();
+        return { status: Status.SCHEME_ERROR, output, stopped: false };
+      }
       status = given.status;
       continue;
     }
@@ -65,7 +92,10 @@ export async function runEvaluation(sucheme, text, options) {
     do {
       const next = sucheme.step(budget);
       status = next.status;
-      output += next.output;
+      if (appendOutput(next.output)) {
+        if (status === Status.CONTINUE || status === Status.WAITING_INPUT) sucheme.abort();
+        return { status: Status.SCHEME_ERROR, output, stopped: false };
+      }
     } while (status === Status.CONTINUE && now() - sliceStart < sliceMs);
   }
   return { status, output, stopped: false };
