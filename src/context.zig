@@ -262,12 +262,14 @@ pub const Context = struct {
     /// その中の機械が GC すると、外側の機械のレジスタが辿られない。外側の機械は、入れ子の
     /// 作業の前にこれを積み、戻ったら外す(スライス 5o、計画書 0019 の合意を求める点の9)。
     pub const Suspended = struct {
+        env: ?*value_mod.Frame,
         kont: ?*const value_mod.Kont,
         dyn: ?*const value_mod.DynPoint,
         args: ?*const value_mod.Args,
         next: ?*const Suspended,
 
         pub fn mark(self: *const Suspended, marker: *heap_mod.Marker) void {
+            marker.frame(self.env);
             marker.kont(self.kont);
             marker.dynPoint(self.dyn);
             if (self.args) |a| marker.object(value_mod.Args, a);

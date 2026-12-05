@@ -3224,6 +3224,14 @@ test "the import sets environment is given stay alive while it loads a library" 
     try expectLinePrints(&interp, "(eval '(display \"hi\") (environment (list 'only (list 'scheme (string->symbol \"write\")) (string->symbol \"display\"))))", "hi");
 }
 
+test "environment keeps a tail caller alive while loading a library" {
+    var interp: Interpreter = undefined;
+    try interp.initWithOptions(std.testing.allocator, .{ .stress = true });
+    defer interp.deinit();
+    try expectLinePrints(&interp, "(import (scheme eval))", "");
+    try expectLinePrints(&interp, "((lambda (kept) (eval '(display \"hi\") (environment '(scheme base) '(scheme write))) 1))", "hi");
+}
+
 test "environment does not pile up its work in the scratch arena of the program" {
     // Why: ファイルの実行は、プログラム全体を1つのアリーナで走らせ、終わるまで捨てない。
     // `environment` の輸入集合の評価(1回あたり数十 KiB。査読の測定)をそこに置くと、呼ぶ
