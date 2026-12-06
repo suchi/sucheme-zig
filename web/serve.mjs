@@ -28,6 +28,14 @@ const CONTENT_TYPES = new Map([
   [".txt", "text/plain; charset=utf-8"],
 ]);
 
+function pathOfFd(fd) {
+  try {
+    return fs.realpathSync(`/proc/self/fd/${fd}`);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Finds and opens the file a URL path names inside one of the roots, or null.
  *
@@ -47,30 +55,33 @@ function resolveFile(roots, urlPath) {
     const file = path.resolve(root, "." + decoded);
     const rootPrefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
     if (!file.startsWith(rootPrefix)) continue;
+    let rootFd;
     let fd;
     try {
-      const realRoot = fs.realpathSync(root);
+      const directory = fs.constants.O_DIRECTORY ?? 0;
+      rootFd = fs.openSync(root, fs.constants.O_RDONLY | directory);
+      const realRoot = pathOfFd(rootFd);
+      if (realRoot === null) continue;
       const realRootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
-      const realFile = fs.realpathSync(file);
-      if (!realFile.startsWith(realRootPrefix)) continue;
       const noFollow = fs.constants.O_NOFOLLOW ?? 0;
       const nonblocking = fs.constants.O_NONBLOCK ?? 0;
-      fd = fs.openSync(realFile, fs.constants.O_RDONLY | noFollow | nonblocking);
+      fd = fs.openSync(file, fs.constants.O_RDONLY | noFollow | nonblocking);
       const opened = fs.fstatSync(fd);
-      const currentPath = fs.realpathSync(file);
-      const current = fs.statSync(file);
+      const openedPath = pathOfFd(fd);
       if (
+        openedPath === null ||
         !opened.isFile() ||
-        !currentPath.startsWith(realRootPrefix) ||
-        opened.dev !== current.dev ||
-        opened.ino !== current.ino
+        !openedPath.startsWith(realRootPrefix)
       ) {
         fs.closeSync(fd);
+        fd = undefined;
         continue;
       }
-      return { fd, file: realFile };
+      return { fd, file: openedPath };
     } catch {
       if (fd !== undefined) fs.closeSync(fd);
+    } finally {
+      if (rootFd !== undefined) fs.closeSync(rootFd);
     }
   }
   return null;
