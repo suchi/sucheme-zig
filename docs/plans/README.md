@@ -37,6 +37,7 @@
 | [0030-phase8-web-ui.md](0030-phase8-web-ui.md) | 段階8(Web UI の本格化)の全体の計画: スライス、見積り、配置先の比較、合意を求める点 |
 | [0031-phase9-stage7-followups.md](0031-phase9-stage7-followups.md) | 段階9(段階7の後続の作業)の全体の計画: 7項目のスライス、決定(合意済み)、実機の確認の案 |
 | [0032-phase10-tui-and-presentation-layers.md](0032-phase10-tui-and-presentation-layers.md) | 段階10(TUI の最初の版)の計画と、表示の層を分けて GUI まで広げる長期の見通し: スライス、見積り、決定7点(合意済み) |
+| [0033-phase11-editor.md](0033-phase11-editor.md) | 段階11(ファイルを編集して評価できる TUI のエディタ)の計画: 範囲、スライス、見積り、合意を求める点 |
 
 段階ごとの実装計画は、その段階の実装を始める前に手順2(Opus)で作成し、`NNNN-phaseN-title.md` として追加する。計画書のない段階の実装は始めない。
 
