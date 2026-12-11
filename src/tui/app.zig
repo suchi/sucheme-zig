@@ -330,6 +330,12 @@ pub const PaneTerminal = struct {
         return e.search != null;
     }
 
+    /// Whether the editor is between the marks of a bracketed paste, whose bytes are text and not keys.
+    fn pasting(self: *const PaneTerminal) bool {
+        const e = self.editor orelse return false;
+        return e.pasting;
+    }
+
     /// Whether the names pane is on the screen at its size now.
     fn namesShown(self: *const PaneTerminal) bool {
         return self.query != null and names.geometry(self.currentLayout()) != null;
@@ -487,7 +493,7 @@ pub const PaneTerminal = struct {
                         0x1B => {},
                         else => continue,
                     }
-                } else if (first == 0x18 and self.file != null and !self.searching()) {
+                } else if (first == 0x18 and self.file != null and !self.searching() and !self.pasting()) {
                     self.x_prefix = true;
                     continue;
                 }
@@ -688,7 +694,7 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
         const line = switch (try reader.read(out, if (!session.hasPending()) prompt else continuation_prompt)) {
             .line => |l| l,
             .end => {
-                if (guard.attempt(fileModified(options.file), .end_of_input, 0)) |status| return status;
+                if (guard.attempt(unsavedText(options.file), .end_of_input, 0)) |status| return status;
                 try showMessage(gpa, &hist, .note, unsaved_message, .{});
                 pane.scroll = 0;
                 continue;
@@ -716,16 +722,16 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
         }
         try reader.addHistory(session.pendingText());
         if (try evalAndShow(gpa, &session, &hist, &rec, &sinks.value.writer, true)) |exit_status| {
-            if (guard.attempt(fileModified(options.file), .exit, exit_status)) |status| return status;
+            if (guard.attempt(unsavedText(options.file), .exit, exit_status)) |status| return status;
             try showMessage(gpa, &hist, .note, unsaved_message, .{});
         }
     }
 }
 
-/// Whether the file of the editor pane has changes that are not saved.
-fn fileModified(file: ?*const file_pane.FilePane) bool {
-    const f = file orelse return false;
-    return f.editor.isModified();
+/// The text of the editor pane when it has changes that are not saved, or null.
+fn unsavedText(file: ?*const file_pane.FilePane) ?[]const u8 {
+    const f = file orelse return null;
+    return if (f.editor.isModified()) f.editor.text() else null;
 }
 
 /// The most bytes the output of one evaluation can take (the values and the program's output), and the most
@@ -826,22 +832,35 @@ pub const unsaved_message = "the file has unsaved changes: Ctrl-D again ends wit
 
 /// Asks once before the TUI ends with changes to the file that are not saved (docs/plans/0033-phase11-editor.md, 11d).
 ///
-/// 終わろうとした(入力欄の空行での `Ctrl-D`、入力の終わり、評価した `exit`)とき、変更が残っていれば、
-/// 終わらずに案内を出す。続けて `Ctrl-D`(か入力の終わり)が来たら、終わる。終了ステータスは、最初に
-/// 終わろうとしたときのもの(`exit` の値)を保つ。その間に行を確定したら、確認は取り消す。
+/// 終わろうとした(入力欄の空行での `Ctrl-D`、入力の終わり、評価した `exit` と `emergency-exit`)とき、
+/// 変更が残っていれば、終わらずに案内を出す。続けて `Ctrl-D`(か入力の終わり)が来たら、終わる。終了
+/// ステータスは、最初に終わろうとしたときのもの(`exit` の値)を保つ。その間に行を確定したら、確認は取り消す。
+///
+/// 案内のあとに、テキストが変わった(編集を足した、保存してから編集した)ときは、足した変更は案内の対象で
+/// ないので、もう一度尋ねる。テキストは、案内を出した時点のハッシュで比べる。保存して変更が無くなったときは、
+/// 尋ねずに、案内のときの終了ステータスで終わる。
 const QuitGuard = struct {
-    /// 案内を出したあとの、終わるときの終了ステータス。null は、案内を出していないこと。
-    armed: ?u8 = null,
+    /// 案内を出したときの、終わるときの終了ステータスと、保存していないテキストのハッシュ。null は、案内を
+    /// 出していないこと。
+    armed: ?Armed = null,
+
+    const Armed = struct { status: u8, text: u64 };
 
     const How = enum { end_of_input, exit };
 
     /// Returns the status to end with, or null to go on (the caller shows `unsaved_message`).
-    fn attempt(self: *QuitGuard, modified: bool, how: How, status: u8) ?u8 {
-        if (!modified) return status;
+    /// `unsaved` は、保存していない変更があるときのテキストで、無ければ null である。
+    fn attempt(self: *QuitGuard, unsaved: ?[]const u8, how: How, status: u8) ?u8 {
+        const earlier: ?u8 = if (self.armed) |a| a.status else null;
+        const text = unsaved orelse {
+            // 新しい `exit` は、その値で終わる。入力の終わりは、案内のときの値を保つ。
+            return if (how == .exit) status else earlier orelse status;
+        };
+        const hash = std.hash.Wyhash.hash(0, text);
         if (how == .end_of_input) {
-            if (self.armed) |s| return s;
+            if (self.armed) |a| if (a.text == hash) return a.status;
         }
-        self.armed = status;
+        self.armed = .{ .status = if (how == .end_of_input) earlier orelse status else status, .text = hash };
         return null;
     }
 
@@ -1487,6 +1506,32 @@ test "during a reverse search in the input pane, Ctrl-X o is left to the editor 
     try testing.expectEqualStrings("", tf.pane.editor.text());
 }
 
+test "a Ctrl-X inside a bracketed paste in the input pane is pasted text, not the prefix" {
+    var tf: TestFile = undefined;
+    try tf.init("");
+    defer tf.deinit();
+    tf.pane.focused = false;
+    // 貼り付けの本文の `^X o` が前置きとして取られると、焦点が編集の欄へ移り、貼り付けの残りと終わりの印が
+    // 編集の欄へ流れて、行は確定しない。
+    var script: lr.Script = .{ .bytes = "\x1b[200~(list 1 \x18o 2)\x1b[201~\r", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    defer pane.deinit();
+    pane.editor = &editor;
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    const r = try editor.read(term, &out.writer, prompt);
+    try testing.expect(r == .line);
+    try testing.expect(!tf.pane.focused);
+    try testing.expectEqualStrings("", tf.pane.editor.text());
+}
+
 test "without a file, Ctrl-X reaches the editor as it did" {
     var script: lr.Script = .{ .bytes = "\x18o", .height = 24, .cols = 80 };
     var hist: history.History = .init(testing.allocator);
@@ -1608,23 +1653,48 @@ test "a resize while the editor pane has the keys draws everything again, and th
 
 test "the quit guard asks once while the file has changes, keeps the status of exit, and asks again after a line" {
     var g: QuitGuard = .{};
-    // 変更が無ければ、すぐに終わる。
-    try testing.expectEqual(@as(?u8, 0), g.attempt(false, .end_of_input, 0));
-    try testing.expectEqual(@as(?u8, 3), g.attempt(false, .exit, 3));
+    // 変更が無ければ(保存していないテキストが null)、すぐに終わる。
+    try testing.expectEqual(@as(?u8, 0), g.attempt(null, .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, 3), g.attempt(null, .exit, 3));
     // 変更があれば、1回目は終わらず、続く入力の終わりで終わる。
-    try testing.expectEqual(@as(?u8, null), g.attempt(true, .end_of_input, 0));
-    try testing.expectEqual(@as(?u8, 0), g.attempt(true, .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, null), g.attempt("a", .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, 0), g.attempt("a", .end_of_input, 0));
     // `exit` で始まったときは、その値で終わる。
     g.reset();
-    try testing.expectEqual(@as(?u8, null), g.attempt(true, .exit, 5));
-    try testing.expectEqual(@as(?u8, 5), g.attempt(true, .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, null), g.attempt("a", .exit, 5));
+    try testing.expectEqual(@as(?u8, 5), g.attempt("a", .end_of_input, 0));
     // 間に行を確定すると、確認はやり直し。`exit` を続けても、終わらない。
     g.reset();
-    try testing.expectEqual(@as(?u8, null), g.attempt(true, .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, null), g.attempt("a", .end_of_input, 0));
     g.reset();
-    try testing.expectEqual(@as(?u8, null), g.attempt(true, .end_of_input, 0));
-    try testing.expectEqual(@as(?u8, null), g.attempt(true, .exit, 7));
-    try testing.expectEqual(@as(?u8, 7), g.attempt(true, .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, null), g.attempt("a", .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, null), g.attempt("a", .exit, 7));
+    try testing.expectEqual(@as(?u8, 7), g.attempt("a", .end_of_input, 0));
+}
+
+test "the quit guard asks again when the text changed after it asked, and a save keeps the status of exit" {
+    var g: QuitGuard = .{};
+    // 案内のあとに編集を足すと、足した変更は案内の対象でないので、もう一度尋ねる。
+    try testing.expectEqual(@as(?u8, null), g.attempt("A", .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, null), g.attempt("AB", .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, 0), g.attempt("AB", .end_of_input, 0));
+    // 案内のあとに保存して、さらに編集を足しても、もう一度尋ねる。
+    g.reset();
+    try testing.expectEqual(@as(?u8, null), g.attempt("A", .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, null), g.attempt("B", .end_of_input, 0));
+    // `exit` の案内のあとに保存すると、変更は無いが、`exit` の値で終わる。
+    g.reset();
+    try testing.expectEqual(@as(?u8, null), g.attempt("A", .exit, 3));
+    try testing.expectEqual(@as(?u8, 3), g.attempt(null, .end_of_input, 0));
+    // `exit` の案内のあとに編集を足すと、もう一度尋ねるが、終わるときは `exit` の値のままである。
+    g.reset();
+    try testing.expectEqual(@as(?u8, null), g.attempt("A", .exit, 4));
+    try testing.expectEqual(@as(?u8, null), g.attempt("AB", .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, 4), g.attempt("AB", .end_of_input, 0));
+    // 保存したあとの新しい `exit` は、その値で終わる。
+    g.reset();
+    try testing.expectEqual(@as(?u8, null), g.attempt("A", .exit, 3));
+    try testing.expectEqual(@as(?u8, 6), g.attempt(null, .exit, 6));
 }
 
 test "colorEnabled is off only when NO_COLOR is set to something" {
