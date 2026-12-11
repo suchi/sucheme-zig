@@ -1,0 +1,244 @@
+//! The editor pane on the TUI's screen: the opened file, its editor, and the status row (docs/plans/0033-phase11-editor.md, 11d).
+//!
+//! `sucheme --tui <file>` で開いたファイルの、編集の部品(`editor.zig`)と、ファイルの名前、行の終わり方を
+//! まとめて持つ。画面のどこに描くかは `screen.split` と `screen.editorOnly` が決め、キーをどちらの欄に渡すかは
+//! `app.zig` の `PaneTerminal` が決める。この部品は、開く、保存する、欄と状態の行を描く、の3つだけを行う。
+//!
+//! 状態の行: 編集の欄の下の1行に、ファイルの名前、変更の印(`*`)、カーソルの行と桁(1 から数える。桁は
+//! タブ位置で数えた表示の桁)を書き、残りを線で埋める。焦点が編集の欄にあるときは `=`、無いときは `-` で
+//! 埋める(色に頼らずに、焦点のある欄を見分けるため)。
+
+const std = @import("std");
+const editor_mod = @import("editor.zig");
+const view = @import("editor_view.zig");
+const editor_file = @import("editor_file.zig");
+const screen = @import("screen.zig");
+const width = @import("../line_editor/width.zig");
+
+const Allocator = std.mem.Allocator;
+const Editor = editor_mod.Editor;
+
+pub const OpenError = editor_file.LoadError || editor_mod.SetTextError;
+
+/// A file opened in the editor pane.
+pub const FilePane = struct {
+    editor: Editor,
+    /// The name the file was opened with. Saving writes to it. 呼び出し側が、この部品より長く持つ。
+    path: []const u8,
+    line_ending: editor_file.LineEnding,
+    io: std.Io,
+    dir: std.Io.Dir,
+    /// Whether the keys go to the editor pane (else to the input pane).
+    focused: bool = true,
+
+    /// Reads the file `path` in `dir`; a file that is not there opens as an empty text, and saving creates it.
+    pub fn open(gpa: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) OpenError!FilePane {
+        const loaded = try editor_file.load(gpa, io, dir, path);
+        defer loaded.deinit(gpa);
+        var e: Editor = .init(gpa);
+        errdefer e.deinit();
+        try e.setText(loaded.decoded.text);
+        return .{ .editor = e, .path = path, .line_ending = loaded.decoded.line_ending, .io = io, .dir = dir };
+    }
+
+    pub fn deinit(self: *FilePane) void {
+        self.editor.deinit();
+        self.* = undefined;
+    }
+
+    /// Writes the text to the file, with the line ending it was opened with, and marks it saved.
+    pub fn save(self: *FilePane) editor_file.SaveError!void {
+        try editor_file.save(self.editor.gpa, self.io, self.dir, self.path, self.editor.text(), self.line_ending);
+        try self.editor.markSaved();
+    }
+
+    /// What the status row shows now.
+    pub fn status(self: *const FilePane) Status {
+        const text = self.editor.text();
+        const cursor = self.editor.buf.cursor;
+        const line = view.lineIndex(text, cursor);
+        const start = view.lineStartAt(text, line) orelse 0;
+        return .{
+            .name = self.path,
+            .modified = self.editor.isModified(),
+            .line = line + 1,
+            .col = view.column(text, start, cursor) + 1,
+            .focused = self.focused,
+        };
+    }
+
+    /// Draws the pane in `area`, `cols` wide, with its status row, and returns where its cursor is on the screen.
+    /// カーソルは動かさない(欄を描いたあと、どこに置くかは呼び出し側が決める)。
+    pub fn draw(self: *FilePane, w: *std.Io.Writer, area: screen.EditorArea, cols: usize) std.Io.Writer.Error!view.Cursor {
+        const at = try self.editor.draw(w, area.top, area.rows, cols);
+        if (area.status_row != 0) try writeStatus(w, area.status_row, cols, self.status());
+        return at;
+    }
+};
+
+/// What the status row shows.
+pub const Status = struct {
+    name: []const u8,
+    modified: bool,
+    /// 1 から数えた行と、表示の桁。
+    line: usize,
+    col: usize,
+    focused: bool,
+};
+
+/// Writes the status row at `row`, `cols` cells wide: the name, the mark of a change, the line and the column,
+/// and a line to the right edge. 収まらない部分は切る。名前の制御文字は `?` にする。
+pub fn writeStatus(w: *std.Io.Writer, row: usize, cols: usize, s: Status) std.Io.Writer.Error!void {
+    try w.print("\x1b[{d};1H", .{row});
+    const fill: u8 = if (s.focused) '=' else '-';
+    var used: usize = 0;
+    try put(w, &.{ fill, fill, ' ' }, &used, cols);
+    try put(w, s.name, &used, cols);
+    if (s.modified) try put(w, " *", &used, cols);
+    var buf: [64]u8 = undefined;
+    try put(w, std.fmt.bufPrint(&buf, " L{d} C{d} ", .{ s.line, s.col }) catch "", &used, cols);
+    try w.splatByteAll(fill, cols - used);
+}
+
+/// Writes the characters of `text` that fit in the cells left before `cols`, and counts them in `used`.
+/// 収まらない文字に着いたら、残りを書かない。
+fn put(w: *std.Io.Writer, text: []const u8, used: *usize, cols: usize) std.Io.Writer.Error!void {
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const end = @min(i + len, text.len);
+        const cp = std.unicode.utf8Decode(text[i..end]) catch 0xFFFD;
+        const control = cp < 0x20 or (cp >= 0x7F and cp <= 0x9F);
+        const n: usize = if (control) 1 else width.width(cp);
+        if (used.* + n > cols) return;
+        if (control) try w.writeByte('?') else try w.writeAll(text[i..end]);
+        used.* += n;
+        i = end;
+    }
+}
+
+/// What the error of `FilePane.open` says, after `cannot read <file>: `.
+pub fn describeOpenError(e: OpenError) []const u8 {
+    return switch (e) {
+        error.TooLarge => "the file is larger than 1 MiB",
+        error.InvalidUtf8 => "the file is not UTF-8",
+        error.MixedLineEndings => "some lines end with LF and others with CR LF",
+        error.LoneCarriageReturn, error.CarriageReturn => "the file has a CR that no LF follows",
+        else => @errorName(e),
+    };
+}
+
+/// What the error of `FilePane.save` says, after `cannot save <file>: `.
+pub fn describeSaveError(e: editor_file.SaveError) []const u8 {
+    return switch (e) {
+        error.TooLarge => "the file would be larger than 1 MiB",
+        else => @errorName(e),
+    };
+}
+
+// ---- tests ----
+
+const testing = std.testing;
+
+test {
+    // 他のファイルを読み込むファイルは、自分の宣言のテストを走らせる(`check-docs` の規則)。
+    std.testing.refAllDecls(@This());
+}
+
+fn statusText(cols: usize, s: Status) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer out.deinit();
+    try writeStatus(&out.writer, 5, cols, s);
+    return out.toOwnedSlice();
+}
+
+test "the status row has the name, the mark of a change, the line and the column, and a line to the edge" {
+    const focused = try statusText(30, .{ .name = "a.scm", .modified = true, .line = 3, .col = 5, .focused = true });
+    defer testing.allocator.free(focused);
+    try testing.expectEqualStrings("\x1b[5;1H== a.scm * L3 C5 =============", focused);
+    const other = try statusText(30, .{ .name = "a.scm", .modified = false, .line = 1, .col = 1, .focused = false });
+    defer testing.allocator.free(other);
+    try testing.expectEqualStrings("\x1b[5;1H-- a.scm L1 C1 ---------------", other);
+}
+
+test "the status row is cut to a narrow screen, and a wide character that does not fit is left out" {
+    const cut = try statusText(8, .{ .name = "abcdef.scm", .modified = true, .line = 1, .col = 1, .focused = false });
+    defer testing.allocator.free(cut);
+    try testing.expectEqualStrings("\x1b[5;1H-- abcde", cut);
+    // 全角の文字は 2 桁。7 桁目からは入らないので、書かない(続く ` L1 C1 ` の空白が 1 桁だけ入る)。
+    const wide = try statusText(7, .{ .name = "abcあ", .modified = false, .line = 1, .col = 1, .focused = false });
+    defer testing.allocator.free(wide);
+    try testing.expectEqualStrings("\x1b[5;1H-- abc ", wide);
+    const wide8 = try statusText(8, .{ .name = "abcあ", .modified = false, .line = 1, .col = 1, .focused = false });
+    defer testing.allocator.free(wide8);
+    try testing.expectEqualStrings("\x1b[5;1H-- abcあ", wide8);
+    // 制御文字は `?` にする。
+    const ctl = try statusText(12, .{ .name = "a\x1bb", .modified = false, .line = 1, .col = 1, .focused = false });
+    defer testing.allocator.free(ctl);
+    try testing.expectEqualStrings("\x1b[5;1H-- a?b L1 C1", ctl);
+}
+
+test "a pane opens a file, keeps its line ending, and saves it back; a missing file opens empty and is created" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.scm", .data = "(a)\r\n(b)\r\n" });
+    var pane = try FilePane.open(testing.allocator, testing.io, tmp.dir, "a.scm");
+    defer pane.deinit();
+    try testing.expectEqualStrings("(a)\n(b)\n", pane.editor.text());
+    try testing.expect(!pane.editor.isModified());
+    try testing.expectEqual(editor_file.LineEnding.crlf, pane.line_ending);
+    _ = try pane.editor.handleKey(.{ .insert = 'x' });
+    try testing.expect(pane.editor.isModified());
+    try pane.save();
+    try testing.expect(!pane.editor.isModified());
+    const saved = try tmp.dir.readFileAlloc(testing.io, "a.scm", testing.allocator, .unlimited);
+    defer testing.allocator.free(saved);
+    try testing.expectEqualStrings("x(a)\r\n(b)\r\n", saved);
+
+    var fresh = try FilePane.open(testing.allocator, testing.io, tmp.dir, "new.scm");
+    defer fresh.deinit();
+    try testing.expectEqualStrings("", fresh.editor.text());
+    _ = try fresh.editor.handleKey(.{ .insert = 'y' });
+    try fresh.save();
+    const created = try tmp.dir.readFileAlloc(testing.io, "new.scm", testing.allocator, .unlimited);
+    defer testing.allocator.free(created);
+    try testing.expectEqualStrings("y", created);
+}
+
+test "a file that cannot be opened in the pane is refused with a reason" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "mixed.scm", .data = "a\nb\r\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.scm", .data = "\xff" });
+    const mixed = FilePane.open(testing.allocator, testing.io, tmp.dir, "mixed.scm");
+    try testing.expectError(error.MixedLineEndings, mixed);
+    try testing.expectEqualStrings("some lines end with LF and others with CR LF", describeOpenError(error.MixedLineEndings));
+    try testing.expectError(error.InvalidUtf8, FilePane.open(testing.allocator, testing.io, tmp.dir, "bad.scm"));
+    try testing.expectEqualStrings("the file is not UTF-8", describeOpenError(error.InvalidUtf8));
+}
+
+test "the status of a pane counts the line and the display column of the cursor from 1" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.scm", .data = "ab\n\tc\n" });
+    var pane = try FilePane.open(testing.allocator, testing.io, tmp.dir, "a.scm");
+    defer pane.deinit();
+    // 2 行目の `c` の上: タブで 8 桁進むので、桁は 9。
+    pane.editor.buf.cursor = 4;
+    const s = pane.status();
+    try testing.expectEqual(@as(usize, 2), s.line);
+    try testing.expectEqual(@as(usize, 9), s.col);
+    try testing.expect(!s.modified);
+    try testing.expect(s.focused);
+    // 描くと、欄の行と状態の行を書く。
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const at = try pane.draw(&out.writer, .{ .top = 1, .rows = 3, .status_row = 4 }, 20);
+    try testing.expectEqual(@as(usize, 2), at.row);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[4;1H== a.scm L2 C9 ====") != null);
+    // 状態の行が 0 なら、書かない。
+    var quiet: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer quiet.deinit();
+    _ = try pane.draw(&quiet.writer, .{ .top = 1, .rows = 1, .status_row = 0 }, 20);
+    try testing.expect(std.mem.indexOf(u8, quiet.written(), "a.scm") == null);
+}
