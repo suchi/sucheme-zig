@@ -16,8 +16,8 @@
 //!   (カーソルの文字を消す)、`Ctrl-T`(入れ替え)。
 //! - 切り取りと貼り付け: `Ctrl-K` `Ctrl-U` `Ctrl-W` `Alt-D` `Alt-Backspace`、`Ctrl-Y` `Alt-Y`。
 //! - 取り消し: `Ctrl-_`。
-//! - 欄の移動: `Ctrl-X o`(Emacs の窓の移動に合わせる。計画書 0033 の決定2)。`Ctrl-X` は前置きで、続く
-//!   キーが `o` でなければ、そのキーごと捨てる。
+//! - 欄の移動: `Ctrl-X o`(Emacs の窓の移動に合わせる。計画書 0033 の決定2)。保存: `Ctrl-X Ctrl-S`(11d)。
+//!   `Ctrl-X` は前置きで、続くキーがこの2つでなければ、そのキーごと捨てる。
 //! - 括弧つきの貼り付け: 始まりと終わりの印の間を溜め、1つの記録として入れる(`CR` と `CR LF` は改行にする)。
 //!
 //! 行編集との違い: `Enter` は確定せずに改行を入れ、`Tab` は補完せずにタブを入れ、`Ctrl-D` は空のテキストでも
@@ -56,6 +56,8 @@ pub const Action = enum {
     redraw,
     /// `Ctrl-X o`: move to the other pane.
     other_pane,
+    /// `Ctrl-X Ctrl-S`: save the text to its file.
+    save,
 };
 
 pub const SetTextError = error{
@@ -187,7 +189,11 @@ pub const Editor = struct {
             self.prefix = false;
             self.breakChains();
             self.goal_col = null;
-            return if (key == .insert and key.insert == 'o') .other_pane else .none;
+            return switch (key) {
+                .insert => |cp| if (cp == 'o') .other_pane else .none,
+                .ctrl => |c| if (c == 0x13) .save else .none,
+                else => .none,
+            };
         }
         self.prefix = false;
         const vertical = switch (key) {
@@ -589,6 +595,17 @@ test "Ctrl-X o asks for the other pane, and Ctrl-X with any other key drops that
     // 前置きのあとの `Ctrl-K` も、切り取らずに捨てる。
     _ = try feed(&e, "\x01\x18\x0b");
     try expectMarked("|x", &e);
+}
+
+test "Ctrl-X Ctrl-S asks for a save, and Ctrl-S alone does nothing" {
+    var e = try fromMarked("a|b");
+    defer e.deinit();
+    try testing.expectEqual(Action.none, try feed(&e, "\x13"));
+    try testing.expectEqual(Action.none, try feed(&e, "\x18"));
+    try testing.expectEqual(Action.save, try feed(&e, "\x13"));
+    try expectMarked("a|b", &e);
+    // 前置きは使われたので、続く `Ctrl-S` は保存にならない。
+    try testing.expectEqual(Action.none, try feed(&e, "\x13"));
 }
 
 test "a paste right after Ctrl-X is still a paste" {

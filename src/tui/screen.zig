@@ -5,6 +5,8 @@
 //! (`line_editor/render.zig` と同じ作り)。
 //!
 //! 画面の構成(上から下へ):
+//! - 編集の欄と状態の行(11d。ファイルを開いたときだけ): `split` が、区切り線より上の行を、履歴の欄と分ける。
+//!   この部品は位置を決めるだけで、編集の欄は描かない(`file_pane.zig`)。
 //! - 履歴の欄: 評価の入力と、そこから出たもの(プログラムの出力、結果の値、誤り)を、組ごとに、種別を見分けて
 //!   見せる(`history.History`)。既定では末尾を見せ、`View.scroll` で、末尾から上へ行(画面の行)数だけずらす。
 //! - 区切り線: 1行。上へずらしているときは、ずらした行数と戻り方を書く。
@@ -72,7 +74,8 @@ pub const Layout = struct {
     cols: usize,
     /// 履歴の欄の桁数(折り返しの幅)。右に別の欄(`names.fit`)が並ぶとき、`cols` より小さい。
     history_cols: usize,
-    /// 履歴の欄は 1 行目から `output_rows` 行目まで。
+    /// 履歴の欄は `history_top` 行目から `output_rows` 行。上に編集の欄があるとき(`split`)、1 より大きい。
+    history_top: usize = 1,
     output_rows: usize,
     /// 区切り線の行。画面が小さいときは 0(描かない)。
     separator_row: usize,
@@ -100,6 +103,47 @@ pub fn layout(rows: usize, cols: usize) Layout {
         .input_rows = input_height,
         .small = false,
     };
+}
+
+/// Where the editor pane is: its rows, and the status row below them. Rows are counted from 1.
+pub const EditorArea = struct {
+    top: usize,
+    rows: usize,
+    /// 状態の行(ファイルの名前、変更の印、カーソルの行と桁)。0 は、描かないこと。
+    status_row: usize,
+};
+
+/// The smallest screen that gets the editor pane above the history pane.
+///
+/// Why: この高さで、編集の欄が 3 行、履歴の欄が 2 行になる。それより低いと、どちらかが 1 行になり、
+/// 編集も結果も読めない。低い画面では、焦点のある欄だけを描く(`editorOnly`)。
+pub const min_split_rows: usize = 10;
+
+/// A screen divided with the editor pane: the panes below it, and the editor pane, or null without room for it.
+pub const Split = struct {
+    lay: Layout,
+    editor: ?EditorArea,
+};
+
+/// Divides the rows above the separator of `lay` between the editor pane, its status row and the history pane.
+///
+/// 状態の行を除いた行を半分ずつに分け、端数は編集の欄に回す。区切り線と入力欄は、`lay` のままである。
+/// 画面が小さい(`lay.small`)か、`min_split_rows` に満たないときは、編集の欄を置かず、`lay` を変えない。
+pub fn split(lay: Layout) Split {
+    if (lay.small or lay.rows < min_split_rows) return .{ .lay = lay, .editor = null };
+    const avail = lay.output_rows - 1;
+    const editor_rows = (avail + 1) / 2;
+    var below = lay;
+    below.history_top = editor_rows + 2;
+    below.output_rows = avail - editor_rows;
+    return .{ .lay = below, .editor = .{ .top = 1, .rows = editor_rows, .status_row = editor_rows + 1 } };
+}
+
+/// The editor pane on a screen of `rows` that it takes alone: every row but the last, which is the status row.
+/// 1行の画面では、状態の行を描かない。
+pub fn editorOnly(rows: usize) EditorArea {
+    if (rows < 2) return .{ .top = 1, .rows = 1, .status_row = 0 };
+    return .{ .top = 1, .rows = rows - 1, .status_row = rows };
 }
 
 /// How the history is shown.
@@ -267,7 +311,7 @@ pub fn draw(w: *std.Io.Writer, gpa: Allocator, lay: Layout, h: *const History, v
     const blank = lay.output_rows - shown.rows.len;
     var row: usize = 1;
     while (row <= lay.output_rows) : (row += 1) {
-        try w.print("\x1b[{d};1H", .{row});
+        try w.print("\x1b[{d};1H", .{lay.history_top + row - 1});
         if (lay.small) {
             if (row == 1) try w.writeAll(notice[0..@min(notice.len, lay.cols)]);
         } else if (row > blank) {
@@ -329,6 +373,62 @@ test "layout of a screen one row or one column short is small, with a one-row in
     try testing.expect(zero.small);
     try testing.expectEqual(@as(usize, 1), zero.input_top);
     try testing.expectEqual(@as(usize, 0), zero.output_rows);
+}
+
+test "split puts the editor pane and its status row above the history, and halves the rows above the separator" {
+    const s = split(layout(24, 80));
+    const ed = s.editor orelse return error.TestUnexpectedResult;
+    // 区切り線より上の 20 行から、状態の行を除いた 19 行を、編集の欄 10 行と履歴の欄 9 行に分ける。
+    try testing.expectEqual(EditorArea{ .top = 1, .rows = 10, .status_row = 11 }, ed);
+    try testing.expectEqual(@as(usize, 12), s.lay.history_top);
+    try testing.expectEqual(@as(usize, 9), s.lay.output_rows);
+    // 区切り線と入力欄は、変わらない。
+    try testing.expectEqual(@as(usize, 21), s.lay.separator_row);
+    try testing.expectEqual(@as(usize, 22), s.lay.input_top);
+    try testing.expectEqual(s.lay.rows, ed.rows + 1 + s.lay.output_rows + 1 + s.lay.input_rows);
+}
+
+test "split of the smallest screen that has room for the editor pane, and of one row less" {
+    const s = split(layout(min_split_rows, 80));
+    const ed = s.editor orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(EditorArea{ .top = 1, .rows = 3, .status_row = 4 }, ed);
+    try testing.expectEqual(@as(usize, 5), s.lay.history_top);
+    try testing.expectEqual(@as(usize, 2), s.lay.output_rows);
+    // 1行少ないと、編集の欄を置かず、配置は変えない。
+    const short = split(layout(min_split_rows - 1, 80));
+    try testing.expect(short.editor == null);
+    try testing.expectEqual(layout(min_split_rows - 1, 80), short.lay);
+    // 小さい画面も同じ。
+    try testing.expect(split(layout(24, min_cols - 1)).editor == null);
+}
+
+test "the editor pane alone takes the screen but its last row, which is the status row" {
+    try testing.expectEqual(EditorArea{ .top = 1, .rows = 8, .status_row = 9 }, editorOnly(9));
+    try testing.expectEqual(EditorArea{ .top = 1, .rows = 1, .status_row = 2 }, editorOnly(2));
+    // 1行の画面では、状態の行を描かない。
+    try testing.expectEqual(EditorArea{ .top = 1, .rows = 1, .status_row = 0 }, editorOnly(1));
+    try testing.expectEqual(EditorArea{ .top = 1, .rows = 1, .status_row = 0 }, editorOnly(0));
+}
+
+test "draw puts the history pane below the editor pane, and leaves the rows above it alone" {
+    var h: History = .init(testing.allocator);
+    defer h.deinit();
+    try addEntry(&h, "(+ 1 2)\n", &.{.{ .value, "3\n" }});
+    // 12 行 × 20 桁: 編集の欄 1〜4 行目、状態の行 5 行目、履歴の欄 6〜8 行目、区切り線 9 行目、入力欄 10〜12 行目。
+    const s = split(layout(12, 20));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try draw(&out.writer, testing.allocator, s.lay, &h, .{});
+    try testing.expectEqualStrings(
+        "\x1b[r" ++
+            "\x1b[6;1H\x1b[K" ++
+            "\x1b[7;1H> (+ 1 2)\x1b[K" ++
+            "\x1b[8;1H=> 3\x1b[K" ++
+            "\x1b[9;1H--------------------" ++
+            "\x1b[10;12r" ++
+            "\x1b[10;1H\x1b[J",
+        out.written(),
+    );
 }
 
 /// 区切り線の 40 桁ぶん。
