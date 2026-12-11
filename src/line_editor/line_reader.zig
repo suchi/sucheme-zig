@@ -1433,6 +1433,50 @@ test "OsTerminal that watches the size returns Resized once after the process st
     try testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(st));
 }
 
+test "OsTerminal does not draw again at the first wait after a stop during an evaluation, since begin has drawn (11f)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const pty = try term_posix.Pty.open();
+    defer pty.close();
+    try pty.setSize(24, 80);
+    const rc = linux.fork();
+    if (std.posix.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    if (rc == 0) {
+        _ = linux.setpgid(0, 0);
+        const dfl: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(.TSTP, &dfl, null);
+        // 評価の間のように、代替画面だけを持ち、生モードは無い。そこで止まって、再開した。
+        var alt = term_posix.AltScreen.enter(pty.slave) catch linux.exit_group(98);
+        _ = linux.kill(linux.getpid(), .TSTP);
+        var in: std.Io.Reader = .fixed("");
+        var pt: OsTerminal = .{ .in = &in, .in_fd = pty.slave, .out_fd = pty.slave, .watch_size = true };
+        const t = pt.terminal();
+        t.begin() catch linux.exit_group(97);
+        _ = linux.write(pty.master, "q", 1);
+        const b = t.readByte() catch linux.exit_group(96);
+        if (b != 'q') linux.exit_group(95);
+        t.finish();
+        alt.leave();
+        linux.exit_group(0);
+    }
+    var reaped = false;
+    defer if (!reaped) {
+        _ = linux.kill(@intCast(rc), .KILL);
+        var s: i32 = 0;
+        _ = linux.waitpid(@intCast(rc), &s, 0);
+    };
+    var status: i32 = 0;
+    try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, linux.W.UNTRACED));
+    var st: u32 = @bitCast(status);
+    try testing.expect(linux.W.IFSTOPPED(st));
+    _ = linux.kill(@intCast(rc), .CONT);
+    try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, 0));
+    reaped = true;
+    st = @bitCast(status);
+    try testing.expect(linux.W.IFEXITED(st));
+    try testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(st));
+}
+
 test "OsTerminal that does not watch the size keeps waiting for input, and gives the bytes typed" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const pty = try term_posix.Pty.open();

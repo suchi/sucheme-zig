@@ -820,6 +820,10 @@ test "a stop signal leaves the alternate screen and raw mode before the process 
             // 再開の印が立ち、1回で降りる(読み取りが、画面を描き直すために見る)。
             if (!takeResumed()) linux.exit_group(94);
             if (takeResumed()) linux.exit_group(93);
+            // 次の `Ctrl-Z` にも備えて、ハンドラが入り直している。
+            var now: posix.Sigaction = undefined;
+            posix.sigaction(.TSTP, null, &now);
+            if (now.handler.handler != onStopSignal) linux.exit_group(92);
             linux.exit_group(0);
         }
         var reaped = false;
