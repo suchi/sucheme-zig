@@ -12,6 +12,8 @@ pub const screen = @import("screen.zig");
 pub const names = @import("names.zig");
 pub const caret = @import("caret.zig");
 pub const app = @import("app.zig");
+pub const editor = @import("editor.zig");
+pub const editor_view = @import("editor_view.zig");
 
 test {
     std.testing.refAllDecls(@This());
