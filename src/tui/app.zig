@@ -1564,6 +1564,33 @@ test "a Ctrl-X inside a bracketed paste in the input pane is pasted text, not th
     try testing.expectEqualStrings("", tf.pane.editor.text());
 }
 
+test "Ctrl-X o leaves the selection mode of the names pane, so that keys after the way back go to the editor" {
+    var tf: TestFile = undefined;
+    try tf.init("");
+    defer tf.deinit();
+    tf.pane.focused = false;
+    var script: lr.Script = .{ .bytes = "\x0f\x18o", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var set: NameSet = .{};
+    var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    defer pane.deinit();
+    pane.query = set.query();
+    pane.editor = &editor;
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    // Ctrl-O で選択モードに入ってから、Ctrl-X o で編集の欄へ移る。選択モードが残ると、入力欄へ戻ったときに、
+    // Enter や矢印が名前の欄に取られる。
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expect(tf.pane.focused);
+    try testing.expect(!pane.selection.focused);
+}
+
 test "without a file, Ctrl-X reaches the editor as it did" {
     var script: lr.Script = .{ .bytes = "\x18o", .height = 24, .cols = 80 };
     var hist: history.History = .init(testing.allocator);
