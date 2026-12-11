@@ -539,6 +539,7 @@ pub const Interpreter = struct {
     /// known or is in a file that has a name (`diagnostic` then names the file).
     ///
     /// 行と桁は 1 から数え、桁は文字(コードポイント)で数える。入力は、`beginEval` に渡した文字列である。
+    /// `input_start` を置いた評価では、その位置から数える。
     pub fn diagnosticInputAt(self: *const Interpreter) ?positions_mod.Location {
         const at = self.diagnostic_input orelse return null;
         return at.location;

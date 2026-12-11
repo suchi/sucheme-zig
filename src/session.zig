@@ -42,7 +42,8 @@ pub const Place = sucheme.Interpreter.Place;
 /// Where the text `evalFrom` evaluates comes from: the name of its file, and the place of its first character there.
 ///
 /// エディタが、ファイルの全体か一部(カーソルのある式)を評価するときに渡す(ADR-0061)。名前が空なら、
-/// `eval` と同じく、名前のない入力である。名前の文字列は、評価の間、呼び出し側が持つ。
+/// `eval` と同じく、名前のない入力である。名前の文字列は、評価の間、呼び出し側が持つ。始まりの行と桁は、
+/// どちらも 1 から数える(0 は渡さない)。
 pub const Origin = struct {
     name: []const u8 = "",
     start: Location = .{},
@@ -212,13 +213,21 @@ pub fn eval(self: *Session, source: []const u8, out: *std.Io.Writer) error{Write
 /// 説明の前置きにも名前が付く(`sucheme <file>` の診断と同じ形)。名前と始まりの位置は、この評価だけに効く
 /// (ADR-0061)。
 pub fn evalFrom(self: *Session, source: []const u8, origin: Origin, out: *std.Io.Writer) error{WriteFailed}!Outcome {
+    // 行と桁は 1 から数える。0 は「位置なし」の印(`Spot`)と重なり、誤りの種類で結果が食い違う。
+    std.debug.assert(origin.start.line >= 1 and origin.start.column >= 1);
     const name = self.interp.file_name;
     const start = self.interp.input_start;
-    self.interp.file_name = if (origin.name.len == 0) null else origin.name;
+    const fold_case = self.interp.fold_case;
+    // 空の名前は、名前のない入力である(位置の表に空の名前で記録される。`file_name` の null と同じ扱い)。
+    self.interp.file_name = origin.name;
     self.interp.input_start = origin.start;
+    // `#!fold-case` は、同じポートの後続にだけ効く(R7RS 2.1)。この文字列は、それだけで1つのポートなので、
+    // 畳まずに読み始め(`sucheme <file>` と同じ)、読み終えた状態を REPL の入力に持ち出さない。
+    self.interp.fold_case = false;
     defer {
         self.interp.file_name = name;
         self.interp.input_start = start;
+        self.interp.fold_case = fold_case;
     }
     return self.eval(source, out);
 }
@@ -232,7 +241,8 @@ pub fn diagnostic(self: *const Session) []const u8 {
 /// variable, a syntax error of the reader) or is in a file that has a name.
 ///
 /// 行と桁は 1 から数え、桁は文字(コードポイント)で数える。入力は、`eval` に渡した文字列である(`evalPending`
-/// では `pendingText` だった文字列)。`diagnostic` の前置きと同じ位置を、文字列に頼らず値で返す。
+/// では `pendingText` だった文字列)。`diagnostic` の前置きと同じ位置を、文字列に頼らず値で返す。名前を空にした
+/// `evalFrom` では、渡した始まりの位置から数える。
 pub fn diagnosticAt(self: *const Session) ?positions.Location {
     return self.interp.diagnosticInputAt();
 }
@@ -620,6 +630,28 @@ test "diagnosticPlace gives the place in the input of this evaluation, none for 
     try std.testing.expect(session.diagnosticPlace() != null);
     try std.testing.expectEqual(.finished, try session.evalFrom("1", .{ .name = "c.scm" }, &out.writer));
     try std.testing.expect(session.diagnosticPlace() == null);
+}
+
+test "a fold-case directive in the text of evalFrom does not reach the inputs after it, nor come from those before it" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    // 指令は、同じポートの後続にだけ効く(R7RS 2.1)。evalFrom の文字列は、それだけで1つのポートである。
+    try std.testing.expectEqual(.finished, try session.evalFrom("#!fold-case\n(DEFINE X 1) X", .{ .name = "t.scm" }, &out.writer));
+    try std.testing.expectEqualStrings("1\n", out.written());
+    try std.testing.expectEqual(.failed, try session.eval("(Car '(1))", &out.writer));
+    try std.testing.expectEqualStrings("unbound variable: Car", session.diagnostic());
+    // REPL の入力で立てた指令は、evalFrom の文字列には効かない(ファイルの評価は、畳まずに始まる)。
+    try std.testing.expectEqual(.finished, try session.eval("#!fold-case", &out.writer));
+    try std.testing.expectEqual(.failed, try session.evalFrom("(Car '(1))", .{ .name = "t.scm" }, &out.writer));
+    // 未束縛の変数の参照は位置を持たないので、名前のある評価でも前置きは付かない。
+    try std.testing.expectEqualStrings("unbound variable: Car", session.diagnostic());
+    // REPL の入力の状態は、evalFrom のあとも残る。
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(.finished, try session.eval("(Car '(1))", &out.writer));
+    try std.testing.expectEqualStrings("1\n", out.written());
 }
 
 test "eval after evalFrom reads a nameless input from its first line again" {
