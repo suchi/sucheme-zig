@@ -452,7 +452,8 @@ pub const Interpreter = struct {
             if (self.ctx.heap.shouldCollect()) self.ctx.collectIdle();
             // 読んだものはその行より長生きする。`quote` が定義に渡せるからである。
             const sink: reader.Sink = .{ .heap = &self.ctx.heap, .positions = e.recording };
-            const form = try e.reader.next(e.arena, sink) orelse return .done;
+            const read = e.reader.next(e.arena, sink) catch |err| return self.readFailed(e, err);
+            const form = read orelse return .done;
             // `import` と `define-library` は最上位の形式で、何も表示しない。
             if (library.topLevelForm(&self.ctx, form)) |kind| {
                 // 表と作業領域は上限に数える(ADR-0040)。断られた確保は `OutOfMemory` に見えるので、
@@ -556,7 +557,8 @@ pub const Interpreter = struct {
     /// ものだけを返す。前の入力が展開した呼び出しの位置は、どの入力のものか区別できないので返さない。名前の
     /// 文字列は、次の評価まで有効である(ADR-0061)。
     pub fn diagnosticPlace(self: *const Interpreter) ?Place {
-        // `error_at` は、評価が値を送出して終わったときだけ置かれ、評価の始まりで消える(`startEval`)。
+        // `error_at` は、評価が値を送出して終わったときと、リーダが読めなかったとき(`readFailed`)だけ置かれ、
+        // 評価の始まりで消える(`startEval`)。
         const at = self.error_at orelse return null;
         if (at.file.len == 0 and !at.current) return null;
         return .{ .file = at.file, .location = at.location };
@@ -622,6 +624,28 @@ pub const Interpreter = struct {
             self.error_at = .{ .file = table.fileName(p.file), .location = p.location, .current = true };
         }
         return e;
+    }
+
+    /// Keeps where in the input the reader failed, when `err` is a syntax error, and returns `err`.
+    ///
+    /// 位置は `diagnosticPlace` だけが返す(スライス 11g)。説明の文面(`keepDiagnostic` は、送出された値の
+    /// ない誤りに前置きを付けない)、`diagnosticInputAt` と `diagnosticMessage` は変えない。REPL、`--tui`、
+    /// WASM の出力を変えないためである(ADR-0061 の決定4)。名前は、この評価の位置の表にある写しを使う。
+    fn readFailed(self: *Interpreter, e: *Eval, err: reader.Error) reader.Error {
+        const syntax: reader.SyntaxError = switch (err) {
+            error.OutOfMemory, error.HeapLimit => return err,
+            else => |s| s,
+        };
+        const offset = e.reader.failedAt(syntax);
+        // 読み手の `cursor` は、記録した位置までしか進まず、戻れないので、始まりから数え直す。誤りのときだけである。
+        var cursor: positions_mod.Cursor = .{ .location = self.input_start };
+        const recording = e.recording orelse return err;
+        self.error_at = .{
+            .file = e.table.fileName(recording.file),
+            .location = cursor.locate(e.reader.src, offset),
+            .current = true,
+        };
+        return err;
     }
 
     /// Where the call that raised the value raised is, when it has a place.
