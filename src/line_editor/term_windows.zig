@@ -216,13 +216,32 @@ fn writeConsole(h: Handle, bytes: []const u8) void {
     _ = k32.WriteFile(h, bytes.ptr, @intCast(bytes.len), &n, null);
 }
 
-fn restore(s: Saved) void {
+/// The console calls the restore paths make: kernel32 on Windows.
+///
+/// Why: 戻す経路の呼び出しの順(列を書く、モードを戻す)を、Windows の実機なしで試すため、呼び出しを
+/// 型の引数で差し替えられるようにする。テストは、呼び出しを記録する型を渡す。
+const KernelConsole = struct {
+    fn setMode(h: Handle, mode: u32) void {
+        _ = k32.SetConsoleMode(h, mode);
+    }
+    fn setInputCodePage(cp: u32) void {
+        _ = k32.SetConsoleCP(cp);
+    }
+    fn setOutputCodePage(cp: u32) void {
+        _ = k32.SetConsoleOutputCP(cp);
+    }
+    fn write(h: Handle, bytes: []const u8) void {
+        writeConsole(h, bytes);
+    }
+};
+
+fn restore(comptime C: type, s: Saved) void {
     // 出力のモードを戻す前に書く(VT の処理が有効なうちに、列を解釈させる)。
-    if (paste_enabled.swap(false, .acq_rel)) writeConsole(s.out, bracketed_paste_off);
-    _ = k32.SetConsoleMode(s.in, s.in_mode);
-    _ = k32.SetConsoleMode(s.out, s.out_mode);
-    _ = k32.SetConsoleCP(s.in_cp);
-    _ = k32.SetConsoleOutputCP(s.out_cp);
+    if (paste_enabled.swap(false, .acq_rel)) C.write(s.out, bracketed_paste_off);
+    C.setMode(s.in, s.in_mode);
+    C.setMode(s.out, s.out_mode);
+    C.setInputCodePage(s.in_cp);
+    C.setOutputCodePage(s.out_cp);
 }
 
 /// Puts the console back to the state `RawMode.enter` saved, when raw mode is active.
@@ -231,9 +250,18 @@ fn restore(s: Saved) void {
 /// 入出力を使わない。有効でなければ何もしない。
 pub fn restoreActive() void {
     if (!supported) return;
-    leaveAlternateScreen();
-    if (!active.load(.acquire)) return;
-    restore(active_saved);
+    restoreActiveWith(KernelConsole);
+}
+
+fn restoreActiveWith(comptime C: type) void {
+    // Why: 生モードを先に戻し、そのあとで代替画面を出る。代替画面は、入る前のモード(VT の処理が無効でも
+    // ありうる)を持ち、生モードは、代替画面に入ったあとのモード(VT が有効)を保存している。逆の順にすると、
+    // 最後に生モードの保存したモードが残り、VT の処理が有効なまま、シェルへ戻る。この順なら、括弧つき
+    // 貼り付けを無効にする列も、代替画面を出る列も、VT の処理が有効なうちに書ける。
+    // `swap` で印を降ろすので、このあとで読み取りの側が `RawMode.leave` に進んでも(コンソールの終了
+    // イベントのハンドラは別のスレッドで走る)、保存したモードを戻し直さない。
+    if (active.swap(false, .acq_rel)) restore(C, active_saved);
+    leaveAlternateScreen(C);
 }
 
 /// 代替画面に入る、出る列(`term_posix.zig` と同じ)。
@@ -250,10 +278,10 @@ var alt_saved_mode: u32 = 0;
 ///
 /// 終了イベントのハンドラ(別のスレッドで走る)からも呼ばれるので、メモリの確保や標準ライブラリの
 /// 入出力を使わない。出る列は、VT の処理が有効なうちに書き、そのあとでモードを戻す。
-fn leaveAlternateScreen() void {
+fn leaveAlternateScreen(comptime C: type) void {
     if (!alt_active.swap(false, .acq_rel)) return;
-    writeConsole(alt_out, alt_screen_off);
-    _ = k32.SetConsoleMode(alt_out, alt_saved_mode);
+    C.write(alt_out, alt_screen_off);
+    C.setMode(alt_out, alt_saved_mode);
 }
 
 /// コンソールの終了イベントのハンドラを使っている持ち主の数(`RawMode` と `AltScreen`)。
@@ -302,7 +330,7 @@ pub const AltScreen = struct {
         if (!supported) return;
         if (self.left) return;
         self.left = true;
-        leaveAlternateScreen();
+        leaveAlternateScreen(KernelConsole);
         releaseCtrlHandler();
     }
 };
@@ -361,7 +389,7 @@ pub const RawMode = struct {
         active_saved = saved;
         active.store(true, .release);
         errdefer {
-            restore(saved);
+            restore(KernelConsole, saved);
             active.store(false, .release);
         }
         // Why: VT の入力は、入力のコードページの文字として届く。UTF-8 にしないと、ASCII でない文字が
@@ -378,10 +406,14 @@ pub const RawMode = struct {
     pub fn leave(self: *RawMode) void {
         if (!supported) return;
         if (self.left) return;
-        self.left = true;
-        restore(self.saved);
+        self.leaveWith(KernelConsole);
         releaseCtrlHandler();
-        active.store(false, .release);
+    }
+
+    fn leaveWith(self: *RawMode, comptime C: type) void {
+        self.left = true;
+        // `restoreActive` が先に戻していたら(印が降りていたら)、戻し直さない。
+        if (active.swap(false, .acq_rel)) restore(C, self.saved);
     }
 
     /// Turns bracketed paste on, on the console `out`. `leave`, a console event and `restoreActive`
@@ -546,4 +578,119 @@ test "on Windows, enter refuses a handle that is not a console, and leaves nothi
 
 test "restoreActive does nothing when raw mode is not active" {
     restoreActive();
+}
+
+/// A console that records what the restore paths do, so their order can be tried on any OS.
+///
+/// 出力のモードを追い、VT の処理が無効な間に列を書いたら数える(そのとき、列は解釈されずに文字として出る)。
+const RecordingConsole = struct {
+    const in_handle: Handle = @ptrFromInt(0x10);
+    const out_handle: Handle = @ptrFromInt(0x20);
+    var in_mode: u32 = 0;
+    var out_mode: u32 = 0;
+    var writes_without_vt: usize = 0;
+    var written_buf: [256]u8 = undefined;
+    var written_len: usize = 0;
+
+    fn reset(in_m: u32, out_m: u32) void {
+        in_mode = in_m;
+        out_mode = out_m;
+        writes_without_vt = 0;
+        written_len = 0;
+    }
+    fn written() []const u8 {
+        return written_buf[0..written_len];
+    }
+    fn setMode(h: Handle, mode: u32) void {
+        if (h == in_handle) in_mode = mode;
+        if (h == out_handle) out_mode = mode;
+    }
+    fn setInputCodePage(cp: u32) void {
+        _ = cp;
+    }
+    fn setOutputCodePage(cp: u32) void {
+        _ = cp;
+    }
+    fn write(h: Handle, bytes: []const u8) void {
+        if (h != out_handle) return;
+        if (out_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0) writes_without_vt += 1;
+        @memcpy(written_buf[written_len..][0..bytes.len], bytes);
+        written_len += bytes.len;
+    }
+};
+
+/// The output mode of the console before the TUI started, in these tests: VT processing off.
+const original_in_mode: u32 = ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
+const original_out_mode: u32 = ENABLE_PROCESSED_OUTPUT | 0x0002;
+
+/// Puts the process state where it is while the TUI reads a line: `AltScreen.enter` saved the original output
+/// mode and turned VT processing on, then `RawMode.enter` saved that mode and turned on raw mode and bracketed
+/// paste. Returns the `RawMode` the reader holds.
+fn setUpReadingInTui() RawMode {
+    alt_out = RecordingConsole.out_handle;
+    alt_saved_mode = original_out_mode;
+    alt_active.store(true, .release);
+    const saved: Saved = .{
+        .in = RecordingConsole.in_handle,
+        .out = RecordingConsole.out_handle,
+        .in_mode = original_in_mode,
+        .out_mode = rawOutputMode(original_out_mode),
+        .in_cp = 437,
+        .out_cp = 437,
+    };
+    active_saved = saved;
+    active.store(true, .release);
+    paste_enabled.store(true, .release);
+    RecordingConsole.reset(rawInputMode(original_in_mode), rawOutputMode(original_out_mode));
+    return .{ .saved = saved };
+}
+
+fn tearDownTuiState() void {
+    alt_active.store(false, .release);
+    active.store(false, .release);
+    paste_enabled.store(false, .release);
+}
+
+test "a panic or a console event while the TUI reads a line puts the original output mode back (ADR-0060 decision 3)" {
+    _ = setUpReadingInTui();
+    defer tearDownTuiState();
+    restoreActiveWith(RecordingConsole);
+    try testing.expectEqual(original_out_mode, RecordingConsole.out_mode);
+    try testing.expectEqual(original_in_mode, RecordingConsole.in_mode);
+    // 列は、どちらも VT の処理が有効なうちに書く。
+    try testing.expectEqual(@as(usize, 0), RecordingConsole.writes_without_vt);
+    try testing.expectEqualStrings(bracketed_paste_off ++ alt_screen_off, RecordingConsole.written());
+}
+
+test "the reader leaving raw mode after a console event has restored the console does not turn VT processing back on" {
+    // コンソールの終了イベントのハンドラは別のスレッドで走り、その間に、読み取りが失敗した主のスレッドが
+    // `RawMode.leave` に進みうる。
+    var raw = setUpReadingInTui();
+    defer tearDownTuiState();
+    restoreActiveWith(RecordingConsole);
+    raw.leaveWith(RecordingConsole);
+    try testing.expectEqual(original_out_mode, RecordingConsole.out_mode);
+    try testing.expectEqualStrings(bracketed_paste_off ++ alt_screen_off, RecordingConsole.written());
+}
+
+test "the normal way out of the TUI, leaving raw mode and then the alternate screen, puts the original output mode back" {
+    var raw = setUpReadingInTui();
+    defer tearDownTuiState();
+    raw.leaveWith(RecordingConsole);
+    try testing.expectEqual(rawOutputMode(original_out_mode), RecordingConsole.out_mode);
+    leaveAlternateScreen(RecordingConsole);
+    try testing.expectEqual(original_out_mode, RecordingConsole.out_mode);
+    try testing.expectEqual(@as(usize, 0), RecordingConsole.writes_without_vt);
+    try testing.expectEqualStrings(bracketed_paste_off ++ alt_screen_off, RecordingConsole.written());
+}
+
+test "a panic or a console event while the TUI evaluates, with raw mode left, puts the original output mode back" {
+    var raw = setUpReadingInTui();
+    defer tearDownTuiState();
+    raw.leaveWith(RecordingConsole);
+    RecordingConsole.reset(original_in_mode, rawOutputMode(original_out_mode));
+    restoreActiveWith(RecordingConsole);
+    try testing.expectEqual(original_out_mode, RecordingConsole.out_mode);
+    try testing.expectEqual(@as(usize, 0), RecordingConsole.writes_without_vt);
+    try testing.expectEqualStrings(alt_screen_off, RecordingConsole.written());
 }
