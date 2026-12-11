@@ -345,6 +345,14 @@ pub fn waitReadable(in: Handle, timeout_ms: u32) bool {
     return readableAfterWait(k32.WaitForSingleObject(in, timeout_ms));
 }
 
+/// Reports whether the process stopped and went on again: never, on the Windows console.
+///
+/// `term_posix.zig` の `takeResumed` と同じ形の境界である。Windows のコンソールには、`SIGTSTP` にあたる
+/// 一時停止が無い。
+pub fn takeResumed() bool {
+    return false;
+}
+
 /// Whether the result of `WaitForSingleObject` lets the caller go on to read.
 ///
 /// 時間切れ(`WAIT_TIMEOUT`)のときだけ偽を返す。待ちが失敗したとき(`WAIT_FAILED`)も真を返し、呼び出し側は
