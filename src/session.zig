@@ -248,10 +248,12 @@ pub fn diagnosticAt(self: *const Session) ?positions.Location {
 }
 
 /// Where the error the last evaluation ended with was raised, with the name of its file, or null when that is not
-/// known (an unbound variable, a syntax error of the reader) or is in an earlier input that has no name.
+/// known (an unbound variable) or is in an earlier input that has no name.
 ///
 /// 名前のあるファイル(`evalFrom` の名前、ライブラリのファイル)の位置も返す。名前のない入力の位置は、
 /// `diagnosticAt` と同じものを、名前を空にして返す。名前の文字列は、次の評価まで有効である(ADR-0061)。
+/// リーダの誤りの位置も返す(失敗したトークンの始まり、開いたデータの中で入力が尽きたときはそのデータの始まり。
+/// スライス 11g)。こちらは `diagnosticAt` が返さず、説明の前置きにも付かない(REPL と WASM の文面を変えない)。
 pub fn diagnosticPlace(self: *const Session) ?Place {
     return self.interp.diagnosticPlace();
 }
@@ -620,11 +622,11 @@ test "diagnosticPlace gives the place in the input of this evaluation, none for 
     try std.testing.expectEqual(.finished, try session.eval("(define (f x) (car x))", &out.writer));
     try std.testing.expectEqual(.failed, try session.eval("(f 5)", &out.writer));
     try std.testing.expect(session.diagnosticPlace() == null);
-    // 位置の無い誤り(未束縛の変数、リーダの誤り)は、返さない。
+    // 位置の無い誤り(未束縛の変数)は、返さない。リーダの誤りの位置は返す(スライス 11g)。
     try std.testing.expectEqual(.failed, try session.evalFrom("(foo)", .{ .name = "c.scm" }, &out.writer));
     try std.testing.expect(session.diagnosticPlace() == null);
     try std.testing.expectEqual(.failed, try session.evalFrom("\n)", .{ .name = "c.scm" }, &out.writer));
-    try std.testing.expect(session.diagnosticPlace() == null);
+    try expectPlace(&session, "c.scm", 2, 1);
     // 成功した評価のあとには、残らない。
     try std.testing.expectEqual(.failed, try session.evalFrom("(car 1)", .{ .name = "c.scm" }, &out.writer));
     try std.testing.expect(session.diagnosticPlace() != null);
@@ -652,6 +654,54 @@ test "a fold-case directive in the text of evalFrom does not reach the inputs af
     out.clearRetainingCapacity();
     try std.testing.expectEqual(.finished, try session.eval("(Car '(1))", &out.writer));
     try std.testing.expectEqualStrings("1\n", out.written());
+}
+
+test "a syntax error of the reader gives its place through diagnosticPlace only, and keeps the description and diagnosticAt as they were" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    // 余った `)` は、そのトークンの位置である。前の形式は、評価されたあとである。
+    try std.testing.expectEqual(.failed, try session.evalFrom("(define x 1)\n  x)", .{ .name = "r.scm", .start = .{ .line = 5, .column = 1 } }, &out.writer));
+    try std.testing.expectEqualStrings("1\n", out.written());
+    try expectPlace(&session, "r.scm", 6, 4);
+    // 説明の文面、`diagnosticAt`、`diagnosticMessage` は変えない(REPL、`--tui`、WASM の出力を変えない)。
+    try std.testing.expectEqualStrings("unexpected )", session.diagnostic());
+    try std.testing.expectEqualStrings("unexpected )", session.diagnosticMessage());
+    try std.testing.expect(session.diagnosticAt() == null);
+    // 名前のない入力でも、位置は名前を空にして返る。`diagnosticAt` は、これまでどおり返さない。
+    try std.testing.expectEqual(.failed, try session.eval("1 )", &out.writer));
+    try expectPlace(&session, "", 1, 3);
+    try std.testing.expect(session.diagnosticAt() == null);
+    try std.testing.expectEqualStrings("unexpected )", session.diagnostic());
+}
+
+test "the place of a syntax error of the reader is the token that failed, or the datum that the input ended in" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    // 入力が、開いたデータの中で尽きたときは、その最も外側のデータの始まりである(閉じ忘れの括弧)。
+    try std.testing.expectEqual(.failed, try session.evalFrom("1\n(define (f)\n  (+ 1", .{ .name = "s.scm" }, &out.writer));
+    try std.testing.expectEqualStrings("unexpected end of input", session.diagnostic());
+    try expectPlace(&session, "s.scm", 2, 1);
+    // トークンの中で尽きたときは、そのトークンの始まりである(閉じていない文字列、ブロックコメント)。
+    try std.testing.expectEqual(.failed, try session.evalFrom("(display \"abc", .{ .name = "s.scm" }, &out.writer));
+    try expectPlace(&session, "s.scm", 1, 10);
+    try std.testing.expectEqual(.failed, try session.evalFrom("1 #| x", .{ .name = "s.scm" }, &out.writer));
+    try expectPlace(&session, "s.scm", 1, 3);
+    // 読めないトークンは、その始まりである。始まりの桁は、1 行目にだけ効く。
+    try std.testing.expectEqual(.failed, try session.evalFrom("1 #\\nosuch", .{ .name = "s.scm", .start = .{ .line = 3, .column = 7 } }, &out.writer));
+    try std.testing.expectEqualStrings("invalid character", session.diagnostic());
+    try expectPlace(&session, "s.scm", 3, 9);
+    try std.testing.expectEqual(.failed, try session.evalFrom("1\n  #!bogus", .{ .name = "s.scm", .start = .{ .line = 3, .column = 7 } }, &out.writer));
+    try expectPlace(&session, "s.scm", 4, 3);
+    // データを読み終えてから見つかる誤り(リテラルの外の循環)は、そのデータの始まりである。
+    try std.testing.expectEqual(.failed, try session.evalFrom("1\n #0=(a . #0#)", .{ .name = "s.scm" }, &out.writer));
+    try std.testing.expectEqualStrings("circular reference outside a literal", session.diagnostic());
+    try expectPlace(&session, "s.scm", 2, 2);
 }
 
 test "eval after evalFrom reads a nameless input from its first line again" {

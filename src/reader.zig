@@ -417,6 +417,12 @@ pub const Reader = struct {
     /// How far into `src` the lines and columns have been counted.
     /// 位置を記録しない読み手は、数えない。
     cursor: positions_mod.Cursor = .{},
+    /// Where in `src` the token being read starts: the place a syntax error is reported at (`failedAt`).
+    token_start: usize = 0,
+    /// Where in `src` the outermost datum being read starts.
+    /// 入力が開いたデータの中で尽きたとき(閉じ忘れの括弧)と、データを読み終えてから見つかる誤り(ラベル、
+    /// 循環)の位置にする(スライス 11g)。
+    datum_start: usize = 0,
 
     pub fn init(src: []const u8) Reader {
         return .{ .src = src };
@@ -430,6 +436,17 @@ pub const Reader = struct {
         var state: ResumeState = .{};
         defer state.deinit(sink.heap, scratch);
         return self.nextFrom(&state, scratch, sink);
+    }
+
+    /// Where in `src` the syntax error `e` that `next` returned is: the start of the token that failed, or of the
+    /// outermost datum when the input ended inside it after its last token.
+    ///
+    /// エディタが、誤りの位置へ移るために使う(スライス 11g)。`next` の失敗の直後にだけ意味がある。
+    pub fn failedAt(self: *const Reader, e: SyntaxError) usize {
+        // トークンの外で入力が尽きた(閉じ忘れの括弧、未完の略記)なら、開いていたデータの始まりである。
+        // トークンの中で尽きた(閉じていない文字列、ブロックコメント)なら、そのトークンの始まりである。
+        if (e == error.Incomplete and self.token_start == self.src.len) return self.datum_start;
+        return self.token_start;
     }
 
     /// `next` that keeps what is open in `state`, so that a call that stops with `Incomplete` can be
@@ -480,6 +497,8 @@ pub const Reader = struct {
             state.mark = self.pos;
             state.fold_case = self.fold_case;
             try self.skipAtmosphere();
+            self.token_start = self.pos;
+            if (open.items.len == 0) self.datum_start = self.pos;
             if (self.pos == self.src.len) {
                 if (open.items.len == 0) return null;
                 // 空白とコメントと指令を読み終えた位置から再開する。
@@ -605,6 +624,8 @@ pub const Reader = struct {
                 continue;
             }
             if (open.items.len == 0) {
+                // ここから先の誤りは、データ全体についてのものなので、データの始まりで報告する。
+                self.token_start = self.datum_start;
                 try labels.resolve(scratch, datum);
                 // 循環は、読み終える前のラベルへの参照(目印)からしか生まれないので、目印を
                 // 置いたデータだけを検査する。
@@ -693,8 +714,11 @@ pub const Reader = struct {
             } else if (isWhitespace(c)) {
                 self.pos += 1;
             } else if (std.mem.startsWith(u8, self.src[self.pos..], "#|")) {
+                // 閉じていないブロックコメントと、読めない指令は、その始まりで報告する(`failedAt`)。
+                self.token_start = self.pos;
                 try self.skipBlockComment();
             } else if (std.mem.startsWith(u8, self.src[self.pos..], "#!")) {
+                self.token_start = self.pos;
                 try self.directive();
             } else {
                 return;
@@ -1890,6 +1914,40 @@ test "next reports ` , and ,@ with nothing after them, as it does for '" {
     for ([_][]const u8{ "`", ",", ",@", "(a `", "(a ,@", "#(,", "`,@" }) |src| {
         var r: Reader = .init(src);
         try std.testing.expectError(error.Incomplete, r.next(a, f.sink()));
+    }
+}
+
+test "failedAt is the token that failed, or the outermost datum when the input ended inside it" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const Case = struct { src: []const u8, at: usize };
+    for ([_]Case{
+        // トークンの誤りは、そのトークンの始まりである。
+        .{ .src = "(a))", .at = 3 },
+        .{ .src = "1 #\\nosuch", .at = 2 },
+        .{ .src = "(a . )", .at = 5 },
+        .{ .src = "(a `)", .at = 4 },
+        .{ .src = " #!bogus", .at = 1 },
+        // トークンの中で尽きたら、そのトークンの始まりである。
+        .{ .src = "(display \"abc", .at = 9 },
+        .{ .src = "(a #| b", .at = 3 },
+        // トークンの外で尽きたら、開いていた最も外側のデータの始まりである。
+        .{ .src = "x (a (b", .at = 2 },
+        .{ .src = "x '", .at = 2 },
+        .{ .src = "x #(1 2", .at = 2 },
+        // データを読み終えてから見つかる誤りは、そのデータの始まりである。
+        .{ .src = "x  #0=(a . #0#)", .at = 3 },
+    }) |c| {
+        var r: Reader = .init(c.src);
+        const e = while (true) {
+            _ = (r.next(a, f.sink()) catch |err| break err) orelse return error.TestExpectedError;
+        };
+        const syntax: SyntaxError = switch (e) {
+            error.OutOfMemory, error.HeapLimit => return e,
+            else => |s| s,
+        };
+        try std.testing.expectEqual(c.at, r.failedAt(syntax));
     }
 }
 
