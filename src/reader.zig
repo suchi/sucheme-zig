@@ -420,8 +420,8 @@ pub const Reader = struct {
     /// Where in `src` the token being read starts: the place a syntax error is reported at (`failedAt`).
     token_start: usize = 0,
     /// Where in `src` the outermost datum being read starts.
-    /// 入力が開いたデータの中で尽きたとき(閉じ忘れの括弧)と、データを読み終えてから見つかる誤り(ラベル、
-    /// 循環)の位置にする(スライス 11g)。
+    /// 入力が開いたデータの中で尽きたとき(閉じ忘れの括弧)と、データを読み終えてから見つかる誤り(リテラルの
+    /// 外の循環)の位置にする(スライス 11g)。ラベルの誤りは読んでいる途中で見つかるので、ここは使わない。
     datum_start: usize = 0,
 
     pub fn init(src: []const u8) Reader {
@@ -442,6 +442,8 @@ pub const Reader = struct {
     /// outermost datum when the input ended inside it after its last token.
     ///
     /// エディタが、誤りの位置へ移るために使う(スライス 11g)。`next` の失敗の直後にだけ意味がある。
+    /// データを読み終えてから見つかる誤り(リテラルの外の循環)は、そのデータの始まりである。
+    /// バイトベクタの要素が複合データで、バイトでないときは、要素の始まりでなく、要素の最後のトークンである。
     pub fn failedAt(self: *const Reader, e: SyntaxError) usize {
         // トークンの外で入力が尽きた(閉じ忘れの括弧、未完の略記)なら、開いていたデータの始まりである。
         // トークンの中で尽きた(閉じていない文字列、ブロックコメント)なら、そのトークンの始まりである。
@@ -1929,6 +1931,12 @@ test "failedAt is the token that failed, or the outermost datum when the input e
         .{ .src = "(a . )", .at = 5 },
         .{ .src = "(a `)", .at = 4 },
         .{ .src = " #!bogus", .at = 1 },
+        // ラベルの誤りは、読んでいる途中で見つかるので、見つけたトークンの始まりである。
+        .{ .src = "(a #5#)", .at = 3 },
+        .{ .src = "(a #0=#0#)", .at = 6 },
+        // バイトベクタの要素が複合データなら、要素の始まりでなく、要素の最後のトークンである。
+        .{ .src = "#u8(1 (2))", .at = 8 },
+        .{ .src = "#u8(1 'a)", .at = 7 },
         // トークンの中で尽きたら、そのトークンの始まりである。
         .{ .src = "(display \"abc", .at = 9 },
         .{ .src = "(a #| b", .at = 3 },

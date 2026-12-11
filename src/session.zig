@@ -253,7 +253,8 @@ pub fn diagnosticAt(self: *const Session) ?positions.Location {
 /// 名前のあるファイル(`evalFrom` の名前、ライブラリのファイル)の位置も返す。名前のない入力の位置は、
 /// `diagnosticAt` と同じものを、名前を空にして返す。名前の文字列は、次の評価まで有効である(ADR-0061)。
 /// リーダの誤りの位置も返す(失敗したトークンの始まり、開いたデータの中で入力が尽きたときはそのデータの始まり。
-/// スライス 11g)。こちらは `diagnosticAt` が返さず、説明の前置きにも付かない(REPL と WASM の文面を変えない)。
+/// スライス 11g)。データを読み終えてから見つかる誤り(リテラルの外の循環)は、そのデータの始まりである
+/// (`Reader.failedAt`)。こちらは `diagnosticAt` が返さず、説明の前置きにも付かない(REPL と WASM の文面を変えない)。
 pub fn diagnosticPlace(self: *const Session) ?Place {
     return self.interp.diagnosticPlace();
 }
