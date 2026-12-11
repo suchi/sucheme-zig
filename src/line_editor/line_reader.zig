@@ -190,7 +190,12 @@ pub const OsTerminal = struct {
             term_os.RawMode.enter(self.in_fd)) catch return error.Unavailable;
         // 括弧つき貼り付け(9d)。戻すのは `RawMode.leave`、信号、panic の復元で、生モードと同じ経路である。
         self.raw.?.enableBracketedPaste(self.out_fd);
-        if (self.watch_size) self.last_size = self.currentSize();
+        if (self.watch_size) {
+            self.last_size = self.currentSize();
+            // 読み始めには、包む側が画面の全体を描くので、評価の間に止まって再開した印は、ここで捨てる
+            // (残すと、最初の待ちで、もう1回描き直す)。
+            _ = term_os.takeResumed();
+        }
     }
 
     fn finishFn(ctx: *anyopaque) void {
@@ -208,7 +213,13 @@ pub const OsTerminal = struct {
         }
         const raw = &(self.raw orelse return null);
         if (self.watch_size) {
-            while (!term_os.waitReadable(self.in_fd, watch_interval_ms)) {
+            while (true) {
+                const ready = term_os.waitReadable(self.in_fd, watch_interval_ms);
+                // Why: 止まって再開したあと(`SIGTSTP`。スライス 11f)は、止まっている間にシェルが画面に書いたので、
+                // 大きさが同じでも、全体を描き直す。待ちの結果より先に見る。止める信号は、待ちを中断して
+                // 真を返させうる(`term_posix.waitReadable`)し、入力が溜まっていても描き直しを先にする。
+                if (term_os.takeResumed()) return error.Resized;
+                if (ready) break;
                 const now = self.currentSize();
                 if (now[0] != self.last_size[0] or now[1] != self.last_size[1]) {
                     self.last_size = now;
@@ -1372,6 +1383,54 @@ test "OsTerminal that watches the size returns Resized on a change of either sid
     // 変化が無ければ、続けて `Resized` にならない。次の入力は、バイトとして届く。
     try testing.expectEqual(@as(usize, 1), std.os.linux.write(pty.master, "y", 1));
     try testing.expectEqual(@as(?u8, 'y'), try t.readByte());
+}
+
+test "OsTerminal that watches the size returns Resized once after the process stopped and went on again (11f)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const pty = try term_posix.Pty.open();
+    defer pty.close();
+    try pty.setSize(24, 80);
+    const rc = linux.fork();
+    if (std.posix.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    if (rc == 0) {
+        // 子: 自分のプロセスグループに移る(孤立したグループの `SIGTSTP` は止まらない。`term_posix.zig` の
+        // 同種の試験と同じ理由)。
+        _ = linux.setpgid(0, 0);
+        const dfl: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(.TSTP, &dfl, null);
+        var in: std.Io.Reader = .fixed("");
+        var pt: OsTerminal = .{ .in = &in, .in_fd = pty.slave, .out_fd = pty.slave, .watch_size = true };
+        const t = pt.terminal();
+        t.begin() catch linux.exit_group(98);
+        // 打ったバイトが届いている。読む前に、外から止められて、再開した。大きさは変わっていない。
+        // Why: 入力を先に置くのは、印を見ない読み取りが、`Resized` で戻らずに入力を待ち続けて、試験が
+        // 止まらないようにするためである(そのときは、バイトが返り、97 で終わる)。
+        _ = linux.write(pty.master, "q", 1);
+        _ = linux.kill(linux.getpid(), .TSTP);
+        if (t.readByte()) |_| linux.exit_group(97) else |e| if (e != error.Resized) linux.exit_group(96);
+        // 印は1回で降りる。次は、打ったバイトが届く。
+        const b = t.readByte() catch linux.exit_group(95);
+        if (b != 'q') linux.exit_group(94);
+        t.finish();
+        linux.exit_group(0);
+    }
+    var reaped = false;
+    defer if (!reaped) {
+        _ = linux.kill(@intCast(rc), .KILL);
+        var s: i32 = 0;
+        _ = linux.waitpid(@intCast(rc), &s, 0);
+    };
+    var status: i32 = 0;
+    try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, linux.W.UNTRACED));
+    var st: u32 = @bitCast(status);
+    try testing.expect(linux.W.IFSTOPPED(st));
+    _ = linux.kill(@intCast(rc), .CONT);
+    try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, 0));
+    reaped = true;
+    st = @bitCast(status);
+    try testing.expect(linux.W.IFEXITED(st));
+    try testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(st));
 }
 
 test "OsTerminal that does not watch the size keeps waiting for input, and gives the bytes typed" {
