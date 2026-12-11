@@ -124,9 +124,11 @@ pub const Editor = struct {
     }
 
     /// Records the present text as saved, so that `isModified` is false until the next change.
+    /// 失敗したときは、前に保存した版を残す。
     pub fn markSaved(self: *Editor) Allocator.Error!void {
+        try self.saved.ensureTotalCapacity(self.gpa, self.buf.text().len);
         self.saved.clearRetainingCapacity();
-        try self.saved.appendSlice(self.gpa, self.buf.text());
+        self.saved.appendSliceAssumeCapacity(self.buf.text());
     }
 
     /// Replaces the whole text, puts the cursor at the start and forgets the undo records. The new text is
@@ -945,6 +947,40 @@ test "the modified mark follows the text: set by an edit, cleared by markSaved a
     _ = try feed(&e, "\x1f"); // 保存したあとの取り消しは、保存した版からの変更である
     try testing.expect(e.isModified());
     try e.setText("new");
+    try testing.expect(!e.isModified());
+}
+
+test "the modified mark compares the bytes, not only the length" {
+    // 長さの同じ別のテキスト: 入れ替えと、1文字を消して別の1文字を打つ編集。
+    var e = try fromMarked("ab|");
+    defer e.deinit();
+    _ = try feed(&e, "\x14");
+    try expectMarked("ba|", &e);
+    try testing.expect(e.isModified());
+    var f = try fromMarked("ab|");
+    defer f.deinit();
+    _ = try feed(&f, "\x7fc");
+    try expectMarked("ac|", &f);
+    try testing.expect(f.isModified());
+}
+
+test "a markSaved that fails to allocate keeps the earlier saved text" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var e: Editor = .init(failing.allocator());
+    defer e.deinit();
+    try e.setText("ab");
+    // 保存した版の容量(確保のときに多めに取られる)を超える長さにする。
+    const long: [200]u8 = @splat('x');
+    _ = try feed(&e, "\x1b>\x1b[200~" ++ long ++ "\x1b[201~");
+    // 新しい確保と、その場での拡張の両方を失敗させる。
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try testing.expectError(error.OutOfMemory, e.markSaved());
+    // 保存した版は "ab" のままなので、取り消しで戻せば変更は無い。
+    try testing.expect(e.isModified());
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    _ = try feed(&e, "\x1f");
     try testing.expect(!e.isModified());
 }
 

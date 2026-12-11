@@ -12,10 +12,12 @@
 //! - 最後の行の改行の有無は、バッファのテキストの末尾の LF として、そのまま残る(読み込みと保存で変えない)。
 //! - ファイルが無いときは、空のテキストで開き、保存で作る(決定1)。
 //!
-//! 保存は、同じディレクトリの一時ファイルに書いてから、元の名前へ改名する(`std.Io.Dir.createFileAtomic`)。
-//! 書き込みの途中で止まっても、元のファイルは壊れない。一時ファイルには、元のファイルの許可(permissions)を
-//! 付ける。所有者は引き継がない。元の名前がシンボリックリンクのときは、リンクが通常のファイルに置き換わる
-//! (改名の性質)。Windows での改名の動作は、実機では確かめていない(計画書 0033 の決定9)。
+//! 保存は、同じディレクトリの一時ファイルに書き、ディスクへ書き出してから、元の名前へ改名する
+//! (`std.Io.Dir.createFileAtomic`)。書き込みの途中で止まっても、元のファイルは壊れない。一時ファイルには、
+//! 作ったあとに、元のファイルの許可(permissions)を付け直す(umask の影響を受けない)。新しいファイルの許可は
+//! 固定しない。所有者は引き継がない。改名で置き換えるので、元の名前がシンボリックリンクのときはリンクが通常の
+//! ファイルに置き換わり、ハードリンクは切れる。Windows での改名と許可の付け直しの動作は、実機では確かめて
+//! いない(計画書 0033 の決定9)。
 
 const std = @import("std");
 const editor = @import("editor.zig");
@@ -144,7 +146,8 @@ pub fn load(gpa: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) LoadE
 }
 
 pub const SaveError = EncodeError || std.Io.Dir.CreateFileAtomicError || std.Io.File.Writer.Error ||
-    std.Io.File.Atomic.ReplaceError || std.Io.Dir.StatFileError;
+    std.Io.File.Atomic.ReplaceError || std.Io.Dir.StatFileError || std.Io.File.SetPermissionsError ||
+    std.Io.File.SyncError;
 
 /// Writes `text` (whose lines end with LF) to the file `path` in `dir`, with the lines ending as `line_ending`
 /// says. The file is written in full to a temporary file in the same directory, which then takes its name.
@@ -152,13 +155,19 @@ pub const SaveError = EncodeError || std.Io.Dir.CreateFileAtomicError || std.Io.
 pub fn save(gpa: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, text: []const u8, line_ending: LineEnding) SaveError!void {
     const bytes = try encode(gpa, text, line_ending);
     defer gpa.free(bytes);
-    const permissions: std.Io.File.Permissions = if (dir.statFile(io, path, .{})) |st| st.permissions else |e| switch (e) {
-        error.FileNotFound => .default_file,
+    // 新しいファイルの許可は固定しない(既定の許可から、プロセスの umask を引いたもの)。
+    const original: ?std.Io.File.Permissions = if (dir.statFile(io, path, .{})) |st| st.permissions else |e| switch (e) {
+        error.FileNotFound => null,
         else => |other| return other,
     };
-    var atomic = try dir.createFileAtomic(io, path, .{ .permissions = permissions, .replace = true });
+    var atomic = try dir.createFileAtomic(io, path, .{ .permissions = original orelse .default_file, .replace = true });
     defer atomic.deinit(io);
+    // Why: 作るときの許可は umask で削られる(0o664 が 0o644 になる)。元のファイルの許可を、作ったあとに
+    // 付け直す(umask の影響を受けない)。
+    if (original) |p| try atomic.file.setPermissions(io, p);
     try atomic.file.writeStreamingAll(io, bytes);
+    // 改名の前に、中身をディスクに書き出す(電源断のあとに、改名だけが残って中身が空になるのを防ぐ)。
+    try atomic.file.sync(io);
     try atomic.replace(io);
 }
 
@@ -278,7 +287,8 @@ test "save writes the file with its line endings, creates a missing one, and kee
     try testing.expectEqualStrings("x\n", created);
 
     if (@import("builtin").os.tag != .windows) {
-        const mode: std.Io.File.Permissions = .fromMode(0o600);
+        // グループに書き込みを許す許可は、作るときの umask(多くは 0o022)で削られるので、付け直しを確かめられる。
+        const mode: std.Io.File.Permissions = .fromMode(0o664);
         try tmp.dir.setFilePermissions(io, "f.scm", mode, .{});
         try save(testing.allocator, io, tmp.dir, "f.scm", "again\n", .crlf);
         const st = try tmp.dir.statFile(io, "f.scm", .{});
