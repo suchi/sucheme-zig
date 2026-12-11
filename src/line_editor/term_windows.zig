@@ -140,6 +140,9 @@ const k32 = struct {
 };
 
 const WAIT_OBJECT_0: u32 = 0;
+const WAIT_ABANDONED: u32 = 0x00000080;
+const WAIT_TIMEOUT: u32 = 0x00000102;
+const WAIT_FAILED: u32 = 0xFFFFFFFF;
 
 const ERROR_BROKEN_PIPE: u32 = 109;
 
@@ -308,9 +311,19 @@ pub const AltScreen = struct {
 ///
 /// 入力のハンドルは、読めるイベントが溜まると待ちを抜ける。キー以外のイベントでも抜けうるかは、
 /// 実機では確かめていない(抜けたあとの `ReadFile` が止まる可能性は、9y と同じく未確認である)。
+/// 待ちが失敗したときも、真を返す(`readableAfterWait`)。
 pub fn waitReadable(in: Handle, timeout_ms: u32) bool {
     if (!supported) return true;
-    return k32.WaitForSingleObject(in, timeout_ms) == WAIT_OBJECT_0;
+    return readableAfterWait(k32.WaitForSingleObject(in, timeout_ms));
+}
+
+/// Whether the result of `WaitForSingleObject` lets the caller go on to read.
+///
+/// 時間切れ(`WAIT_TIMEOUT`)のときだけ偽を返す。待ちが失敗したとき(`WAIT_FAILED`)も真を返し、呼び出し側は
+/// 続けて読み、失敗は読み取りが報告する(`term_posix.zig` の `waitReadable` と同じ約束)。偽を返すと、
+/// 呼び出し側の待ちのループ(`OsTerminal.readByteFn`)が、すぐ返る失敗を待ち時間なしで繰り返す。
+fn readableAfterWait(result: u32) bool {
+    return result != WAIT_TIMEOUT;
 }
 
 /// Restores the console on `Ctrl-Break`, closing the window, logoff and shutdown, then lets the
@@ -483,6 +496,21 @@ test "the mode bits are the values the Windows documentation gives" {
     try testing.expectEqual(@as(u32, 0x0004), ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     try testing.expectEqual(@as(u32, 65001), CP_UTF8);
     try testing.expectEqual(@as(u32, 109), ERROR_BROKEN_PIPE);
+}
+
+test "only a timed-out wait keeps the caller waiting; a failed or abandoned wait lets it read and see the failure" {
+    // Why: 待ちが失敗したとき(`WAIT_FAILED`)に偽を返すと、`OsTerminal.readByteFn` の待ちのループは、
+    // 待ち時間なしで回り続ける(失敗はすぐ返るため)。POSIX の `waitReadable` と同じく、時間切れのとき
+    // だけ偽にして、ほかは読み取りに進ませ、失敗は読み取りに報告させる。
+    try testing.expect(readableAfterWait(WAIT_OBJECT_0));
+    try testing.expect(!readableAfterWait(WAIT_TIMEOUT));
+    try testing.expect(readableAfterWait(WAIT_FAILED));
+    try testing.expect(readableAfterWait(WAIT_ABANDONED));
+    // 値は公式文書(WaitForSingleObject の戻り値の表)のもの。定数の書き間違いを、リテラルで固定する。
+    try testing.expectEqual(@as(u32, 0x00000000), WAIT_OBJECT_0);
+    try testing.expectEqual(@as(u32, 0x00000080), WAIT_ABANDONED);
+    try testing.expectEqual(@as(u32, 0x00000102), WAIT_TIMEOUT);
+    try testing.expectEqual(@as(u32, 0xFFFFFFFF), WAIT_FAILED);
 }
 
 test "visibleColumns gives 1 for a window one column wide" {
