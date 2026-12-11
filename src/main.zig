@@ -12,14 +12,16 @@
 //! | なし、または `-I <dir>` だけ(繰り返せる) | stdin が尽きるまで REPL を走らせる | 0 |
 //! | `--tui`(`-I <dir>` が前後にあってもよい) | 端末の画面を履歴の欄と入力欄に分けて、REPL を走らせる(下の「全画面の REPL」)。入力が尽きたか、`exit` で終わる | 0 か、`exit` の引数から決まる値の下位8ビット |
 //! | `--tui` で、stdin か stdout が端末でない | stderr に `error: --tui needs a terminal on standard input and output` を出す。普通の REPL にはしない | 69 |
-//! | `--tui` の後ろにファイル名がある | stderr に、`--tui` はプログラムのファイルを取らないことを出す | 64 |
+//! | `--tui <file>`(`-I <dir>` が前後にあってもよい。ファイルは `--tui` より後ろ) | ファイルを上の編集の欄に開き、その下に履歴の欄と入力欄を置いて、REPL を走らせる(下の「全画面の REPL」)。ファイルが無ければ、空で開き、保存で作る | 上の `--tui` の行と同じ |
+//! | 同上で、ファイルを開けない・読めない・1 MiB を超える・UTF-8 でない・行の終わりが LF と CR LF で混ざる | 画面を出さずに、stderr に `error: cannot read <file>: ` と理由を出す | 66 |
+//! | 同上で、ファイルの後ろに引数が続く | stderr に、`--tui` がファイルの後ろに何も取らないことを出す | 64 |
 //! | `<file>`(`-I <dir>` が前にあってもよい) | ファイルのプログラムを最後まで実行する | 0 |
 //! | 同上で、実行時エラーが起きた | stderr に `error: ` と説明を出して、そこで止める。プログラムの出力も stdout に書けなければ、続けて `error: cannot write to standard output` を出す | 1 |
 //! | 同上で、プログラムの出力を stdout に書けない(閉じている、満杯、パイプの先が閉じた) | stderr に `error: cannot write to standard output` を出して、そこで止める | 74 |
 //! | 同上で、ファイルを開けない・読めない・大きすぎる | stderr に `cannot read <file>: ` と理由を出す | 66 |
 //! | 同上で、プログラムが `exit` か `emergency-exit` を呼んだ | プログラムの出力を書き出して、そこで止める(`exit` は `dynamic-wind` の `after` を呼んでから) | `exit` の引数から決まる値(docs/design/platform-and-web.md の表)の下位8ビット |
 //! | `<file>` の後ろに引数が続く | 引数を、`-` で始まるものも含めて、プログラムへの引数として `(command-line)` に渡し、ファイルのプログラムを実行する | 上の行と同じ |
-//! | `<file>` かプログラムへの引数が UTF-8 でない | stderr に、何番目の引数かを出す | 64 |
+//! | `<file>` かプログラムへの引数、または `--tui <file>` のファイルの名前が UTF-8 でない | stderr に、何番目の引数かを出す | 64 |
 //! | `-` だけ | オプションでなく名前として扱う。標準入力のプログラムは未実装と伝える | 69 |
 //!
 //! 要求を決める最初の引数が優先される。このため `--version --bogus` はバージョンを
@@ -27,7 +29,9 @@
 //! オプションも要求を決める。それ以降の引数は調べない。`--tui` だけは要求を決めず、REPL の画面を
 //! 全画面にする指定である。前後の引数は、`--tui` が無いときと同じ規則で調べる(`--tui --version` は
 //! バージョンを出し、`--tui --bogus` は未知のオプションとして、`--tui -I` はディレクトリのない
-//! `-I` として、どちらも 64 で断る)。
+//! `-I` として、どちらも 64 で断る)。`--tui` のあとの最初の名前は、編集の欄に開くファイルで、
+//! プログラムへの引数を取らないので、その後ろの引数は、どんなものでも断る。`--tui` より前に名前が
+//! あれば、これまでどおりファイルの実行で、`--tui` はプログラムへの引数になる。
 //!
 //! `-I <dir>` は、ライブラリのファイルの探索ルートを足す。`import` が名指すライブラリは、
 //! 登録表に無ければ、探索ルートの配下の `foo/bar.sld`(`(foo bar)` の場合)から読まれる。
@@ -96,6 +100,13 @@
 //! 読む。`Tab` の候補の一覧は、入力欄の中に出る(欄の高さで切れる)。Windows のコンソールでの動作は、
 //! 実機では確かめていない。
 //!
+//! `--tui <file>`(スライス 11d)は、履歴の欄の上に、ファイルの編集の欄と状態の行(ファイルの名前、
+//! 変更の印 `*`、カーソルの行と桁)を置く。キーは、はじめ編集の欄に入り、`Ctrl-X o` で入力欄との間を
+//! 移る。編集の欄のキーは、入力欄の行編集と同じ Emacs 風で、`Enter` は改行を入れる。`Ctrl-X Ctrl-S` で、
+//! 開いたときの行の終わり方のまま保存し、結果を履歴の欄に出す。画面が 10 行に満たないときは、焦点の
+//! ある欄だけを描く。保存していない変更があるときに、入力欄の空行の `Ctrl-D` か `exit` で終わろうと
+//! すると、1回は終わらずに案内を出し、続く `Ctrl-D` で終わる(`exit` の終了ステータスは保つ)。
+//!
 //! 構文エラー(`)` だけの行、`(a . )`、`#z`)は、続きを足しても直らないので、
 //! 継続行にならずにその行で報告される。
 //!
@@ -154,8 +165,11 @@ pub const Request = union(enum) {
     repl,
     /// The full-screen REPL (`--tui`).
     tui,
-    /// `--tui` with a program file after it, which the full-screen REPL does not take.
-    tui_with_file,
+    /// The full-screen REPL with the file named by the argument at this index open in the editor pane
+    /// (`--tui <file>`).
+    tui_file: usize,
+    /// `--tui <file>` with this argument after the file. The full-screen REPL takes nothing after its file.
+    tui_extra_argument: []const u8,
     /// Run the program in the file named by the argument at this index; the
     /// arguments after it are the program's.
     run_file: usize,
@@ -209,7 +223,9 @@ pub fn main(init: std.process.Init) !void {
             try out.print(
                 "{s} {s}\n\nUsage: {s} [--version] [--help|-h] [--tui] [-I <dir>]... [<file>]\n\n" ++
                     "With no argument, reads expressions from stdin and prints their values.\n" ++
-                    "--tui runs the REPL on a full screen (it needs a terminal; it takes no file).\n" ++
+                    "--tui runs the REPL on a full screen (it needs a terminal). With a file after it,\n" ++
+                    "the file is opened for editing above the REPL; Ctrl-X o moves between them,\n" ++
+                    "and Ctrl-X Ctrl-S saves the file.\n" ++
                     "With a file, runs the program in it; what the program writes goes to stdout,\n" ++
                     "and the values of its expressions are not printed.\n" ++
                     "-I <dir> adds a directory to search for the files of libraries; the working\n" ++
@@ -219,31 +235,20 @@ pub fn main(init: std.process.Init) !void {
             );
             try out.flush();
         },
-        .tui_with_file => {
-            try err.print("{s}: option {s} does not take a program file\n", .{ sucheme.name, tui_option });
+        .tui_extra_argument => |arg| {
+            try err.print("{s}: option {s} takes one file and nothing after it, but {s} follows the file\n", .{ sucheme.name, tui_option, arg });
             try err.print("Run with --help for the options available now.\n", .{});
             try err.flush();
             std.process.exit(exit_usage);
         },
-        .tui => {
-            // 画面を描くには、入力と出力の両方が端末(POSIX の端末か、Windows のコンソール)でなければならない。
-            // 普通の REPL に黙って落とさない(指定が効かないことが見えなくなるため)。
-            if (!line_editor.line_reader.term_os.isInteractive(io)) {
-                try err.print("error: {s} needs a terminal on standard input and output\n", .{tui_option});
+        .tui => try runTui(init, rest, null, out, err),
+        .tui_file => |index| {
+            if (firstInvalidArgument(rest[index .. index + 1]) != null) {
+                try err.print("{s}: argument {d} is not valid UTF-8\n", .{ sucheme.name, index + 1 });
                 try err.flush();
-                std.process.exit(tui.app.exit_unavailable);
+                std.process.exit(exit_usage);
             }
-            var in_buf: [max_line]u8 = undefined;
-            var stdin = std.Io.File.Reader.initStreaming(.stdin(), io, &in_buf);
-            const roots = try searchRoots(init.arena.allocator(), rest);
-            const history_path = try line_editor.history_file.resolvePath(init.arena.allocator(), init.environ_map);
-            const status = try tui.app.run(std.heap.smp_allocator, .{
-                .io = io,
-                .files = .{ .io = io, .roots = roots },
-                .environ = init.environ_map,
-                .history_path = history_path,
-            }, &stdin.interface, out, err);
-            if (status != 0) std.process.exit(status);
+            try runTui(init, rest[0..index], rest[index], out, err);
         },
         .repl => {
             var in_buf: [max_line]u8 = undefined;
@@ -323,6 +328,43 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(exit_usage);
         },
     }
+}
+
+/// Runs the full-screen REPL, with the file `path` open in the editor pane when it is given.
+/// `options` は、`-I` を探す引数で、ファイルの名前より前のものである。
+fn runTui(init: std.process.Init, options: []const []const u8, path: ?[]const u8, out: *std.Io.Writer, err: *std.Io.Writer) !void {
+    const io = init.io;
+    // 画面を描くには、入力と出力の両方が端末(POSIX の端末か、Windows のコンソール)でなければならない。
+    // 普通の REPL に黙って落とさない(指定が効かないことが見えなくなるため)。
+    if (!line_editor.line_reader.term_os.isInteractive(io)) {
+        try err.print("error: {s} needs a terminal on standard input and output\n", .{tui_option});
+        try err.flush();
+        std.process.exit(tui.app.exit_unavailable);
+    }
+    // ファイルは、画面を出す前に開く。開けないときは、画面を出さずに断る(計画書 0033 の決定1)。
+    var opened: tui.file_pane.FilePane = undefined;
+    var file: ?*tui.file_pane.FilePane = null;
+    if (path) |p| {
+        opened = tui.file_pane.FilePane.open(std.heap.smp_allocator, io, std.Io.Dir.cwd(), p) catch |e| {
+            try err.print("error: cannot read {s}: {s}\n", .{ p, tui.file_pane.describeOpenError(e) });
+            try err.flush();
+            std.process.exit(exit_no_input);
+        };
+        file = &opened;
+    }
+    defer if (file) |f| f.deinit();
+    var in_buf: [max_line]u8 = undefined;
+    var stdin = std.Io.File.Reader.initStreaming(.stdin(), io, &in_buf);
+    const roots = try searchRoots(init.arena.allocator(), options);
+    const history_path = try line_editor.history_file.resolvePath(init.arena.allocator(), init.environ_map);
+    const status = try tui.app.run(std.heap.smp_allocator, .{
+        .io = io,
+        .files = .{ .io = io, .roots = roots },
+        .environ = init.environ_map,
+        .history_path = history_path,
+        .file = file,
+    }, &stdin.interface, out, err);
+    if (status != 0) std.process.exit(status);
 }
 
 /// Exit status for a request this stage cannot serve.
@@ -418,10 +460,13 @@ pub fn classify(args: []const []const u8) Request {
         if (arg.len > 1 and arg[0] == '-') return .{ .unknown_option = arg };
         // `-` だけは、慣習では標準入力のプログラムを指す。まだ応えられない。
         if (std.mem.eql(u8, arg, "-")) return .not_implemented;
+        // 全画面の REPL では、最初の名前は、編集の欄に開くファイルで、その後ろには何も取らない。
+        if (tui_mode) {
+            if (i + 1 < args.len) return .{ .tui_extra_argument = args[i + 1] };
+            return .{ .tui_file = i };
+        }
         // 最初の名前がプログラムのファイルで、その後ろは、プログラムへの引数である
         // (`command-line`)。オプションとしては読まない。
-        // 全画面の REPL は、プログラムのファイルを取らない。
-        if (tui_mode) return .tui_with_file;
         return .{ .run_file = i };
     }
     return if (tui_mode) .tui else .repl;
@@ -429,7 +474,8 @@ pub fn classify(args: []const []const u8) Request {
 
 /// The directories the files of libraries are searched in: the working directory,
 /// then each `-I` of `args`, in order.
-/// `args` は、`classify` が REPL と判定したもの、またはファイルの実行と判定したときのファイル名の前までである。
+/// `args` は、`classify` が REPL と判定したもの、またはファイルの実行か `--tui <file>` と判定したときのファイル名の
+/// 前までである。
 pub fn searchRoots(arena: std.mem.Allocator, args: []const []const u8) error{OutOfMemory}![]const []const u8 {
     var roots: std.ArrayList([]const u8) = .empty;
     try roots.append(arena, ".");
@@ -764,13 +810,20 @@ test "classify checks the arguments after --tui as it does without it" {
     try std.testing.expect(classify(&.{ "--tui", "-h" }) == .help);
 }
 
-test "classify refuses a program file with --tui, wherever the file is" {
-    try std.testing.expect(classify(&.{ "--tui", "prog.scm" }) == .tui_with_file);
-    try std.testing.expect(classify(&.{ "--tui", "-I", "lib", "prog.scm" }) == .tui_with_file);
-    // 名前は、`--tui` の前にあっても、後ろにあっても、同じである(名前が先なら、ファイルの実行になる)。
-    try std.testing.expect(classify(&.{ "--tui", "-I", "lib", "prog.scm", "x" }) == .tui_with_file);
+test "classify takes the first name after --tui as the file of the editor pane" {
+    try std.testing.expectEqual(@as(usize, 1), classify(&.{ "--tui", "prog.scm" }).tui_file);
+    try std.testing.expectEqual(@as(usize, 3), classify(&.{ "--tui", "-I", "lib", "prog.scm" }).tui_file);
+    try std.testing.expectEqual(@as(usize, 3), classify(&.{ "-I", "lib", "--tui", "prog.scm" }).tui_file);
+    // `-I` の次の引数は、ファイルでなくディレクトリである。
+    try std.testing.expectEqual(@as(usize, 3), classify(&.{ "--tui", "-I", "a.scm", "b.scm" }).tui_file);
     // ファイルの前の `--tui` は、プログラムへの引数でなく、`--tui` である。名前が先なら、ファイルの実行である。
     try std.testing.expectEqual(@as(usize, 0), classify(&.{ "prog.scm", "--tui" }).run_file);
+}
+
+test "classify refuses an argument after the file of --tui, whatever it is" {
+    try std.testing.expectEqualStrings("x", classify(&.{ "--tui", "-I", "lib", "prog.scm", "x" }).tui_extra_argument);
+    try std.testing.expectEqualStrings("--version", classify(&.{ "--tui", "prog.scm", "--version" }).tui_extra_argument);
+    try std.testing.expectEqualStrings("-I", classify(&.{ "--tui", "prog.scm", "-I", "lib" }).tui_extra_argument);
 }
 
 test "classify lets --version and --help win over --tui, wherever --tui is" {

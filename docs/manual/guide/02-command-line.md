@@ -11,10 +11,18 @@
 | `sucheme <file> <args>...` | 同じ。`<args>` はプログラムへの引数になる |
 | `sucheme -I <dir>` と `sucheme -I <dir> <file>` | ライブラリを探すディレクトリを足す(繰り返せる。[5 ライブラリ](05-libraries.md)) |
 | `sucheme --tui` | 端末の画面を履歴の欄と入力欄に分けた、全画面の REPL を走らせる(`-I <dir>` と併用できる。[3 REPL](03-repl.md) の「全画面の画面」) |
+| `sucheme --tui <file>` | 同じ画面の上に、ファイルを編集する欄を置く([3 REPL](03-repl.md) の「ファイルの編集」) |
 | `sucheme --version` | 名前と版を出す |
 | `sucheme --help`、`sucheme -h` | 使い方を出す |
 
-オプションは、ファイル名より前に書きます。ファイル名の後ろは、`-` で始まるものも含めて、プログラムへの引数です。`--tui` は、プログラムのファイルを取りません。`sucheme --tui prog.scm` は、64 で断ります。
+オプションは、ファイル名より前に書きます。ファイル名の後ろは、`-` で始まるものも含めて、プログラムへの引数です。`--tui` のあとのファイルは、実行せずに編集の欄に開きます。プログラムへの引数は取らないので、ファイルの後ろに引数があると、64 で断ります。
+
+```console
+$ sucheme --tui prog.scm extra
+sucheme: option --tui takes one file and nothing after it, but extra follows the file
+Run with --help for the options available now.
+[exit 64]
+```
 
 `--version` と `--help` の出力は、版が上がるたびに変わるので、この文書では例にしていません。
 
@@ -71,7 +79,9 @@ Run with --help for the options available now.
 [exit 69]
 ```
 
-`--tui` は、標準入力と標準出力の両方が端末のときだけ動きます。どちらかがパイプやファイルのときは、`error: --tui needs a terminal on standard input and output` を標準エラーに出して、69 で終わります。普通の REPL には切り替わりません。
+`--tui` は、標準入力と標準出力の両方が端末のときだけ動きます。どちらかがパイプやファイルのときは、`error: --tui needs a terminal on standard input and output` を標準エラーに出して、69 で終わります。普通の REPL には切り替わりません。ファイルを付けたときも、この検査が先です。
+
+`--tui <file>` のファイルを開けないときは、画面を出さずに、`error: cannot read <file>: ` に続けて理由を標準エラーに出し、66 で終わります。1 MiB を超えるファイル、UTF-8 でないファイル、行の終わりに LF と CR LF が混ざるファイルも、開きません。ファイルが無いときは、断らずに空の欄で開き、保存したときに作ります。
 
 プログラム自身が終了コードを決めることもあります。`exit` を呼ぶと、その引数から決まる値で終わります([4 ファイルの実行](04-running-files.md))。
 
