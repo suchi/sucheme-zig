@@ -109,6 +109,11 @@ pub const Interpreter = struct {
     /// 名前があれば、展開時のエラーの説明に、その形式を読んだ位置を前置する。文字列は
     /// 呼び出し側が持つ。
     file_name: ?[]const u8,
+    /// Where in its file the input of the next evaluation starts: the place of its first character.
+    /// 既定は 1 行目の 1 桁目である。エディタが、ファイルの一部(カーソルのある式)を評価するとき、
+    /// 位置をファイルの中の行と桁で数えるために置く(ADR-0061)。リーダは、ここから数え始める。
+    /// 始まりの桁は、入力の 1 行目にだけ効く。
+    input_start: positions_mod.Location,
     /// Whether the next `evalPrint` reads identifiers folded to lower case.
     /// `#!fold-case` と `#!no-fold-case` は、同じポートの後続のデータに効く(R7RS 2.1)。REPL の
     /// 入力は行ごとに `evalPrint` へ渡るので、各呼び出しがこの状態で読み始め、読み終えた
@@ -257,6 +262,7 @@ pub const Interpreter = struct {
         self.diagnostic_buffer = .empty;
         self.diagnostic_text = "";
         self.file_name = null;
+        self.input_start = .{};
         self.fold_case = false;
         self.error_at = null;
         self.diagnostic_input = null;
@@ -366,6 +372,7 @@ pub const Interpreter = struct {
         self.ctx.heap.console_input = self.console_in;
         self.ctx.heap.console_host = if (self.console_host_attached) &self.console_host else null;
         e.reader.fold_case = self.fold_case;
+        e.reader.cursor.location = self.input_start;
         self.ctx.positions = &e.table;
         // ファイルを持たない入力(REPL の行、標準入力、WASM の入力)も、空の名前のファイルとして
         // 位置を記録する。診断は、名前が空なら、ファイルを書かない(ADR-0054)。
@@ -532,9 +539,27 @@ pub const Interpreter = struct {
     /// known or is in a file that has a name (`diagnostic` then names the file).
     ///
     /// 行と桁は 1 から数え、桁は文字(コードポイント)で数える。入力は、`beginEval` に渡した文字列である。
+    /// `input_start` を置いた評価では、その位置から数える。
     pub fn diagnosticInputAt(self: *const Interpreter) ?positions_mod.Location {
         const at = self.diagnostic_input orelse return null;
         return at.location;
+    }
+
+    /// A place in a file: the name of the file, empty for the input of an evaluation that has no name, and the
+    /// line and the column.
+    pub const Place = struct { file: []const u8, location: positions_mod.Location };
+
+    /// Where the error the last evaluation ended with was raised, with the name of its file, or null when the place
+    /// is not known or is in an earlier nameless input.
+    ///
+    /// 名前のあるファイルの位置も返す(`diagnosticInputAt` は返さない)。名前のない入力の位置は、この評価の入力の
+    /// ものだけを返す。前の入力が展開した呼び出しの位置は、どの入力のものか区別できないので返さない。名前の
+    /// 文字列は、次の評価まで有効である(ADR-0061)。
+    pub fn diagnosticPlace(self: *const Interpreter) ?Place {
+        // `error_at` は、評価が値を送出して終わったときだけ置かれ、評価の始まりで消える(`startEval`)。
+        const at = self.error_at orelse return null;
+        if (at.file.len == 0 and !at.current) return null;
+        return .{ .file = at.file, .location = at.location };
     }
 
     /// The message of `diagnostic` without the place `diagnosticInputAt` returns, or the whole of `diagnostic`
