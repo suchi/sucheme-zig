@@ -1461,6 +1461,32 @@ test "Ctrl-X o in the input pane moves the keys to the editor pane, and Ctrl-X w
     try testing.expectEqualStrings("c", tf.pane.editor.text());
 }
 
+test "during a reverse search in the input pane, Ctrl-X o is left to the editor and the keys stay in the input pane" {
+    var tf: TestFile = undefined;
+    try tf.init("");
+    defer tf.deinit();
+    tf.pane.focused = false;
+    // Ctrl-R で検索を始め、Ctrl-X o を打ち、Enter で行を確定する。編集の欄へ移っていれば、Enter は編集の欄に
+    // 入り、行は確定しないまま入力が尽きる。
+    var script: lr.Script = .{ .bytes = "\x12\x18o\r\r", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    defer pane.deinit();
+    pane.editor = &editor;
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    const r = try editor.read(term, &out.writer, prompt);
+    try testing.expect(r == .line);
+    try testing.expect(!tf.pane.focused);
+    try testing.expectEqualStrings("", tf.pane.editor.text());
+}
+
 test "without a file, Ctrl-X reaches the editor as it did" {
     var script: lr.Script = .{ .bytes = "\x18o", .height = 24, .cols = 80 };
     var hist: history.History = .init(testing.allocator);
