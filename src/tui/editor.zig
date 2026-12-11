@@ -87,6 +87,13 @@ pub const Editor = struct {
     paste_cr: bool = false,
     /// The paste grew past `limit`. The rest of it is dropped, and the end mark refuses it.
     paste_overflow: bool = false,
+    /// The text as it was last loaded or saved. `isModified` compares the text with it.
+    ///
+    /// Why: 変更の印を、編集の操作ごとに立てる形にすると、テキストを変える経路(打鍵、切り取り、貼り付け、
+    /// 取り消し)のどれかで立て忘れうる。保存した版を持って比べれば、経路によらず正しく、取り消しで保存した
+    /// 版に戻ったときも印が消える。代わりに、テキストと同じ大きさ(最大 1 MiB)を余分に持ち、比べるたびに
+    /// 全体を走査する。
+    saved: std.ArrayList(u8) = .empty,
 
     pub fn init(gpa: Allocator) Editor {
         return .{
@@ -98,6 +105,7 @@ pub const Editor = struct {
     }
 
     pub fn deinit(self: *Editor) void {
+        self.saved.deinit(self.gpa);
         self.paste_text.deinit(self.gpa);
         self.kill.deinit();
         self.undo.deinit();
@@ -110,10 +118,27 @@ pub const Editor = struct {
         return self.buf.text();
     }
 
-    /// Replaces the whole text, puts the cursor at the start and forgets the undo records.
-    /// 途中の貼り付けと `Ctrl-X` の前置きも捨てる。失敗したときは、何も変えない。
+    /// Whether the text differs from the text last loaded with `setText` or marked with `markSaved`.
+    pub fn isModified(self: *const Editor) bool {
+        return !std.mem.eql(u8, self.saved.items, self.buf.text());
+    }
+
+    /// Records the present text as saved, so that `isModified` is false until the next change.
+    /// 失敗したときは、前に保存した版を残す。
+    pub fn markSaved(self: *Editor) Allocator.Error!void {
+        try self.saved.ensureTotalCapacity(self.gpa, self.buf.text().len);
+        self.saved.clearRetainingCapacity();
+        self.saved.appendSliceAssumeCapacity(self.buf.text());
+    }
+
+    /// Replaces the whole text, puts the cursor at the start and forgets the undo records. The new text is
+    /// the saved one (`isModified` is false).
+    /// 途中の貼り付けと `Ctrl-X` の前置きも捨てる。失敗したときは、何も変えない。`s` は、欄のテキスト
+    /// (`text()`)の一部であってはならない。
     pub fn setText(self: *Editor, s: []const u8) SetTextError!void {
         if (s.len > self.limit) return error.TooLarge;
+        // 保存した版の容量を先に確保して、テキストを置き換えたあとに失敗しないようにする。
+        try self.saved.ensureTotalCapacity(self.gpa, s.len);
         _ = self.buf.replaceRange(.{ .start = 0, .end = self.buf.text().len }, s) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidUtf8 => return error.InvalidUtf8,
@@ -121,6 +146,8 @@ pub const Editor = struct {
             // 全体の範囲は、いつも境界である。
             error.InvalidRange => unreachable,
         };
+        self.saved.clearRetainingCapacity();
+        self.saved.appendSliceAssumeCapacity(s);
         self.buf.cursor = 0;
         self.undo.clear();
         self.kill.breakChain();
@@ -897,4 +924,72 @@ test "ESC Ctrl-_ undoes" {
     defer e.deinit();
     _ = try feed(&e, "ab\x1b\x1f");
     try expectMarked("|", &e);
+}
+
+test "the modified mark follows the text: set by an edit, cleared by markSaved and by undoing back" {
+    var e = try fromMarked("|(a)");
+    defer e.deinit();
+    try testing.expect(!e.isModified()); // 読み込んだ直後
+    _ = try feed(&e, "x");
+    try testing.expect(e.isModified());
+    _ = try feed(&e, "\x1f"); // 取り消しで、読み込んだ版に戻る
+    try testing.expect(!e.isModified());
+    // 移動だけでは変わらない。
+    _ = try feed(&e, "\x05\x01");
+    try testing.expect(!e.isModified());
+    // 切り取りと貼り付けで同じテキストに戻れば、変更は無い。
+    _ = try feed(&e, "\x0b\x19");
+    try testing.expect(!e.isModified());
+    _ = try feed(&e, "\x1b[200~;\x1b[201~");
+    try testing.expect(e.isModified());
+    try e.markSaved();
+    try testing.expect(!e.isModified());
+    _ = try feed(&e, "\x1f"); // 保存したあとの取り消しは、保存した版からの変更である
+    try testing.expect(e.isModified());
+    try e.setText("new");
+    try testing.expect(!e.isModified());
+}
+
+test "the modified mark compares the bytes, not only the length" {
+    // 長さの同じ別のテキスト: 入れ替えと、1文字を消して別の1文字を打つ編集。
+    var e = try fromMarked("ab|");
+    defer e.deinit();
+    _ = try feed(&e, "\x14");
+    try expectMarked("ba|", &e);
+    try testing.expect(e.isModified());
+    var f = try fromMarked("ab|");
+    defer f.deinit();
+    _ = try feed(&f, "\x7fc");
+    try expectMarked("ac|", &f);
+    try testing.expect(f.isModified());
+}
+
+test "a markSaved that fails to allocate keeps the earlier saved text" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var e: Editor = .init(failing.allocator());
+    defer e.deinit();
+    try e.setText("ab");
+    // 保存した版の容量(確保のときに多めに取られる)を超える長さにする。
+    const long: [200]u8 = @splat('x');
+    _ = try feed(&e, "\x1b>\x1b[200~" ++ long ++ "\x1b[201~");
+    // 新しい確保と、その場での拡張の両方を失敗させる。
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try testing.expectError(error.OutOfMemory, e.markSaved());
+    // 保存した版は "ab" のままなので、取り消しで戻せば変更は無い。
+    try testing.expect(e.isModified());
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    _ = try feed(&e, "\x1f");
+    try testing.expect(!e.isModified());
+}
+
+test "a setText that fails keeps the saved text and the mark" {
+    var e = try fromMarked("|ab");
+    defer e.deinit();
+    _ = try feed(&e, "x");
+    try testing.expectError(error.CarriageReturn, e.setText("a\rb"));
+    try testing.expect(e.isModified());
+    _ = try feed(&e, "\x1f");
+    try testing.expect(!e.isModified());
 }

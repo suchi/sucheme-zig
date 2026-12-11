@@ -14,6 +14,7 @@ pub const caret = @import("caret.zig");
 pub const app = @import("app.zig");
 pub const editor = @import("editor.zig");
 pub const editor_view = @import("editor_view.zig");
+pub const editor_file = @import("editor_file.zig");
 
 test {
     std.testing.refAllDecls(@This());
