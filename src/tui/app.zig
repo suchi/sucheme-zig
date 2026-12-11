@@ -344,7 +344,8 @@ pub const PaneTerminal = struct {
     /// Takes a key of the names pane out of the input: Ctrl-O enters and leaves the selection mode, and in it
     /// the keys choose a name. Returns whether the key was taken; the others reach the editor.
     fn nameKey(self: *PaneTerminal, b: u8) bool {
-        if (!self.namesShown()) return false;
+        // 括弧つき貼り付けの本文は、文字であってキーではない(11d のレビューで、`Ctrl-X` と同じ形の穴として指摘)。
+        if (!self.namesShown() or self.pasting()) return false;
         if (!self.selection.focused) {
             // 逆引きの検索の間は、行編集のキーが先である。
             const e = self.editor orelse return false;
@@ -689,14 +690,35 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     pane.editor = &reader.rich.editor;
     reader.setContinuationPrompt(continuation_prompt);
 
+    return readEvalLoop(gpa, &reader, &session, &hist, &rec, &sinks.value.writer, &pane.scroll, options.file, out, true);
+}
+
+/// Reads expressions with `reader` and evaluates them until the input ends or a program calls `exit`, and
+/// returns the exit status.
+///
+/// 端末に触れないので、テストは、行をそのまま読む読み手(`LineReader.dumb`)で走らせる。`scroll` は、履歴の
+/// 欄の位置で、式を確定したときと、案内を出したときに、末尾へ戻す。`watch` が真のとき、評価の間の `Ctrl-C`
+/// が評価を止める。保存していない変更があるときに終わろうとすると、`QuitGuard` が1回は止めて、案内を出す。
+fn readEvalLoop(
+    gpa: Allocator,
+    reader: *lr.LineReader,
+    session: *Session,
+    hist: *history.History,
+    rec: *recorder.Recorder,
+    value: *std.Io.Writer,
+    scroll: *usize,
+    file: ?*const file_pane.FilePane,
+    out: *std.Io.Writer,
+    comptime watch: bool,
+) !u8 {
     var guard: QuitGuard = .{};
     while (true) {
         const line = switch (try reader.read(out, if (!session.hasPending()) prompt else continuation_prompt)) {
             .line => |l| l,
             .end => {
-                if (guard.attempt(unsavedText(options.file), .end_of_input, 0)) |status| return status;
-                try showMessage(gpa, &hist, .note, unsaved_message, .{});
-                pane.scroll = 0;
+                if (guard.attempt(unsavedText(file), .end_of_input, 0)) |status| return status;
+                try showMessage(gpa, hist, .note, unsaved_message, .{});
+                scroll.* = 0;
                 continue;
             },
             .interrupted => {
@@ -704,26 +726,26 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
                 continue;
             },
             .too_long => {
-                try showError(gpa, &hist, "the line does not fit in the input", .{});
+                try showError(gpa, hist, "the line does not fit in the input", .{});
                 session.discardPending();
                 continue;
             },
         };
         // 式を確定したら、履歴は末尾へ戻る(これから出る結果が見える)。
-        pane.scroll = 0;
+        scroll.* = 0;
         guard.reset();
         switch (try session.feed(line)) {
             .more => continue,
             .overflow => {
-                try showError(gpa, &hist, "the input does not fit in {d} bytes, newline included", .{Session.max_input});
+                try showError(gpa, hist, "the input does not fit in {d} bytes, newline included", .{Session.max_input});
                 continue;
             },
             .ready => {},
         }
         try reader.addHistory(session.pendingText());
-        if (try evalAndShow(gpa, &session, &hist, &rec, &sinks.value.writer, true)) |exit_status| {
-            if (guard.attempt(unsavedText(options.file), .exit, exit_status)) |status| return status;
-            try showMessage(gpa, &hist, .note, unsaved_message, .{});
+        if (try evalAndShow(gpa, session, hist, rec, value, watch)) |exit_status| {
+            if (guard.attempt(unsavedText(file), .exit, exit_status)) |status| return status;
+            try showMessage(gpa, hist, .note, unsaved_message, .{});
         }
     }
 }
@@ -1258,6 +1280,16 @@ test "a reverse search that starts in the selection mode ends the mode, and its 
     try testing.expect(std.mem.indexOf(u8, out2.written(), "\x1b[3;54H:\x1b[7m> ") == null);
 }
 
+test "a Ctrl-O inside a bracketed paste does not enter the selection mode" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // 選択モードに入ると、続く Enter が名前を入れるだけで、行は確定しない(2つ目の Enter まで読む)。
+    const line = try readWithNames("(ca\x1b[200~\x0f\x1b[201~\r", 80, &out);
+    defer testing.allocator.free(line);
+    try testing.expectEqualStrings("(ca", line);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "> names:") == null);
+}
+
 test "Enter in the selection mode with no name to choose ends the mode and changes nothing" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -1569,9 +1601,11 @@ test "Ctrl-X Ctrl-S saves the file from either pane, and the history says so" {
     // 入力欄へ移り(`y` は行編集へ)、入力欄からも保存できる。
     try testing.expectError(error.Resized, term.readByte());
     try testing.expectEqual(@as(?u8, 'y'), try term.readByte());
+    const mark = out.written().len;
     try testing.expectError(error.Resized, term.readByte());
     try testing.expectEqual(@as(usize, 2), hist.live().len);
-    try testing.expect(std.mem.indexOf(u8, out.written(), "; saved a.scm") != null);
+    // 入力欄から保存したあとも、画面を描き直して、案内を見せる。
+    try testing.expect(std.mem.indexOf(u8, out.written()[mark..], "; saved a.scm") != null);
 }
 
 test "a save that fails leaves the text marked as changed, and the history has the reason" {
@@ -1620,6 +1654,8 @@ test "on a screen too low for both, the focused editor pane takes the screen, an
     // `Ctrl-X o` で入力欄へ戻ると、段階10の画面(履歴と入力欄)になる。
     const mark = out.written().len;
     try testing.expectError(error.Resized, term.readByte());
+    // 編集の欄のキーを読む前に、行編集が最下行に描いたものを消すため、状態の行を描き直す(変更の印の無い版)。
+    try testing.expect(std.mem.indexOf(u8, out.written()[mark..], "\x1b[8;1H== a.scm L1 C1") != null);
     try testing.expectEqualStrings("x(a)\n", tf.pane.editor.text());
     try testing.expect(std.mem.indexOf(u8, out.written()[mark..], "> (hidden)") != null);
     try testing.expectEqual(@as(?usize, 3), term.rows());
@@ -1867,6 +1903,75 @@ test "exit ends the loop with the status from its argument, and what it wrote is
     try rig.expectLast("(begin (display \"bye\") (exit 3))\n", &.{.{ .output, "bye" }});
     // 下位8ビットだけが終了ステータスになる。
     try testing.expectEqual(@as(?u8, 1), try rig.eval("(exit 257)"));
+}
+
+/// Runs the loop on the lines of `input` with a reader that reads them as they are, and returns the status.
+fn loopOn(rig: *Rig, input: []const u8, file: ?*const file_pane.FilePane) !u8 {
+    var in: std.Io.Reader = .fixed(input);
+    var reader: lr.LineReader = .{ .dumb = .{ .in = &in } };
+    defer reader.deinit();
+    var scroll: usize = 5;
+    var out: std.Io.Writer.Discarding = .init(&.{});
+    const status = try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, file, &out.writer, false);
+    // 案内を出すか、式を確定すると、履歴の欄は末尾へ戻る。
+    try testing.expectEqual(@as(usize, 0), scroll);
+    return status;
+}
+
+/// How many times the history has the notice about unsaved changes.
+fn unsavedNotices(hist: *const history.History) usize {
+    var n: usize = 0;
+    for (hist.live()) |entry| {
+        for (entry.parts.items) |part| {
+            if (part.kind == .note and std.mem.eql(u8, part.text, unsaved_message ++ "\n")) n += 1;
+        }
+    }
+    return n;
+}
+
+test "the loop ends at the end of the input, and with the status of exit, when the file has no changes" {
+    var tf: TestFile = undefined;
+    try tf.init("(a)\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "(+ 1 2)\n", &tf.pane));
+    try testing.expectEqual(@as(usize, 0), unsavedNotices(&rig.hist));
+    try testing.expectEqual(@as(u8, 4), try loopOn(&rig, "(import (scheme process-context))\n(exit 4)\n(+ 1 1)\n", &tf.pane));
+    try testing.expectEqual(@as(usize, 0), unsavedNotices(&rig.hist));
+}
+
+test "with unsaved changes, the loop shows the notice once and ends at the next end of the input" {
+    var tf: TestFile = undefined;
+    try tf.init("");
+    defer tf.deinit();
+    _ = try tf.pane.editor.handleKey(.{ .insert = 'x' });
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // 入力の終わりが2回来る(読み手は、尽きたあとも終わりを返す)。1回目で案内を出し、2回目で終わる。
+    try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "", &tf.pane));
+    try testing.expectEqual(@as(usize, 1), unsavedNotices(&rig.hist));
+}
+
+test "with unsaved changes, exit shows the notice and keeps its status, and a line in between asks again" {
+    var tf: TestFile = undefined;
+    try tf.init("");
+    defer tf.deinit();
+    _ = try tf.pane.editor.handleKey(.{ .insert = 'x' });
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(u8, 3), try loopOn(&rig, "(import (scheme process-context))\n(exit 3)\n", &tf.pane));
+    try testing.expectEqual(@as(usize, 1), unsavedNotices(&rig.hist));
+    // `exit` のあとに行を確定すると、確認はやり直しになる。入力の終わりで、もう一度案内を出し、そのときの値
+    // (入力の終わりの 0)で終わる。
+    var again: Rig = .{};
+    try again.start(roomy);
+    defer again.deinit();
+    try testing.expectEqual(@as(u8, 0), try loopOn(&again, "(import (scheme process-context))\n(exit 3)\n(+ 1 1)\n", &tf.pane));
+    try testing.expectEqual(@as(usize, 2), unsavedNotices(&again.hist));
 }
 
 test "an error message with no input makes an entry of its own, and does not join the entry before it" {

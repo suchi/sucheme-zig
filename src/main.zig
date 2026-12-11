@@ -12,7 +12,7 @@
 //! | なし、または `-I <dir>` だけ(繰り返せる) | stdin が尽きるまで REPL を走らせる | 0 |
 //! | `--tui`(`-I <dir>` が前後にあってもよい) | 端末の画面を履歴の欄と入力欄に分けて、REPL を走らせる(下の「全画面の REPL」)。入力が尽きたか、`exit` で終わる | 0 か、`exit` の引数から決まる値の下位8ビット |
 //! | `--tui` で、stdin か stdout が端末でない | stderr に `error: --tui needs a terminal on standard input and output` を出す。普通の REPL にはしない | 69 |
-//! | `--tui <file>`(`-I <dir>` が前後にあってもよい。ファイルは `--tui` より後ろ) | ファイルを上の編集の欄に開き、その下に履歴の欄と入力欄を置いて、REPL を走らせる(下の「全画面の REPL」)。ファイルが無ければ、空で開き、保存で作る | 上の `--tui` の行と同じ |
+//! | `--tui <file>`(`-I <dir>` は、`--tui` の前後に置けるが、ファイルより前に限る。ファイルは `--tui` より後ろ) | ファイルを上の編集の欄に開き、その下に履歴の欄と入力欄を置いて、REPL を走らせる(下の「全画面の REPL」)。ファイルが無ければ、空で開き、保存で作る | 上の `--tui` の行と同じ |
 //! | 同上で、ファイルを開けない・読めない・1 MiB を超える・UTF-8 でない・行の終わりが LF と CR LF で混ざる・LF の続かない CR がある | 画面を出さずに、stderr に `error: cannot read <file>: ` と理由を出す | 66 |
 //! | 同上で、ファイルの後ろに引数が続く | stderr に、`--tui` がファイルの後ろに何も取らないことを出す | 64 |
 //! | `<file>`(`-I <dir>` が前にあってもよい) | ファイルのプログラムを最後まで実行する | 0 |
@@ -243,14 +243,7 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(exit_usage);
         },
         .tui => try runTui(init, rest, null, out, err),
-        .tui_file => |index| {
-            if (firstInvalidArgument(rest[index .. index + 1]) != null) {
-                try err.print("{s}: argument {d} is not valid UTF-8\n", .{ sucheme.name, index + 1 });
-                try err.flush();
-                std.process.exit(exit_usage);
-            }
-            try runTui(init, rest[0..index], rest[index], out, err);
-        },
+        .tui_file => |index| try runTui(init, rest[0..index], .{ .name = rest[index], .index = index }, out, err),
         .repl => {
             var in_buf: [max_line]u8 = undefined;
             var stdin = std.Io.File.Reader.initStreaming(.stdin(), io, &in_buf);
@@ -331,29 +324,58 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-/// Runs the full-screen REPL, with the file `path` open in the editor pane when it is given.
-/// `options` は、`-I` を探す引数で、ファイルの名前より前のものである。
-fn runTui(init: std.process.Init, options: []const []const u8, path: ?[]const u8, out: *std.Io.Writer, err: *std.Io.Writer) !void {
-    const io = init.io;
+/// The file `--tui` opens: its name, and the index of the name in the arguments after the program name.
+pub const TuiFile = struct {
+    name: []const u8,
+    index: usize,
+};
+
+/// What `--tui` finds before it shows the screen: the exit status when it refuses, or the file it opened
+/// (null without a file).
+pub const TuiStart = union(enum) {
+    refuse: u8,
+    ready: ?tui.file_pane.FilePane,
+};
+
+/// Checks what `--tui` needs before it shows the screen, in this order: a terminal (69), a file name that is
+/// valid UTF-8 (64), and a file it can open (66). 断るときは、理由を `err` に書く。
+///
+/// 端末の検査を先にするので、端末でなければ、ファイルを読まずに断る。ファイルは、画面を出す前に開く
+/// (計画書 0033 の決定1)。
+pub fn startTui(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, interactive: bool, file: ?TuiFile, err: *std.Io.Writer) std.Io.Writer.Error!TuiStart {
     // 画面を描くには、入力と出力の両方が端末(POSIX の端末か、Windows のコンソール)でなければならない。
     // 普通の REPL に黙って落とさない(指定が効かないことが見えなくなるため)。
-    if (!line_editor.line_reader.term_os.isInteractive(io)) {
+    if (!interactive) {
         try err.print("error: {s} needs a terminal on standard input and output\n", .{tui_option});
         try err.flush();
-        std.process.exit(tui.app.exit_unavailable);
+        return .{ .refuse = tui.app.exit_unavailable };
     }
-    // ファイルは、画面を出す前に開く。開けないときは、画面を出さずに断る(計画書 0033 の決定1)。
-    var opened: tui.file_pane.FilePane = undefined;
-    var file: ?*tui.file_pane.FilePane = null;
-    if (path) |p| {
-        opened = tui.file_pane.FilePane.open(std.heap.smp_allocator, io, std.Io.Dir.cwd(), p) catch |e| {
-            try err.print("error: cannot read {s}: {s}\n", .{ p, tui.file_pane.describeOpenError(e) });
-            try err.flush();
-            std.process.exit(exit_no_input);
-        };
-        file = &opened;
+    const f = file orelse return .{ .ready = null };
+    if (firstInvalidArgument(&.{f.name}) != null) {
+        // 番号は、プログラムの名前を 0 とする引数の位置である。
+        try err.print("{s}: argument {d} is not valid UTF-8\n", .{ sucheme.name, f.index + 1 });
+        try err.flush();
+        return .{ .refuse = exit_usage };
     }
-    defer if (file) |f| f.deinit();
+    const opened = tui.file_pane.FilePane.open(gpa, io, dir, f.name) catch |e| {
+        try err.print("error: cannot read {s}: {s}\n", .{ f.name, tui.file_pane.describeOpenError(e) });
+        try err.flush();
+        return .{ .refuse = exit_no_input };
+    };
+    return .{ .ready = opened };
+}
+
+/// Runs the full-screen REPL, with `file` open in the editor pane when it is given.
+/// `options` は、`-I` を探す引数で、ファイルの名前より前のものである。
+fn runTui(init: std.process.Init, options: []const []const u8, file: ?TuiFile, out: *std.Io.Writer, err: *std.Io.Writer) !void {
+    const io = init.io;
+    const interactive = line_editor.line_reader.term_os.isInteractive(io);
+    var opened: ?tui.file_pane.FilePane = switch (try startTui(std.heap.smp_allocator, io, std.Io.Dir.cwd(), interactive, file, err)) {
+        .refuse => |status| std.process.exit(status),
+        .ready => |f| f,
+    };
+    defer if (opened) |*f| f.deinit();
+    const pane: ?*tui.file_pane.FilePane = if (opened) |*f| f else null;
     var in_buf: [max_line]u8 = undefined;
     var stdin = std.Io.File.Reader.initStreaming(.stdin(), io, &in_buf);
     const roots = try searchRoots(init.arena.allocator(), options);
@@ -363,7 +385,7 @@ fn runTui(init: std.process.Init, options: []const []const u8, path: ?[]const u8
         .files = .{ .io = io, .roots = roots },
         .environ = init.environ_map,
         .history_path = history_path,
-        .file = file,
+        .file = pane,
     }, &stdin.interface, out, err);
     if (status != 0) std.process.exit(status);
 }
@@ -819,6 +841,44 @@ test "classify takes the first name after --tui as the file of the editor pane" 
     try std.testing.expectEqual(@as(usize, 3), classify(&.{ "--tui", "-I", "a.scm", "b.scm" }).tui_file);
     // ファイルの前の `--tui` は、プログラムへの引数でなく、`--tui` である。名前が先なら、ファイルの実行である。
     try std.testing.expectEqual(@as(usize, 0), classify(&.{ "prog.scm", "--tui" }).run_file);
+}
+
+test "startTui checks the terminal first, then the name, then the file, and opens a file that is there or not" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "d", .default_dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.scm", .data = "(a)\n" });
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // 端末でなければ、名前もファイルも見ずに 69 で断る(開けないディレクトリの名前でも、UTF-8 でない名前でも)。
+    var e1: std.Io.Writer.Allocating = .init(gpa);
+    defer e1.deinit();
+    try std.testing.expectEqual(TuiStart{ .refuse = 69 }, try startTui(gpa, io, tmp.dir, false, .{ .name = "d", .index = 1 }, &e1.writer));
+    try std.testing.expectEqualStrings("error: --tui needs a terminal on standard input and output\n", e1.written());
+    var e2: std.Io.Writer.Allocating = .init(gpa);
+    defer e2.deinit();
+    try std.testing.expectEqual(TuiStart{ .refuse = 69 }, try startTui(gpa, io, tmp.dir, false, .{ .name = "\xff", .index = 1 }, &e2.writer));
+    // 名前が UTF-8 でなければ、ファイルを開かずに 64 で断る。番号は、プログラムの名前を 0 とする位置である。
+    var e3: std.Io.Writer.Allocating = .init(gpa);
+    defer e3.deinit();
+    try std.testing.expectEqual(TuiStart{ .refuse = 64 }, try startTui(gpa, io, tmp.dir, true, .{ .name = "\xff", .index = 3 }, &e3.writer));
+    try std.testing.expectEqualStrings("sucheme: argument 4 is not valid UTF-8\n", e3.written());
+    // 開けないファイルは 66 で断る。
+    var e4: std.Io.Writer.Allocating = .init(gpa);
+    defer e4.deinit();
+    try std.testing.expectEqual(TuiStart{ .refuse = 66 }, try startTui(gpa, io, tmp.dir, true, .{ .name = "d", .index = 1 }, &e4.writer));
+    try std.testing.expect(std.mem.startsWith(u8, e4.written(), "error: cannot read d: "));
+    // ファイルがあれば開き、無ければ空で開く。ファイルを付けなければ、何も開かない。
+    var e5: std.Io.Writer.Allocating = .init(gpa);
+    defer e5.deinit();
+    var some = try startTui(gpa, io, tmp.dir, true, .{ .name = "a.scm", .index = 1 }, &e5.writer);
+    defer some.ready.?.deinit();
+    try std.testing.expectEqualStrings("(a)\n", some.ready.?.editor.text());
+    var none = try startTui(gpa, io, tmp.dir, true, .{ .name = "new.scm", .index = 1 }, &e5.writer);
+    defer none.ready.?.deinit();
+    try std.testing.expectEqualStrings("", none.ready.?.editor.text());
+    try std.testing.expect((try startTui(gpa, io, tmp.dir, true, null, &e5.writer)).ready == null);
+    try std.testing.expectEqualStrings("", e5.written());
 }
 
 test "classify refuses an argument after the file of --tui, whatever it is" {
