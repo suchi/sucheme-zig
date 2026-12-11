@@ -356,6 +356,12 @@ fn onStopSignal(sig: posix.SIG) callconv(.c) void {
     const raw_fd = active_fd.load(.acquire);
     const alt_out = alt_fd.load(.acquire);
     const paste_out = paste_fd.load(.acquire);
+    // 止まる直前の端末の設定。再開で、これを書き戻す。
+    // Why: 生モードの印(`active_fd`)が立っていても、端末が生モードとは限らない。`RawMode.leave` は、
+    // 端末を元の設定に戻してから印を降ろすので、その間に止まると、`makeRaw` の値で入り直すと、評価の間も
+    // 生モードのまま残る。止まる直前の値なら、どの時点で止まっても、その時点の設定に戻る。
+    const term_fd = if (raw_fd >= 0) raw_fd else alt_out;
+    const before_stop: ?Termios = if (term_fd >= 0) (posix.tcgetattr(term_fd) catch null) else null;
     restoreActive();
     const dfl: posix.Sigaction = .{
         .handler = .{ .handler = posix.SIG.DFL },
@@ -372,12 +378,14 @@ fn onStopSignal(sig: posix.SIG) callconv(.c) void {
     posix.sigprocmask(posix.SIG.SETMASK, &old_set, null);
     const again = stopAction();
     posix.sigaction(sig, &again, null);
+    // 端末の設定を、列を書くより先に書き戻す。
+    // Why: 背景(`bg`)で再開したときは、端末の設定の変更が `SIGTTOU` を起こし、前景に戻るまで、ここで
+    // 止まる。列を先に書くと、`TOSTOP` が無効(Linux の既定)の端末では、背景のまま代替画面に切り替わる。
+    // 代替画面だけのとき(評価の間)も、同じ設定を書き戻して、同じ止まり方にする。
+    if (before_stop) |t| posix.tcsetattr(term_fd, .DRAIN, t) catch {};
     if (alt_out >= 0) {
         alt_fd.store(alt_out, .release);
         writeRaw(alt_out, alt_screen_on);
-    }
-    if (raw_fd >= 0 and active_fd.load(.acquire) == raw_fd) {
-        posix.tcsetattr(raw_fd, .DRAIN, makeRaw(active_saved)) catch {};
     }
     if (paste_out >= 0) {
         paste_fd.store(paste_out, .release);
@@ -824,6 +832,8 @@ test "a stop signal leaves the alternate screen and raw mode before the process 
             var now: posix.Sigaction = undefined;
             posix.sigaction(.TSTP, null, &now);
             if (now.handler.handler != onStopSignal) linux.exit_group(92);
+            // 再開のあとも、戻す経路(panic のフックや信号)が、入り直した代替画面と括弧つき貼り付けを知っている。
+            restoreActive();
             linux.exit_group(0);
         }
         var reaped = false;
@@ -854,9 +864,51 @@ test "a stop signal leaves the alternate screen and raw mode before the process 
         st = @bitCast(status);
         try testing.expect(linux.W.IFEXITED(st));
         try testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(st));
-        const after_resume = if (reading) alt_screen_on ++ bracketed_paste_on else alt_screen_on;
+        const after_resume = if (reading)
+            alt_screen_on ++ bracketed_paste_on ++ bracketed_paste_off ++ alt_screen_off
+        else
+            alt_screen_on ++ alt_screen_off;
         try testing.expectEqualStrings(after_resume, try pty.readWritten(&buf, after_resume.len));
     }
+}
+
+test "a stop signal between the two steps of RawMode.leave goes on with the terminal as it was just before the stop (11f)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const pty = try Pty.open();
+    defer pty.close();
+    const rc = linux.fork();
+    if (posix.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    if (rc == 0) {
+        _ = linux.setpgid(0, 0);
+        const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+        posix.sigaction(.TSTP, &dfl, null);
+        const raw = RawMode.enter(pty.slave) catch linux.exit_group(98);
+        // `leave` の手順をなぞる: 端末を元の設定に戻したところで(`active_fd` はまだ立っている)止まる。
+        // 元の設定は `ISIG` が有効なので、この隙間の `Ctrl-Z` は信号になる。
+        posix.tcsetattr(pty.slave, .DRAIN, raw.saved) catch linux.exit_group(97);
+        _ = linux.kill(linux.getpid(), .TSTP);
+        // 再開のあと、端末は止まる直前の設定(元の設定)のままで、生モードに入り直していない。
+        const t = posix.tcgetattr(pty.slave) catch linux.exit_group(96);
+        if (!t.lflag.ICANON or !t.lflag.ECHO or !t.lflag.ISIG) linux.exit_group(95);
+        linux.exit_group(0);
+    }
+    var reaped = false;
+    defer if (!reaped) {
+        _ = linux.kill(@intCast(rc), .KILL);
+        var s: i32 = 0;
+        _ = linux.waitpid(@intCast(rc), &s, 0);
+    };
+    var status: i32 = 0;
+    try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, linux.W.UNTRACED));
+    var st: u32 = @bitCast(status);
+    try testing.expect(linux.W.IFSTOPPED(st));
+    _ = linux.kill(@intCast(rc), .CONT);
+    try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, 0));
+    reaped = true;
+    st = @bitCast(status);
+    try testing.expect(linux.W.IFEXITED(st));
+    try testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(st));
 }
 
 test "the stop signal handler is in while the alternate screen is held, and a stop signal ignored at the start stays ignored (11f)" {

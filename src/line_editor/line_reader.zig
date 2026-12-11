@@ -216,8 +216,9 @@ pub const OsTerminal = struct {
             while (true) {
                 const ready = term_os.waitReadable(self.in_fd, watch_interval_ms);
                 // Why: 止まって再開したあと(`SIGTSTP`。スライス 11f)は、止まっている間にシェルが画面に書いたので、
-                // 大きさが同じでも、全体を描き直す。待ちの結果より先に見る。止める信号は、待ちを中断して
-                // 真を返させうる(`term_posix.waitReadable`)し、入力が溜まっていても描き直しを先にする。
+                // 大きさが同じでも、全体を描き直す。待ちの結果より先に見るのは、入力が溜まっていても、描き直しを
+                // 先にするためである。待ちの中で再開しても、`std.posix.poll` は中断(`EINTR`)で戻らずに待ち直す
+                // ので、描き直しは、最大で `watch_interval_ms` 遅れる。
                 if (term_os.takeResumed()) return error.Resized;
                 if (ready) break;
                 const now = self.currentSize();
