@@ -25,8 +25,10 @@ pub const min_screen_cols: usize = 60;
 pub const min_width: usize = 20;
 pub const max_width: usize = 32;
 
-/// Where the pane is. Rows are counted from 1, as the terminal counts them; the pane takes rows 1 to `rows`.
+/// Where the pane is. Rows are counted from 1, as the terminal counts them; the pane takes `rows` rows from `top`,
+/// beside the history pane.
 pub const Geometry = struct {
+    top: usize = 1,
     /// 区切りの縦線の桁。欄の文字は、その次の桁から画面の右端までである。
     divider_col: usize,
     text_col: usize,
@@ -39,7 +41,7 @@ pub const Geometry = struct {
 pub fn geometry(lay: screen.Layout) ?Geometry {
     if (lay.small or lay.cols < min_screen_cols) return null;
     const w = std.math.clamp(lay.cols / 3, min_width, max_width);
-    return .{ .divider_col = lay.cols - w, .text_col = lay.cols - w + 1, .width = w, .rows = lay.output_rows };
+    return .{ .top = lay.history_top, .divider_col = lay.cols - w, .text_col = lay.cols - w + 1, .width = w, .rows = lay.output_rows };
 }
 
 /// `lay` with the history pane narrowed to make room for the names pane, when the screen has one.
@@ -128,7 +130,7 @@ pub fn draw(w: *std.Io.Writer, geo: Geometry, view: View) std.Io.Writer.Error!vo
     const first = firstShown(@min(view.selected, view.names.len -| 1), list_rows);
     var row: usize = 1;
     while (row <= geo.rows) : (row += 1) {
-        try w.print("\x1b[{d};{d}H:", .{ row, geo.divider_col });
+        try w.print("\x1b[{d};{d}H:", .{ geo.top + row - 1, geo.divider_col });
         if (row == 1) {
             try w.writeAll(cutCells(heading, geo.width));
         } else {
@@ -166,6 +168,20 @@ test "the pane has a third of the screen between 20 and 32 columns, and none on 
     try testing.expectEqual(@as(usize, 32), geometry(screen.layout(24, 300)).?.width);
     // 画面が小さいときは、桁が足りていても、欄は無い。
     try testing.expect(geometry(screen.layout(screen.min_rows - 1, 200)) == null);
+}
+
+test "the pane starts at the row of the history pane, below the editor pane" {
+    const s = screen.split(screen.layout(24, 80));
+    const geo = geometry(s.lay).?;
+    try testing.expectEqual(@as(usize, 12), geo.top);
+    try testing.expectEqual(@as(usize, 9), geo.rows);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try draw(&out.writer, geo, .{ .prefix = "", .names = &.{"car"} });
+    try testing.expect(std.mem.startsWith(u8, out.written(), "\x1b[12;54H:"));
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[13;54H:  car\x1b[K") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[20;54H:\x1b[K") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[21;54H") == null);
 }
 
 test "fit narrows the history pane by the pane and its divider, and leaves a screen without the pane alone" {
