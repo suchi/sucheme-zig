@@ -13,6 +13,10 @@
 //!   組にして `History` に溜める。出たものは、端末へは書かず、種別つきの書き手(`recorder.Sink`)が、書かれた
 //!   順に受ける。次の読み始めに、全体を描き直す。
 //! - スクロール: `PageUp` と `PageDown` で、履歴の欄を上下する(`PaneTerminal`)。式を確定すると、末尾へ戻る。
+//! - 編集の欄(11d。`--tui <file>` のときだけ): 履歴の欄の上に、開いたファイルの編集の欄と状態の行を置く
+//!   (`file_pane.zig`、`screen.split`)。行編集の読み取りの間に、`PaneTerminal` が、焦点のある欄へキーを
+//!   振り分ける。`Ctrl-X o` で欄を移り、`Ctrl-X Ctrl-S` で保存する。保存していない変更があるときに終わろうと
+//!   すると、1回は終わらずに案内を出す(`QuitGuard`)。
 //!
 //! この版の制約: 評価の間は、画面が更新されず、端末が元の設定(エコーあり)に戻るので、打鍵のエコーが
 //! 画面に出うる。評価中のプログラムの `read` は標準入力から読む(入力欄は使わない)。
@@ -25,6 +29,10 @@ const names = @import("names.zig");
 const history = @import("history.zig");
 const recorder = @import("recorder.zig");
 const caret = @import("caret.zig");
+const file_pane = @import("file_pane.zig");
+const editor_view = @import("editor_view.zig");
+const editor_mod = @import("editor.zig");
+const keys = @import("../line_editor/keys.zig");
 
 const Session = sucheme.Session;
 const Allocator = std.mem.Allocator;
@@ -49,7 +57,8 @@ pub const continuation_prompt = screen.input_rest;
 pub const PaneTerminal = struct {
     inner: lr.Terminal,
     out: *std.Io.Writer,
-    history: *const history.History,
+    /// 保存の結果を、案内として足すので、書き換えられる形で持つ。
+    history: *history.History,
     gpa: Allocator,
     /// 履歴の欄の下端が、末尾から何行上か。0 は末尾。
     scroll: usize = 0,
@@ -72,6 +81,15 @@ pub const PaneTerminal = struct {
     /// 選んだ名前を行編集へ渡す、括弧つき貼り付けの列と、次に渡す位置。
     inject: std.ArrayList(u8) = .empty,
     inject_pos: usize = 0,
+    /// 編集の欄のファイル(11d)。null なら、編集の欄は無い(段階10の画面)。
+    file: ?*file_pane.FilePane = null,
+    /// 入力欄で `Ctrl-X` を受けて、続くキーを待っている。
+    x_prefix: bool = false,
+    /// 編集の欄へのキーの、解読の途中のバイト(`keys.decode` は、`max_csi_len` を超える前に決着する)。
+    key_bytes: [keys.max_csi_len]u8 = undefined,
+    key_len: usize = 0,
+    /// 編集の欄のカーソルの、画面の上の位置(最後に描いたとき)。
+    editor_cursor: editor_view.Cursor = .{ .row = 1, .col = 1 },
 
     const Selection = struct {
         /// 選択モード(Ctrl-O で入り、出る)。
@@ -96,24 +114,167 @@ pub const PaneTerminal = struct {
         .rows = rowsFn,
     };
 
+    /// Where the panes are on the screen.
+    const Panes = struct {
+        /// 履歴の欄、区切り線、入力欄(編集の欄の下に置くときは、`screen.split` が縮めたもの)。
+        lay: screen.Layout,
+        /// 編集の欄と状態の行。null なら、編集の欄を描かない。
+        editor: ?screen.EditorArea,
+        /// 画面が低く、焦点のある編集の欄だけを描いている(`screen.editorOnly`)。履歴の欄と入力欄は見えない。
+        alone: bool,
+    };
+
     /// The panes for the size the terminal has now. 高さが分からないときは、24 行とみなす。
-    fn currentLayout(self: *const PaneTerminal) screen.Layout {
-        const lay = screen.layout(self.inner.rows() orelse 24, self.inner.columns());
+    ///
+    /// 編集の欄は、`screen.split` が置ける画面では、履歴の欄の上に置く。置けない低い画面では、焦点のある欄
+    /// だけを描く。焦点が編集の欄にあれば、編集の欄だけで画面を使い、入力欄にあれば、段階10の画面のままにする。
+    fn panes(self: *const PaneTerminal) Panes {
+        const base = screen.layout(self.inner.rows() orelse 24, self.inner.columns());
+        const f = self.file orelse return .{ .lay = self.fitNames(base), .editor = null, .alone = false };
+        const s = screen.split(base);
+        if (s.editor) |area| return .{ .lay = self.fitNames(s.lay), .editor = area, .alone = false };
+        if (f.focused) return .{ .lay = base, .editor = screen.editorOnly(base.rows), .alone = true };
+        return .{ .lay = self.fitNames(base), .editor = null, .alone = false };
+    }
+
+    fn fitNames(self: *const PaneTerminal, lay: screen.Layout) screen.Layout {
         return if (self.query == null) lay else names.fit(lay);
+    }
+
+    fn currentLayout(self: *const PaneTerminal) screen.Layout {
+        return self.panes().lay;
+    }
+
+    /// Whether the keys go to the editor pane.
+    fn editorFocused(self: *const PaneTerminal) bool {
+        const f = self.file orelse return false;
+        return f.focused;
     }
 
     /// Draws the whole screen. 書き込みの失敗は、描けなかっただけなので、読み取りの側では扱わない
     /// (出力が閉じていれば、次の描画か、読み手の描画が、同じ失敗を報告する)。
+    ///
+    /// カーソルは、入力欄の先頭に置く(行編集が、そこから描く)。編集の欄だけを描くときは、最下行(状態の行)の
+    /// 先頭に置く。行編集が読み始めに1行を描いても、編集の欄の本文は消えず、状態の行は、編集の欄のキーを読む
+    /// 前に描き直す(`readForEditor`)。
     fn repaint(self: *PaneTerminal) void {
-        const lay = self.currentLayout();
+        const p = self.panes();
+        if (p.alone) {
+            self.out.writeAll("\x1b[r") catch return;
+            self.drawFile(p.editor.?);
+            self.out.print("\x1b[{d};1H", .{p.lay.rows}) catch return;
+            self.out.flush() catch return;
+            return;
+        }
+        const lay = p.lay;
         // 履歴が許す範囲に詰められた位置を、覚え直す(末尾より下、先頭より上へは行かない)。
         self.scroll = screen.draw(self.out, self.gpa, lay, self.history, .{ .scroll = self.scroll, .color = self.color }) catch return;
-        // 束縛名の欄は、画面の描画のあとに書き、カーソルを入力欄の先頭へ戻す。
-        if (names.geometry(lay)) |geo| {
-            self.drawNames(geo) catch return;
-            self.out.print("\x1b[{d};1H", .{lay.input_top}) catch return;
-        }
+        // 束縛名の欄と編集の欄は、画面の描画のあとに書き、カーソルを入力欄の先頭へ戻す。
+        const geo = names.geometry(lay);
+        if (geo) |g| self.drawNames(g) catch return;
+        if (p.editor) |area| self.drawFile(area);
+        if (geo != null or p.editor != null) self.out.print("\x1b[{d};1H", .{lay.input_top}) catch return;
         self.out.flush() catch return;
+    }
+
+    /// Draws the editor pane and its status row in `area`, and remembers where its cursor is.
+    fn drawFile(self: *PaneTerminal, area: screen.EditorArea) void {
+        const f = self.file orelse return;
+        self.editor_cursor = f.draw(self.out, area, self.inner.columns()) catch return;
+    }
+
+    /// Puts the cursor where the editor pane has it.
+    fn placeCursor(self: *PaneTerminal) void {
+        self.out.print("\x1b[{d};{d}H", .{ self.editor_cursor.row, self.editor_cursor.col }) catch return;
+        self.out.flush() catch return;
+    }
+
+    /// Draws the editor pane again after a key changed it, and puts the cursor in it.
+    fn redrawFile(self: *PaneTerminal) void {
+        const area = self.panes().editor orelse return;
+        self.drawFile(area);
+        self.placeCursor();
+    }
+
+    /// Moves the keys to the editor pane. 名前の欄の選択モードは出る。
+    fn focusEditor(self: *PaneTerminal) void {
+        const f = self.file orelse return;
+        f.focused = true;
+        self.selection.focused = false;
+        self.key_len = 0;
+        self.repaint();
+    }
+
+    /// Saves the file of the editor pane, and adds what happened to the history as an entry of its own.
+    /// 案内が見えるよう、履歴の欄を末尾へ戻す。履歴に足せないとき(メモリが足りない)は、案内を出さない。
+    fn saveFile(self: *PaneTerminal) void {
+        const f = self.file orelse return;
+        self.scroll = 0;
+        f.save() catch |e| {
+            showMessage(self.gpa, self.history, .err, "cannot save {s}: {s}", .{ f.path, file_pane.describeSaveError(e) }) catch {};
+            return;
+        };
+        showMessage(self.gpa, self.history, .note, "saved {s}", .{f.path}) catch {};
+    }
+
+    /// Reads keys for the editor pane until the editor in the input pane has to draw again or the input ends.
+    /// 行編集へは、バイトを返さない。返すのは、入力欄を描き直させる `Resized`(焦点が入力欄へ戻ったとき、
+    /// 画面の全体を描いたとき)と、入力の終わり(null)だけである。
+    fn readForEditor(self: *PaneTerminal) lr.ReadByteError!?u8 {
+        const f = self.file.?;
+        // 行編集が入力欄を描いたあとなので、カーソルを編集の欄へ戻す。編集の欄だけを描くときは、行編集が
+        // 最下行に描いたものを、描き直して消す。
+        if (self.panes().alone) self.redrawFile() else self.placeCursor();
+        while (true) {
+            while (self.key_len > 0) {
+                // 貼り付けの本文が `ESC O` で終わるときの扱いは、行編集と同じである(`line_reader.zig` の `read`)。
+                if (f.editor.pasting and self.key_len >= 3 and self.key_bytes[0] == 0x1B and self.key_bytes[1] == 'O' and self.key_bytes[2] == 0x1B) {
+                    self.dropKeyBytes(2);
+                    continue;
+                }
+                switch (keys.decode(self.key_bytes[0..self.key_len])) {
+                    .need_more => break,
+                    .invalid => |k| self.dropKeyBytes(k),
+                    .key => |d| {
+                        self.dropKeyBytes(d.consumed);
+                        // メモリが足りないときは、そのキーを捨てる(編集の部品は、何も変えていない)。
+                        switch (f.editor.handleKey(d.key) catch editor_mod.Action.none) {
+                            .none => {},
+                            .redraw => self.redrawFile(),
+                            .other_pane => {
+                                f.focused = false;
+                                self.key_len = 0;
+                                self.repaint();
+                                return error.Resized;
+                            },
+                            .save => {
+                                self.saveFile();
+                                self.repaint();
+                                if (!self.panes().alone) return error.Resized;
+                                self.placeCursor();
+                            },
+                        }
+                    },
+                }
+            }
+            const b = (self.inner.readByte() catch |e| switch (e) {
+                error.Resized => {
+                    self.repaint();
+                    // 入力欄が見えるときは、行編集に描き直させる。そのあとの読み取りで、カーソルを戻す。
+                    if (!self.panes().alone) return error.Resized;
+                    self.placeCursor();
+                    continue;
+                },
+                error.ReadFailed => return error.ReadFailed,
+            }) orelse return null;
+            self.key_bytes[self.key_len] = b;
+            self.key_len += 1;
+        }
+    }
+
+    fn dropKeyBytes(self: *PaneTerminal, n: usize) void {
+        std.mem.copyForwards(u8, self.key_bytes[0 .. self.key_len - n], self.key_bytes[n..self.key_len]);
+        self.key_len -= n;
     }
 
     /// Writes the names pane for the word it is narrowed by now. 欄は、評価のたびに変わる名前を問い合わせ、
@@ -272,6 +433,7 @@ pub const PaneTerminal = struct {
         self.prefix.clearRetainingCapacity();
         self.inject.clearRetainingCapacity();
         self.inject_pos = 0;
+        self.x_prefix = false;
         self.repaint();
     }
 
@@ -294,6 +456,7 @@ pub const PaneTerminal = struct {
                 self.ahead_pos += 1;
                 return b;
             }
+            if (self.editorFocused()) return self.readForEditor();
             // `ESC` のあとが、欄の外では `[ 5 ~` か `[ 6 ~`(ページの移動)、選択モードでは `[ A`、`[ B`、`O A`、`O B`
             // (選択の移動)なら、キーを受ける。違う時点で、読んだ分を戻して、`ESC` を返す。
             // 行編集も、未完の列のあとの1バイトを待つので、ここで待っても、打鍵の扱いは変わらない。
@@ -305,6 +468,29 @@ pub const PaneTerminal = struct {
                 // 行編集が1つのキーを処理し終えて、次を待つ時点で、語が変わっていれば欄を描き直す。
                 self.refreshNames();
                 const first = (try self.readInner()) orelse return null;
+                // `Ctrl-X` の前置き(編集の欄があるときだけ)。`o` で編集の欄へ、`Ctrl-S` で保存。ほかのキーは
+                // 捨てる。ただし `ESC` は、列の始まりなので、捨てずに扱う(捨てると、続く列が文字として入る)。
+                if (self.x_prefix) {
+                    self.x_prefix = false;
+                    switch (first) {
+                        'o' => {
+                            self.focusEditor();
+                            // 編集の欄だけを描く画面では、入力欄が見えないので、行編集に描き直させない。
+                            if (self.panes().alone) continue;
+                            return error.Resized;
+                        },
+                        0x13 => {
+                            self.saveFile();
+                            self.repaint();
+                            return error.Resized;
+                        },
+                        0x1B => {},
+                        else => continue,
+                    }
+                } else if (first == 0x18 and self.file != null and !self.searching()) {
+                    self.x_prefix = true;
+                    continue;
+                }
                 if (first != 0x1B) {
                     if (self.nameKey(first)) continue;
                     return first;
@@ -382,7 +568,9 @@ pub const PaneTerminal = struct {
 
     fn rowsFn(ctx: *anyopaque) ?usize {
         const self: *const PaneTerminal = @ptrCast(@alignCast(ctx));
-        return self.currentLayout().input_rows;
+        const p = self.panes();
+        // 編集の欄だけを描くときは、行編集が最下行の1行だけに描くようにする(`repaint`)。
+        return if (p.alone) 1 else p.lay.input_rows;
     }
 };
 
@@ -413,6 +601,9 @@ pub const Options = struct {
     environ: ?*const std.process.Environ.Map = null,
     /// 履歴の保存先。null なら保存しない。
     history_path: ?[]const u8 = null,
+    /// 編集の欄に開いたファイル(`--tui <file>`)。null なら、編集の欄を出さない。開くのは呼び出し側で、
+    /// 開けないファイルは、画面を出す前に断る(計画書 0033 の決定1)。
+    file: ?*file_pane.FilePane = null,
 };
 
 /// Exit status when the screen cannot be set up.
@@ -473,6 +664,7 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
         .history = &hist,
         .gpa = gpa,
         .color = colorEnabled(options.environ),
+        .file = options.file,
     };
     defer pane.deinit();
     var reader: lr.LineReader = .{ .rich = .{
@@ -491,10 +683,16 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     pane.editor = &reader.rich.editor;
     reader.setContinuationPrompt(continuation_prompt);
 
+    var guard: QuitGuard = .{};
     while (true) {
         const line = switch (try reader.read(out, if (!session.hasPending()) prompt else continuation_prompt)) {
             .line => |l| l,
-            .end => break,
+            .end => {
+                if (guard.attempt(fileModified(options.file), .end_of_input, 0)) |status| return status;
+                try showMessage(gpa, &hist, .note, unsaved_message, .{});
+                pane.scroll = 0;
+                continue;
+            },
             .interrupted => {
                 session.discardPending();
                 continue;
@@ -507,6 +705,7 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
         };
         // 式を確定したら、履歴は末尾へ戻る(これから出る結果が見える)。
         pane.scroll = 0;
+        guard.reset();
         switch (try session.feed(line)) {
             .more => continue,
             .overflow => {
@@ -516,9 +715,17 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
             .ready => {},
         }
         try reader.addHistory(session.pendingText());
-        if (try evalAndShow(gpa, &session, &hist, &rec, &sinks.value.writer, true)) |status| return status;
+        if (try evalAndShow(gpa, &session, &hist, &rec, &sinks.value.writer, true)) |exit_status| {
+            if (guard.attempt(fileModified(options.file), .exit, exit_status)) |status| return status;
+            try showMessage(gpa, &hist, .note, unsaved_message, .{});
+        }
     }
-    return 0;
+}
+
+/// Whether the file of the editor pane has changes that are not saved.
+fn fileModified(file: ?*const file_pane.FilePane) bool {
+    const f = file orelse return false;
+    return f.editor.isModified();
 }
 
 /// The most bytes the output of one evaluation can take (the values and the program's output), and the most
@@ -603,9 +810,46 @@ fn addFailure(gpa: Allocator, hist: *history.History, session: *const Session) A
 
 /// Adds an error message that came with no input, as an entry of its own.
 fn showError(gpa: Allocator, hist: *history.History, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
-    try hist.begin("");
-    try addError(gpa, hist, fmt, args);
+    try showMessage(gpa, hist, .err, fmt, args);
 }
+
+/// Adds a message of `kind` that came with no input, as an entry of its own.
+fn showMessage(gpa: Allocator, hist: *history.History, kind: Kind, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+    const text = try std.fmt.allocPrint(gpa, fmt ++ "\n", args);
+    defer gpa.free(text);
+    try hist.begin("");
+    try hist.add(kind, text);
+}
+
+/// What is shown when the TUI is asked to end while the file has changes that are not saved.
+pub const unsaved_message = "the file has unsaved changes: Ctrl-D again ends without saving them, Ctrl-X Ctrl-S saves them";
+
+/// Asks once before the TUI ends with changes to the file that are not saved (docs/plans/0033-phase11-editor.md, 11d).
+///
+/// 終わろうとした(入力欄の空行での `Ctrl-D`、入力の終わり、評価した `exit`)とき、変更が残っていれば、
+/// 終わらずに案内を出す。続けて `Ctrl-D`(か入力の終わり)が来たら、終わる。終了ステータスは、最初に
+/// 終わろうとしたときのもの(`exit` の値)を保つ。その間に行を確定したら、確認は取り消す。
+const QuitGuard = struct {
+    /// 案内を出したあとの、終わるときの終了ステータス。null は、案内を出していないこと。
+    armed: ?u8 = null,
+
+    const How = enum { end_of_input, exit };
+
+    /// Returns the status to end with, or null to go on (the caller shows `unsaved_message`).
+    fn attempt(self: *QuitGuard, modified: bool, how: How, status: u8) ?u8 {
+        if (!modified) return status;
+        if (how == .end_of_input) {
+            if (self.armed) |s| return s;
+        }
+        self.armed = status;
+        return null;
+    }
+
+    /// A line was accepted: the next attempt asks again.
+    fn reset(self: *QuitGuard) void {
+        self.armed = null;
+    }
+};
 
 // ---- tests ----
 
@@ -1113,6 +1357,248 @@ test "the names pane takes room from the history: lines wrap at the history's wi
     try testing.expect(std.mem.indexOf(u8, text, "\x1b[20;1H" ++ x9 ++ "\x1b[K") != null);
     // 欄を描いたあとに、カーソルは入力欄の先頭へ戻る。
     try testing.expect(std.mem.endsWith(u8, text, "\x1b[22;1H"));
+}
+
+/// A file pane on `a.scm` in a temporary directory, for the tests.
+const TestFile = struct {
+    tmp: testing.TmpDir,
+    pane: file_pane.FilePane,
+
+    fn init(self: *TestFile, data: []const u8) !void {
+        self.tmp = testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.scm", .data = data });
+        self.pane = try .open(testing.allocator, testing.io, self.tmp.dir, "a.scm");
+    }
+
+    fn deinit(self: *TestFile) void {
+        self.pane.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn saved(self: *TestFile) ![]u8 {
+        return self.tmp.dir.readFileAlloc(testing.io, "a.scm", testing.allocator, .unlimited);
+    }
+};
+
+test "with a file, the editor pane and its status row are drawn above the history, and the keys go to it first" {
+    var tf: TestFile = undefined;
+    try tf.init("(define x 1)\n");
+    defer tf.deinit();
+    var script: lr.Script = .{ .bytes = "ab", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try hist.begin("(+ 1 1)\n");
+    try hist.add(.value, "2\n");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    const frame = out.written();
+    // 24 行: 編集の欄 1〜10 行目、状態の行 11 行目、履歴の欄 12〜20 行目、区切り線 21 行目、入力欄 22〜24 行目。
+    try testing.expect(std.mem.indexOf(u8, frame, "\x1b[1;1H\x1b[K1 (define x 1)") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "\x1b[11;1H== a.scm L1 C1 ==") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "\x1b[20;1H=> 2\x1b[K") != null);
+    // 描いたあと、カーソルは入力欄の先頭にある(行編集がそこから描く)。
+    try testing.expect(std.mem.endsWith(u8, frame, "\x1b[22;1H"));
+    try testing.expectEqual(@as(?usize, 3), term.rows());
+    // 読むと、キーは編集の欄に入り、行編集には何も届かない(入力が尽きて null)。
+    const mark = out.written().len;
+    try testing.expectEqual(@as(?u8, null), try term.readByte());
+    try testing.expectEqualStrings("ab(define x 1)\n", tf.pane.editor.text());
+    // 読み始めに、カーソルを編集の欄へ戻す。打つたびに、欄を描き直して、カーソルを置く。
+    const after = out.written()[mark..];
+    try testing.expect(std.mem.startsWith(u8, after, "\x1b[1;3H"));
+    try testing.expect(std.mem.indexOf(u8, after, "\x1b[11;1H== a.scm * L1 C3 ==") != null);
+    try testing.expect(std.mem.endsWith(u8, after, "\x1b[1;5H"));
+}
+
+test "Ctrl-X o moves the keys between the editor pane and the input pane, and the editor draws the input pane again" {
+    var tf: TestFile = undefined;
+    try tf.init("");
+    defer tf.deinit();
+    var script: lr.Script = .{ .bytes = "x\x18o(+ 1 2)\r", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    const r = try editor.read(term, &out.writer, prompt);
+    try testing.expectEqualStrings("(+ 1 2)", r.line);
+    try testing.expectEqualStrings("x", tf.pane.editor.text());
+    try testing.expect(!tf.pane.focused);
+    // 焦点が移ると、状態の行は `-` で埋まる。
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[11;1H-- a.scm * L1 C2 --") != null);
+}
+
+test "Ctrl-X o in the input pane moves the keys to the editor pane, and Ctrl-X with any other key drops that key" {
+    var tf: TestFile = undefined;
+    try tf.init("");
+    defer tf.deinit();
+    tf.pane.focused = false;
+    var script: lr.Script = .{ .bytes = "a\x18zb\x18\x1b[A\x18oc", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    // `Ctrl-X z` は捨てられる。`Ctrl-X` のあとの `ESC` で始まる列は、そのまま行編集へ届く。
+    for ("ab\x1b[A") |want| try testing.expectEqual(@as(?u8, want), try term.readByte());
+    // `Ctrl-X o` で、行編集に描き直させてから、編集の欄へ移る。
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expect(tf.pane.focused);
+    try testing.expectEqual(@as(?u8, null), try term.readByte());
+    try testing.expectEqualStrings("c", tf.pane.editor.text());
+}
+
+test "without a file, Ctrl-X reaches the editor as it did" {
+    var script: lr.Script = .{ .bytes = "\x18o", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    for ("\x18o") |want| try testing.expectEqual(@as(?u8, want), try term.readByte());
+}
+
+test "Ctrl-X Ctrl-S saves the file from either pane, and the history says so" {
+    var tf: TestFile = undefined;
+    try tf.init("(a)\r\n");
+    defer tf.deinit();
+    var script: lr.Script = .{ .bytes = "x\x18\x13\x18oy\x18\x13", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    // 編集の欄で保存すると、入力欄を描き直させる。
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expect(!tf.pane.editor.isModified());
+    const first = try tf.saved();
+    defer testing.allocator.free(first);
+    try testing.expectEqualStrings("x(a)\r\n", first);
+    try testing.expectEqualStrings("saved a.scm\n", hist.last().?.parts.items[0].text);
+    try testing.expectEqual(Kind.note, hist.last().?.parts.items[0].kind);
+    // 入力欄へ移り(`y` は行編集へ)、入力欄からも保存できる。
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expectEqual(@as(?u8, 'y'), try term.readByte());
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expectEqual(@as(usize, 2), hist.live().len);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "; saved a.scm") != null);
+}
+
+test "a save that fails leaves the text marked as changed, and the history has the reason" {
+    var tf: TestFile = undefined;
+    try tf.init("");
+    defer tf.deinit();
+    // 保存先の名前に、ディレクトリを置く。改名で置き換えられない。
+    try tf.tmp.dir.deleteFile(testing.io, "a.scm");
+    try tf.tmp.dir.createDir(testing.io, "a.scm", .default_dir);
+    var script: lr.Script = .{ .bytes = "x\x18\x13", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expect(tf.pane.editor.isModified());
+    const part = hist.last().?.parts.items[0];
+    try testing.expectEqual(Kind.err, part.kind);
+    try testing.expect(std.mem.startsWith(u8, part.text, "cannot save a.scm: "));
+}
+
+test "on a screen too low for both, the focused editor pane takes the screen, and the input pane comes back with Ctrl-X o" {
+    var tf: TestFile = undefined;
+    try tf.init("(a)\n");
+    defer tf.deinit();
+    // 8 行: 編集の欄と履歴の欄を並べられない(`screen.min_split_rows` は 10)。
+    var script: lr.Script = .{ .bytes = "x\x18o", .height = 8, .cols = 40 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    try hist.begin("(hidden)\n");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    // 編集の欄は 1〜7 行目、状態の行は 8 行目。履歴は描かない。行編集には、最下行の 1 行を渡す。
+    const frame = out.written();
+    try testing.expect(std.mem.indexOf(u8, frame, "\x1b[8;1H== a.scm") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "(hidden)") == null);
+    try testing.expectEqual(@as(?usize, 1), term.rows());
+    // `Ctrl-X o` で入力欄へ戻ると、段階10の画面(履歴と入力欄)になる。
+    const mark = out.written().len;
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expectEqualStrings("x(a)\n", tf.pane.editor.text());
+    try testing.expect(std.mem.indexOf(u8, out.written()[mark..], "> (hidden)") != null);
+    try testing.expectEqual(@as(?usize, 3), term.rows());
+    // 入力欄からまた `Ctrl-X o` を打つと、編集の欄だけになる。行編集に描き直させずに、編集の欄のキーを読む。
+    var again: lr.Script = .{ .bytes = "\x18oz", .height = 8, .cols = 40 };
+    pane.inner = scripted(&again);
+    try testing.expectEqual(@as(?u8, null), try term.readByte());
+    try testing.expectEqualStrings("xz(a)\n", tf.pane.editor.text());
+}
+
+test "a resize while the editor pane has the keys draws everything again, and the editor draws the input pane" {
+    var tf: TestFile = undefined;
+    try tf.init("");
+    defer tf.deinit();
+    var script: lr.Script = .{ .bytes = "ab", .height = 24, .cols = 80, .resize_at = 1, .resize_to = .{ .height = 12, .cols = 40 } };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    const mark = out.written().len;
+    try testing.expectError(error.Resized, term.readByte());
+    // 12 行: 編集の欄 1〜4 行目、状態の行 5 行目。
+    try testing.expect(std.mem.indexOf(u8, out.written()[mark..], "\x1b[5;1H== a.scm * L1 C2 ==") != null);
+    try testing.expectEqual(@as(?u8, null), try term.readByte());
+    try testing.expectEqualStrings("ab", tf.pane.editor.text());
+}
+
+test "the quit guard asks once while the file has changes, keeps the status of exit, and asks again after a line" {
+    var g: QuitGuard = .{};
+    // 変更が無ければ、すぐに終わる。
+    try testing.expectEqual(@as(?u8, 0), g.attempt(false, .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, 3), g.attempt(false, .exit, 3));
+    // 変更があれば、1回目は終わらず、続く入力の終わりで終わる。
+    try testing.expectEqual(@as(?u8, null), g.attempt(true, .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, 0), g.attempt(true, .end_of_input, 0));
+    // `exit` で始まったときは、その値で終わる。
+    g.reset();
+    try testing.expectEqual(@as(?u8, null), g.attempt(true, .exit, 5));
+    try testing.expectEqual(@as(?u8, 5), g.attempt(true, .end_of_input, 0));
+    // 間に行を確定すると、確認はやり直し。`exit` を続けても、終わらない。
+    g.reset();
+    try testing.expectEqual(@as(?u8, null), g.attempt(true, .end_of_input, 0));
+    g.reset();
+    try testing.expectEqual(@as(?u8, null), g.attempt(true, .end_of_input, 0));
+    try testing.expectEqual(@as(?u8, null), g.attempt(true, .exit, 7));
+    try testing.expectEqual(@as(?u8, 7), g.attempt(true, .end_of_input, 0));
 }
 
 test "colorEnabled is off only when NO_COLOR is set to something" {
