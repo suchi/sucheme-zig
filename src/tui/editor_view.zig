@@ -128,7 +128,8 @@ pub const Scroll = struct {
 
 /// `scroll` moved as little as it takes for the cursor to be inside a pane of `rows` by `cols`.
 ///
-/// 横は、本文の最後の桁を `$` の印のために空け、カーソルを、その手前までに収める。
+/// 横は、本文の最後の桁を `$` の印のために空け、カーソルの文字(全角やタブは2桁以上)の終わりまでを、その
+/// 手前に収める。カーソルが行末にあるときは、1桁として数える。文字が欄より広いときは、文字の始まりを左端にする。
 pub fn follow(text: []const u8, cursor: usize, scroll: Scroll, rows: usize, cols: usize) Scroll {
     var s = scroll;
     const r = @max(rows, 1);
@@ -141,11 +142,10 @@ pub fn follow(text: []const u8, cursor: usize, scroll: Scroll, rows: usize, cols
     const text_cols = cols - gutterWidth(lineCount(text), cols);
     const usable = if (text_cols > 1) text_cols - 1 else 1;
     const col = column(text, lineStartOf(text, cursor), cursor);
-    if (col < s.left) {
-        s.left = col;
-    } else if (col >= s.left + usable) {
-        s.left = col + 1 - usable;
-    }
+    const at_end = cursor >= text.len or text[cursor] == '\n';
+    const w = if (at_end) 1 else @max(cells(decodeAt(text, cursor).cp, col), 1);
+    if (col + w > s.left + usable) s.left = col + w - usable;
+    if (col < s.left) s.left = col;
     return s;
 }
 
@@ -424,4 +424,60 @@ test "follow scrolls sideways and keeps the last column free for the dollar" {
     try testing.expectEqual(Scroll{ .left = 2 }, follow(t, 2, .{ .left = 9 }, 1, 10));
     // タブの桁で数える。
     try testing.expectEqual(Scroll{ .left = 10 }, follow("\t\tx", 2, .{}, 1, 10));
+}
+
+test "follow keeps the whole character at the cursor in view, a wide character or a tab" {
+    // 10 桁の画面で、本文は 8 桁、カーソルの文字は 7 桁目までに収める。
+    const t = "abcdefあいうえお";
+    const s = follow(t, 6, .{}, 1, 10);
+    try testing.expectEqual(Scroll{ .left = 1 }, s);
+    const d = try drawn(.{ .text = t, .cursor = 6, .scroll = s, .top_row = 1, .rows = 1, .cols = 10 });
+    defer d.deinit();
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 bcdefあ$", d.text);
+    // タブ(1〜7桁)の上のカーソル。
+    try testing.expectEqual(Scroll{ .left = 1 }, follow("x\ty", 1, .{}, 1, 10));
+    // 欄より広いタブは、始まりを左端にする。
+    try testing.expectEqual(Scroll{ .left = 0 }, follow("\tx", 0, .{ .left = 3 }, 1, 5));
+}
+
+test "follow at the edges: the row just below the pane, and the column just left of it" {
+    const t = "0\n1\n2\n3\n4";
+    try testing.expectEqual(Scroll{ .top = 1 }, follow(t, 6, .{}, 3, 20));
+    try testing.expectEqual(Scroll{ .top = 0 }, follow(t, 4, .{}, 3, 20));
+    const long = "abcdefghijklmnop";
+    try testing.expectEqual(Scroll{ .left = 4 }, follow(long, 4, .{ .left = 5 }, 1, 10));
+    try testing.expectEqual(Scroll{ .left = 5 }, follow(long, 5, .{ .left = 5 }, 1, 10));
+}
+
+test "draw hides a combining character whose base is left of the view" {
+    const d = try drawn(.{ .text = "e\u{301}x", .cursor = 3, .scroll = .{ .left = 1 }, .top_row = 1, .rows = 1, .cols = 10 });
+    defer d.deinit();
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 x", d.text);
+}
+
+test "draw writes U+009B as U+FFFD and 0x1F as ^_, so no control sequence reaches the terminal" {
+    const d = try drawn(.{ .text = "a\xc2\x9bb\x1fc", .cursor = 0, .scroll = .{}, .top_row = 1, .rows = 1, .cols = 20 });
+    defer d.deinit();
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 a\u{FFFD}b^_c", d.text);
+}
+
+test "the spaces of a tab across the left edge are cut to the room before the dollar" {
+    // 5 桁の画面で、本文は 3 桁。タブ(0〜7桁)は、左へ 2 桁ずらすと 6 桁が見えるが、`$` の前の 2 桁に切る。
+    const d = try drawn(.{ .text = "\tx", .cursor = 0, .scroll = .{ .left = 2 }, .top_row = 1, .rows = 1, .cols = 5 });
+    defer d.deinit();
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[K1   $", d.text);
+}
+
+test "the empty last line after a final newline gets its number" {
+    const d = try drawn(.{ .text = "a\n", .cursor = 2, .scroll = .{}, .top_row = 1, .rows = 3, .cols = 20 });
+    defer d.deinit();
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 a\x1b[2;1H\x1b[K2 \x1b[3;1H\x1b[K", d.text);
+    try testing.expectEqual(Cursor{ .row = 2, .col = 3 }, d.cursor);
+}
+
+test "a screen with no columns only clears its rows" {
+    const d = try drawn(.{ .text = "ab", .cursor = 1, .scroll = .{}, .top_row = 1, .rows = 1, .cols = 0 });
+    defer d.deinit();
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[K", d.text);
+    try testing.expectEqual(Cursor{ .row = 1, .col = 1 }, d.cursor);
 }

@@ -43,7 +43,9 @@ pub const max_bytes: usize = 1024 * 1024;
 /// How many edits `Ctrl-_` can undo.
 ///
 /// Why: 行編集の既定(200)は1行の入力のための数である。ファイルの編集では、取り消せる数を多めに持つ。
-/// 記録は、取り除いたテキストの複製だけを持つので、数が多くても、大きさは編集の量に比例する。
+/// 記録は、取り除いたテキストの複製を持つ。件数には上限があるが、総量には上限が無い。1件は最大でテキストの
+/// 上限(1 MiB)なので、1 MiB の1行を `Ctrl-K` と `Ctrl-Y` で繰り返すと、取り消しの記録(1000 件)と
+/// キルリング(32 件)で、最大で約 1 GiB を持ちうる。総量の上限は、まだ置いていない(11b のレビューの記録)。
 pub const undo_limit: usize = 1000;
 
 /// What the caller does after a key.
@@ -83,6 +85,8 @@ pub const Editor = struct {
     paste_text: std.ArrayList(u8) = .empty,
     /// The last byte of the paste was `CR`, so a following `LF` is the same line break.
     paste_cr: bool = false,
+    /// The paste grew past `limit`. The rest of it is dropped, and the end mark refuses it.
+    paste_overflow: bool = false,
 
     pub fn init(gpa: Allocator) Editor {
         return .{
@@ -107,7 +111,7 @@ pub const Editor = struct {
     }
 
     /// Replaces the whole text, puts the cursor at the start and forgets the undo records.
-    /// 失敗したときは、何も変えない。
+    /// 途中の貼り付けと `Ctrl-X` の前置きも捨てる。失敗したときは、何も変えない。
     pub fn setText(self: *Editor, s: []const u8) SetTextError!void {
         if (s.len > self.limit) return error.TooLarge;
         _ = self.buf.replaceRange(.{ .start = 0, .end = self.buf.text().len }, s) catch |e| switch (e) {
@@ -123,6 +127,15 @@ pub const Editor = struct {
         self.goal_col = null;
         self.scroll = .{};
         self.prefix = false;
+        self.endPaste();
+    }
+
+    /// Leaves the paste mode and drops what it gathered.
+    fn endPaste(self: *Editor) void {
+        self.pasting = false;
+        self.paste_text.clearRetainingCapacity();
+        self.paste_cr = false;
+        self.paste_overflow = false;
     }
 
     /// Draws the pane at `top_row`, `rows` by `cols`, after scrolling it so that the cursor is seen.
@@ -153,7 +166,8 @@ pub const Editor = struct {
         const vertical = switch (key) {
             .arrow => |a| a == .up or a == .down,
             .ctrl => |c| c == 0x0E or c == 0x10 or c == 0x16,
-            .alt => |c| c == 'v',
+            // `ESC` のあとの `Ctrl-N` `Ctrl-P` `Ctrl-V` も、`handleAlt` が同じキーとして扱う。
+            .alt => |c| c == 'v' or c == 0x0E or c == 0x10 or c == 0x16,
             else => false,
         };
         if (!vertical) self.goal_col = null;
@@ -177,9 +191,8 @@ pub const Editor = struct {
             .end => self.move(Buffer.moveToLineEnd),
             .delete => try self.deleteRange(self.buf.rangeForwardChar()),
             .paste_begin => {
+                self.endPaste();
                 self.pasting = true;
-                self.paste_text.clearRetainingCapacity();
-                self.paste_cr = false;
                 return .none;
             },
             .paste_end, .unknown => return .none,
@@ -264,6 +277,9 @@ pub const Editor = struct {
 
     /// 貼り付けの本文のキー。文字、改行、`Tab` は、そのまま溜める。`Ctrl-C` は、終わりの印が届かない端末から
     /// 抜けられるよう、溜めたものを捨てて貼り付けを終える。ほかのキーは捨てる(行編集と同じ)。
+    ///
+    /// 溜めた量が `limit` を超えたら、溢れた印を立てて、それ以降を捨てる。終わりの印で、貼り付け全体を断る。
+    /// Why: 溜める量に上限が無いと、終わりの印が届かない端末や、巨大な貼り付けで、メモリを使い続ける。
     fn handlePasteKey(self: *Editor, key: Key) Allocator.Error!Action {
         const cr = self.paste_cr;
         self.paste_cr = false;
@@ -271,27 +287,26 @@ pub const Editor = struct {
             .insert => |cp| {
                 var tmp: [4]u8 = undefined;
                 const len = std.unicode.utf8Encode(cp, &tmp) catch return .none;
-                try self.paste_text.appendSlice(self.gpa, tmp[0..len]);
+                try self.gather(tmp[0..len]);
             },
             .ctrl => |c| switch (c) {
                 0x03 => {
-                    self.pasting = false;
-                    self.paste_text.clearRetainingCapacity();
+                    self.endPaste();
                     return .redraw;
                 },
                 0x0D => {
-                    try self.paste_text.append(self.gpa, '\n');
+                    try self.gather("\n");
                     self.paste_cr = true;
                 },
-                0x0A => if (!cr) try self.paste_text.append(self.gpa, '\n'),
-                0x09 => try self.paste_text.append(self.gpa, '\t'),
+                0x0A => if (!cr) try self.gather("\n"),
+                0x09 => try self.gather("\t"),
                 else => {},
             },
             .paste_end => {
-                self.pasting = false;
-                defer self.paste_text.clearRetainingCapacity();
-                if (self.paste_text.items.len > 0 and self.fits(self.paste_text.items.len)) {
-                    try check(self.undo.insertSlice(&self.buf, self.paste_text.items));
+                defer self.endPaste();
+                const t = self.paste_text.items;
+                if (!self.paste_overflow and t.len > 0 and self.fits(t.len)) {
+                    try check(self.undo.insertSlice(&self.buf, t));
                 }
                 self.kill.breakChain();
                 return .redraw;
@@ -299,6 +314,17 @@ pub const Editor = struct {
             else => {},
         }
         return .none;
+    }
+
+    /// Adds `s` to the paste, unless the paste has grown past `limit`.
+    fn gather(self: *Editor, s: []const u8) Allocator.Error!void {
+        if (self.paste_overflow) return;
+        if (self.paste_text.items.len + s.len > self.limit) {
+            self.paste_overflow = true;
+            self.paste_text.clearAndFree(self.gpa);
+            return;
+        }
+        try self.paste_text.appendSlice(self.gpa, s);
     }
 
     /// Whether `n` more bytes keep the text within the limit.
@@ -313,7 +339,8 @@ pub const Editor = struct {
     const Direction = enum { up, down };
 
     /// Moves `n` lines up or down, to the goal column, stopping at the first or the last line. A page move
-    /// (`n` > 1) also scrolls the pane by the same number of lines, so the cursor keeps its row.
+    /// (`n` > 1) also scrolls the pane by the lines it moved, so the cursor keeps its row, except when the
+    /// pane cannot scroll that far up (the top of the pane reaches the first line).
     fn moveLines(self: *Editor, dir: Direction, n: usize) void {
         const t = self.buf.text();
         const here = self.buf.lineStart(self.buf.cursor);
@@ -540,8 +567,12 @@ test "Ctrl-X o asks for the other pane, and Ctrl-X with any other key drops that
 test "a paste right after Ctrl-X is still a paste" {
     var e = try fromMarked("|");
     defer e.deinit();
-    _ = try feed(&e, "\x18\x1b[200~ok\x1b[201~");
+    // 本文の `Ctrl-A` は、貼り付けの中では捨てられる。キーとして効けば、`o` の前へ動く。
+    _ = try feed(&e, "\x18\x1b[200~o\x01k\x1b[201~");
     try expectMarked("ok|", &e);
+    // 貼り付けは1つの記録なので、1回の取り消しで全部消える。
+    _ = try feed(&e, "\x1f");
+    try expectMarked("|", &e);
 }
 
 test "kills join lines at a line end, are yanked back, and a yank can be rotated" {
@@ -703,5 +734,167 @@ test "random keys keep the text valid, the cursor on a boundary and the text wit
         try testing.expect(std.mem.indexOfScalar(u8, e.text(), '\r') == null);
         try testing.expect(e.buf.isBoundary(e.buf.cursor));
         try testing.expect(e.text().len <= e.limit);
+        try testing.expect(e.paste_text.items.len <= e.limit);
     }
+}
+
+test "a paste that grows past the limit stops gathering, is refused at its end, and the next paste counts anew" {
+    var e = try fromMarked("|");
+    defer e.deinit();
+    e.limit = 4;
+    _ = try feed(&e, "\x1b[200~abcdefghijklmnop");
+    try testing.expect(e.paste_overflow);
+    try testing.expectEqual(@as(usize, 0), e.paste_text.items.len);
+    _ = try feed(&e, "\x1b[201~");
+    try expectMarked("|", &e);
+    _ = try feed(&e, "\x1b[200~abcd\x1b[201~");
+    try expectMarked("abcd|", &e);
+}
+
+test "ESC Ctrl-N, ESC Ctrl-P and ESC Ctrl-V keep the goal column as the keys themselves do" {
+    var e = try fromMarked("abcdef|\nx\nabcdef");
+    defer e.deinit();
+    _ = try feed(&e, "\x1b\x0e\x1b\x0e");
+    try expectMarked("abcdef\nx\nabcdef|", &e);
+    _ = try feed(&e, "\x1b\x10\x1b\x10");
+    try expectMarked("abcdef|\nx\nabcdef", &e);
+    // 欄を描く前は、1画面は1行である。
+    _ = try feed(&e, "\x1b\x16\x1b\x16");
+    try expectMarked("abcdef\nx\nabcdef|", &e);
+}
+
+test "setText ends a paste in the middle, and forgets the prefix, the goal column and the scroll" {
+    var e = try fromMarked("|");
+    defer e.deinit();
+    _ = try feed(&e, "\x1b[200~xyz");
+    try e.setText("file");
+    _ = try feed(&e, "\x1b[201~");
+    try expectMarked("|file", &e);
+    _ = try feed(&e, "\x18");
+    try e.setText("ab");
+    _ = try feed(&e, "o");
+    try expectMarked("o|ab", &e);
+    try e.setText("abcdef\nx\nabcdef");
+    try e.buf.setCursor(6);
+    _ = try feed(&e, "\x0e");
+    try e.setText("abcdef\nx\nabcdef");
+    _ = try feed(&e, "\x0e"); // 目標の桁は、行頭の 0 から数え直す
+    try expectMarked("abcdef\n|x\nabcdef", &e);
+    e.scroll = .{ .top = 5, .left = 3 };
+    try e.setText("a");
+    try testing.expectEqual(view.Scroll{}, e.scroll);
+}
+
+test "a run of up, down and page moves keeps the goal column across short and empty lines" {
+    var e = try fromMarked("abcdef|\nx\n\nabcdef\nxy");
+    defer e.deinit();
+    _ = try feed(&e, "\x0e\x0e");
+    try expectMarked("abcdef\nx\n|\nabcdef\nxy", &e);
+    _ = try feed(&e, "\x0e");
+    try expectMarked("abcdef\nx\n\nabcdef|\nxy", &e);
+    _ = try feed(&e, "\x10\x10");
+    try expectMarked("abcdef\nx|\n\nabcdef\nxy", &e);
+    _ = try feed(&e, "\x10");
+    try expectMarked("abcdef|\nx\n\nabcdef\nxy", &e);
+    // 3 行の欄では、1画面は2行である。
+    _ = try drawAndDiscard(&e, 3, 20);
+    _ = try feed(&e, "\x16");
+    try expectMarked("abcdef\nx\n|\nabcdef\nxy", &e);
+    _ = try feed(&e, "\x16");
+    try expectMarked("abcdef\nx\n\nabcdef\nxy|", &e);
+    _ = try feed(&e, "\x1bv\x1bv");
+    try expectMarked("abcdef|\nx\n\nabcdef\nxy", &e);
+}
+
+test "a key after Ctrl-X ends the run of kills and the goal column" {
+    var e = try fromMarked("ab|cd\nef");
+    defer e.deinit();
+    _ = try feed(&e, "\x0b\x18x\x0b");
+    try testing.expectEqual(@as(usize, 2), e.kill.len());
+    var g = try fromMarked("abcdef|\nx\nabcdef");
+    defer g.deinit();
+    _ = try feed(&g, "\x0e\x18x\x0e");
+    try expectMarked("abcdef\nx\na|bcdef", &g);
+}
+
+test "deleting, transposing, undoing and pasting end the run of kills" {
+    const cases = [_]struct { start: []const u8, keys: []const u8 }{
+        .{ .start = "a|bc\nd", .keys = "\x0b\x04\x0b" },
+        .{ .start = "ab|cd\nxyz", .keys = "\x0b\x14\x0b" },
+        .{ .start = "ab|cd\nef", .keys = "\x0b\x1f\x0b" },
+        .{ .start = "ab|cd\nef", .keys = "\x0b\x1b[200~X\x1b[201~\x0b" },
+    };
+    for (cases) |c| {
+        var e = try fromMarked(c.start);
+        defer e.deinit();
+        _ = try feed(&e, c.keys);
+        try testing.expectEqual(@as(usize, 2), e.kill.len());
+    }
+}
+
+test "a move between two runs of typing makes two undo records, and Tab is part of a run" {
+    var e = try fromMarked("|");
+    defer e.deinit();
+    _ = try feed(&e, "a\tb");
+    try testing.expectEqual(@as(usize, 1), e.undo.len());
+    _ = try feed(&e, "\x02\x06c");
+    try testing.expectEqual(@as(usize, 2), e.undo.len());
+    _ = try feed(&e, "\x1f");
+    try expectMarked("a\tb|", &e);
+}
+
+test "Home, End, Ctrl-E, the arrows, Ctrl-F and the word keys move as in the line editor" {
+    var e = try fromMarked("foo bar|\nbaz");
+    defer e.deinit();
+    _ = try feed(&e, "\x1b[H");
+    try expectMarked("|foo bar\nbaz", &e);
+    _ = try feed(&e, "\x1b[F");
+    try expectMarked("foo bar|\nbaz", &e);
+    _ = try feed(&e, "\x01\x05"); // 最後の行でない行の行末
+    try expectMarked("foo bar|\nbaz", &e);
+    _ = try feed(&e, "\x1bb");
+    try expectMarked("foo |bar\nbaz", &e);
+    _ = try feed(&e, "\x1bb");
+    try expectMarked("|foo bar\nbaz", &e);
+    _ = try feed(&e, "\x1bf");
+    try expectMarked("foo| bar\nbaz", &e);
+    _ = try feed(&e, "\x1b[C\x06");
+    try expectMarked("foo b|ar\nbaz", &e);
+    _ = try feed(&e, "\x1b[D\x1b[D");
+    try expectMarked("foo| bar\nbaz", &e);
+    _ = try feed(&e, "\x1bd");
+    try expectMarked("foo|\nbaz", &e);
+    var t = try fromMarked("ab|c");
+    defer t.deinit();
+    _ = try feed(&t, "\x14");
+    try expectMarked("acb|", &t);
+}
+
+test "a one-line move inside the pane does not scroll it" {
+    var e = try fromMarked("|" ++ ten_lines);
+    defer e.deinit();
+    _ = try drawAndDiscard(&e, 4, 20);
+    _ = try feed(&e, "\x0e");
+    try testing.expectEqual(@as(usize, 0), e.scroll.top);
+}
+
+test "Alt-Y counts the change in size, and Ctrl-Y after it yanks the item it turned to" {
+    var e = try fromMarked("|");
+    defer e.deinit();
+    e.limit = 7;
+    _ = try feed(&e, "abcd\x15ab\x15xyz\x19");
+    try expectMarked("xyzab|", &e);
+    // `abcd` に回すと 7 バイトで、上限に入る(項目の大きさの 4 だけを足すと 9 になり、断ってしまう)。
+    _ = try feed(&e, "\x1by");
+    try expectMarked("xyzabcd|", &e);
+    e.limit = max_bytes;
+    _ = try feed(&e, "\x19");
+    try expectMarked("xyzabcdabcd|", &e);
+}
+
+test "ESC Ctrl-_ undoes" {
+    var e = try fromMarked("|");
+    defer e.deinit();
+    _ = try feed(&e, "ab\x1b\x1f");
+    try expectMarked("|", &e);
 }
