@@ -346,7 +346,7 @@ pub fn takeResumed() bool {
 /// Puts the terminal back, stops the process as `SIGTSTP` would, and on going on again enters the alternate
 /// screen, raw mode and bracketed paste again.
 ///
-/// Why: 評価の間の端末は、元の設定(`ISIG` が有効)なので、`Ctrl-Z` は `SIGTSTP` になる。既定の動作で
+/// Why(ADR-0062 の決定1と2): 評価の間の端末は、元の設定(`ISIG` が有効)なので、`Ctrl-Z` は `SIGTSTP` になる。既定の動作で
 /// 止まると、代替画面とスクロール領域のまま、シェルに戻る。止まるのは、このハンドラの中である。既定の
 /// 動作に戻し、ハンドラの間は塞がれている `SIGTSTP` を通して、自分に送り直す。再開(`SIGCONT`)で、
 /// ここから続き、端末に入り直して、ハンドラを入れ直す。再開の処理をこのハンドラの続きに置くので、
