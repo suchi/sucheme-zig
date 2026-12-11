@@ -3,6 +3,8 @@
 - ステータス: 採用
 - 日付: 2026-12-03
 
+> 2026-12-11 追記: 決定2の扱う信号(`SIGTSTP` を加えた)と、決定3の Windows の `restoreActive` の戻す順序(生モードを先に戻してから代替画面を出る)は、[ADR-0062](0062-terminal-stop-and-windows-restore-order.md) が置き換えた。決定3が未確認として書いた、読み取りの間の panic とコンソールの終了イベントで出力のモードが元に戻らない可能性は、ADR-0062 の順序で直した。ほかの決定は、この ADR のままである。
+
 スライス 10b([計画書 0032](../plans/0032-phase10-tui-and-presentation-layers.md) の「10b の設計の決定」の2、4、5)の記録である。計画書の合意で方針は決まっている。ただし、次の2点は、計画書の決定の外である。決定3の、評価の間の 2 回目の `Ctrl-C` で `restoreActive` を呼ぶ経路は、スライス 10b のレビューで足した。Windows で VT の処理を先に有効にして入る作りは、計画書の決定の節に無く、スライス 10b の最初の実装で入れた。この ADR は、[ADR-0049](0049-line-editor-in-zig-minimal-core-first.md) の行編集と [ADR-0058](0058-windowed-render-and-bracketed-paste.md) の端末の復元の経路に、全画面の表示(TUI。[ADR-0059](0059-presentation-layers-over-a-session-entry.md) の決定4)が足した選択を記録する。端末の部品(`src/line_editor/term_posix.zig`、`term_windows.zig`)と、行編集の読み取りの境界(`src/line_editor/line_reader.zig`)の構造に及ぶものに限る。画面の分割や履歴の持ち方は、この ADR の対象外である。
 
 ## 背景

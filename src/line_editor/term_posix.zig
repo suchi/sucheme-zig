@@ -24,6 +24,8 @@
 //! - 正常: 呼び出し側が `defer raw.leave()` を置く。`leave` は何度呼んでも安全である。
 //! - 信号: `SIGINT` `SIGTERM` `SIGHUP` `SIGQUIT` のハンドラが、端末を戻し、既定の動作に戻して
 //!   自分に同じ信号を送り直す(終了の状態は、信号で死んだものになる)。
+//! - 一時停止: `SIGTSTP` のハンドラが、止まる前に同じ復元を行い、再開で入り直す(`onStopSignal`。
+//!   スライス 11f)。再開したことは `takeResumed` で読める。
 //! - panic: `restoreActive` が信号のハンドラと同じ復元を行う。`src/main.zig` の panic
 //!   ハンドラから呼ぶ(組み込みは 7j)。
 //! - 異常終了(`SIGKILL` など): 捕まえられないので戻せない。端末を使う側のシェルで `stty sane`
@@ -330,6 +332,79 @@ pub fn waitReadable(fd: posix.fd_t, timeout_ms: i32) bool {
     return n > 0;
 }
 
+/// 止まって再開したことの印。`onStopSignal` が再開のあとに立て、`takeResumed` が降ろす。
+var resumed: std.atomic.Value(bool) = .init(false);
+
+/// Reports whether the process stopped and went on again since the last call, and takes the report down.
+///
+/// 止まっている間に、端末は元の画面に戻り、シェルが書くので、再開したら画面の全体を描き直す必要がある。
+/// 読み取りの待ち(`OsTerminal.readByteFn`)が、これを見て `error.Resized` で戻る。
+pub fn takeResumed() bool {
+    return resumed.swap(false, .acq_rel);
+}
+
+/// Puts the terminal back, stops the process as `SIGTSTP` would, and on going on again enters the alternate
+/// screen, raw mode and bracketed paste again.
+///
+/// Why(ADR-0062 の決定1と2): 評価の間の端末は、元の設定(`ISIG` が有効)なので、`Ctrl-Z` は `SIGTSTP` になる。既定の動作で
+/// 止まると、代替画面とスクロール領域のまま、シェルに戻る。止まるのは、このハンドラの中である。既定の
+/// 動作に戻し、ハンドラの間は塞がれている `SIGTSTP` を通して、自分に送り直す。再開(`SIGCONT`)で、
+/// ここから続き、端末に入り直して、ハンドラを入れ直す。再開の処理をこのハンドラの続きに置くので、
+/// `SIGCONT` には別のハンドラを入れない(`SIGSTOP` で止まったときは、端末を戻していないので、入り直す
+/// 必要もない)。孤立したプロセスグループでは、送り直しても止まらないので、そのまま入り直す。
+fn onStopSignal(sig: posix.SIG) callconv(.c) void {
+    const raw_fd = active_fd.load(.acquire);
+    const alt_out = alt_fd.load(.acquire);
+    const paste_out = paste_fd.load(.acquire);
+    // 止まる直前の端末の設定。再開で、これを書き戻す。
+    // Why: 生モードの印(`active_fd`)が立っていても、端末が生モードとは限らない。`RawMode.leave` は、
+    // 端末を元の設定に戻してから印を降ろすので、その間に止まると、`makeRaw` の値で入り直すと、評価の間も
+    // 生モードのまま残る。止まる直前の値なら、どの時点で止まっても、その時点の設定に戻る。
+    const term_fd = if (raw_fd >= 0) raw_fd else alt_out;
+    const before_stop: ?Termios = if (term_fd >= 0) (posix.tcgetattr(term_fd) catch null) else null;
+    restoreActive();
+    const dfl: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.DFL },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(sig, &dfl, null);
+    var set = posix.sigemptyset();
+    posix.sigaddset(&set, sig);
+    var old_set: posix.sigset_t = undefined;
+    posix.sigprocmask(posix.SIG.UNBLOCK, &set, &old_set);
+    posix.raise(sig) catch {};
+    // ここで止まり、再開でここから続く。
+    posix.sigprocmask(posix.SIG.SETMASK, &old_set, null);
+    const again = stopAction();
+    posix.sigaction(sig, &again, null);
+    // 端末の設定を、列を書くより先に書き戻す。
+    // Why: 背景(`bg`)で再開したときは、端末の設定の変更が `SIGTTOU` を起こし、前景に戻るまで、ここで
+    // 止まる。列を先に書くと、`TOSTOP` が無効(Linux の既定)の端末では、背景のまま代替画面に切り替わる。
+    // 代替画面だけのとき(評価の間)も、同じ設定を書き戻して、同じ止まり方にする。
+    if (before_stop) |t| posix.tcsetattr(term_fd, .DRAIN, t) catch {};
+    if (alt_out >= 0) {
+        alt_fd.store(alt_out, .release);
+        writeRaw(alt_out, alt_screen_on);
+    }
+    if (paste_out >= 0) {
+        paste_fd.store(paste_out, .release);
+        writeRaw(paste_out, bracketed_paste_on);
+    }
+    resumed.store(true, .release);
+}
+
+fn stopAction() posix.Sigaction {
+    return .{
+        .handler = .{ .handler = onStopSignal },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+}
+
+var previous_stop_action: posix.Sigaction = undefined;
+var stop_installed: bool = false;
+
 /// ハンドラを使っている持ち主の数(`RawMode` と `AltScreen`)。0 から 1 になるときに入れ、0 に戻るときに外す。
 var handler_users: u32 = 0;
 
@@ -367,6 +442,15 @@ fn installHandlers() void {
         posix.sigaction(sig, &act, null);
         installed[i] = true;
     }
+    // 一時停止(`SIGTSTP`)も、同じ規則で入れる。無視されていたら、そのままにする。
+    posix.sigaction(.TSTP, null, &previous_stop_action);
+    if (previous_stop_action.handler.handler == posix.SIG.IGN) {
+        stop_installed = false;
+    } else {
+        const stop = stopAction();
+        posix.sigaction(.TSTP, &stop, null);
+        stop_installed = true;
+    }
 }
 
 fn removeHandlers() void {
@@ -374,6 +458,10 @@ fn removeHandlers() void {
         if (!installed[i]) continue;
         posix.sigaction(sig, &previous_actions[i], null);
         installed[i] = false;
+    }
+    if (stop_installed) {
+        posix.sigaction(.TSTP, &previous_stop_action, null);
+        stop_installed = false;
     }
 }
 
@@ -706,6 +794,147 @@ test "a fatal signal during the alternate screen, with raw mode left, leaves the
         const both = alt_screen_on ++ alt_screen_off;
         try testing.expectEqualStrings(both, try pty.readWritten(&buf, both.len));
     }
+}
+
+test "a stop signal leaves the alternate screen and raw mode before the process stops, and a continue enters them again (11f)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    // 評価の間(代替画面だけ)と、読み取りの間(代替画面と生モード)の2通り。
+    for ([_]bool{ false, true }) |reading| {
+        const pty = try Pty.open();
+        defer pty.close();
+        const before = try posix.tcgetattr(pty.slave);
+        const rc = linux.fork();
+        if (posix.errno(rc) != .SUCCESS) return error.SkipZigTest;
+        if (rc == 0) {
+            // 子: 自分のプロセスグループに移る。Why: 親のいない(孤立した)プロセスグループの `SIGTSTP` は、
+            // カーネルが止めずに捨てる(POSIX の job control の規則)。テストを走らせるプロセスのグループが
+            // 孤立しているかは、起動のしかたで変わるので、親(別のグループ、同じセッション)を持つグループにする。
+            _ = linux.setpgid(0, 0);
+            const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+            posix.sigaction(.TSTP, &dfl, null);
+            posix.sigaction(.CONT, &dfl, null);
+            _ = AltScreen.enter(pty.slave) catch linux.exit_group(98);
+            if (reading) {
+                const raw = RawMode.enter(pty.slave) catch linux.exit_group(97);
+                raw.enableBracketedPaste(pty.slave);
+            }
+            _ = linux.kill(linux.getpid(), .TSTP);
+            // 再開したあと。読み取りの間なら、生モードに戻っている。
+            if (reading) {
+                const t = posix.tcgetattr(pty.slave) catch linux.exit_group(96);
+                if (t.lflag.ICANON) linux.exit_group(95);
+            }
+            // 再開の印が立ち、1回で降りる(読み取りが、画面を描き直すために見る)。
+            if (!takeResumed()) linux.exit_group(94);
+            if (takeResumed()) linux.exit_group(93);
+            // 次の `Ctrl-Z` にも備えて、ハンドラが入り直している。
+            var now: posix.Sigaction = undefined;
+            posix.sigaction(.TSTP, null, &now);
+            if (now.handler.handler != onStopSignal) linux.exit_group(92);
+            // 再開のあとも、戻す経路(panic のフックや信号)が、入り直した代替画面と括弧つき貼り付けを知っている。
+            restoreActive();
+            linux.exit_group(0);
+        }
+        var reaped = false;
+        defer if (!reaped) {
+            // 子が止まったまま残らないようにする(試験が落ちた場合)。
+            _ = linux.kill(@intCast(rc), .KILL);
+            var s: i32 = 0;
+            _ = linux.waitpid(@intCast(rc), &s, 0);
+        };
+        var status: i32 = 0;
+        try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, linux.W.UNTRACED));
+        var st: u32 = @bitCast(status);
+        try testing.expect(linux.W.IFSTOPPED(st));
+        try testing.expectEqual(posix.SIG.TSTP, linux.W.STOPSIG(st));
+        var buf: [64]u8 = undefined;
+        // 止まる前に、括弧つき貼り付けを無効にし、代替画面を出る。
+        const until_stop = if (reading)
+            alt_screen_on ++ bracketed_paste_on ++ bracketed_paste_off ++ alt_screen_off
+        else
+            alt_screen_on ++ alt_screen_off;
+        try testing.expectEqualStrings(until_stop, try pty.readWritten(&buf, until_stop.len));
+        // 止まっている間、端末は元の設定である。
+        const stopped = try posix.tcgetattr(pty.slave);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&before), std.mem.asBytes(&stopped));
+        _ = linux.kill(@intCast(rc), .CONT);
+        try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, 0));
+        reaped = true;
+        st = @bitCast(status);
+        try testing.expect(linux.W.IFEXITED(st));
+        try testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(st));
+        const after_resume = if (reading)
+            alt_screen_on ++ bracketed_paste_on ++ bracketed_paste_off ++ alt_screen_off
+        else
+            alt_screen_on ++ alt_screen_off;
+        try testing.expectEqualStrings(after_resume, try pty.readWritten(&buf, after_resume.len));
+    }
+}
+
+test "a stop signal between the two steps of RawMode.leave goes on with the terminal as it was just before the stop (11f)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const pty = try Pty.open();
+    defer pty.close();
+    const rc = linux.fork();
+    if (posix.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    if (rc == 0) {
+        _ = linux.setpgid(0, 0);
+        const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+        posix.sigaction(.TSTP, &dfl, null);
+        const raw = RawMode.enter(pty.slave) catch linux.exit_group(98);
+        // `leave` の手順をなぞる: 端末を元の設定に戻したところで(`active_fd` はまだ立っている)止まる。
+        // 元の設定は `ISIG` が有効なので、この隙間の `Ctrl-Z` は信号になる。
+        posix.tcsetattr(pty.slave, .DRAIN, raw.saved) catch linux.exit_group(97);
+        _ = linux.kill(linux.getpid(), .TSTP);
+        // 再開のあと、端末は止まる直前の設定(元の設定)のままで、生モードに入り直していない。
+        const t = posix.tcgetattr(pty.slave) catch linux.exit_group(96);
+        if (!t.lflag.ICANON or !t.lflag.ECHO or !t.lflag.ISIG) linux.exit_group(95);
+        linux.exit_group(0);
+    }
+    var reaped = false;
+    defer if (!reaped) {
+        _ = linux.kill(@intCast(rc), .KILL);
+        var s: i32 = 0;
+        _ = linux.waitpid(@intCast(rc), &s, 0);
+    };
+    var status: i32 = 0;
+    try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, linux.W.UNTRACED));
+    var st: u32 = @bitCast(status);
+    try testing.expect(linux.W.IFSTOPPED(st));
+    _ = linux.kill(@intCast(rc), .CONT);
+    try testing.expectEqual(rc, linux.waitpid(@intCast(rc), &status, 0));
+    reaped = true;
+    st = @bitCast(status);
+    try testing.expect(linux.W.IFEXITED(st));
+    try testing.expectEqual(@as(u32, 0), linux.W.EXITSTATUS(st));
+}
+
+test "the stop signal handler is in while the alternate screen is held, and a stop signal ignored at the start stays ignored (11f)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const pty = try Pty.open();
+    defer pty.close();
+    const dfl: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+    const ign: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
+    posix.sigaction(.TSTP, &dfl, null);
+    defer posix.sigaction(.TSTP, &dfl, null);
+    var alt = try AltScreen.enter(pty.slave);
+    var during: posix.Sigaction = undefined;
+    posix.sigaction(.TSTP, null, &during);
+    try testing.expect(during.handler.handler == onStopSignal);
+    alt.leave();
+    var after: posix.Sigaction = undefined;
+    posix.sigaction(.TSTP, null, &after);
+    try testing.expect(after.handler.handler == posix.SIG.DFL);
+    // 起動時に無視されていたら(シェルが job control を使わないときなど)、入れない。
+    posix.sigaction(.TSTP, &ign, null);
+    var alt2 = try AltScreen.enter(pty.slave);
+    posix.sigaction(.TSTP, null, &during);
+    try testing.expect(during.handler.handler == posix.SIG.IGN);
+    alt2.leave();
+    posix.sigaction(.TSTP, null, &after);
+    try testing.expect(after.handler.handler == posix.SIG.IGN);
 }
 
 test "waitReadable times out with no input, and returns at once when there is input (10b)" {
