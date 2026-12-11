@@ -36,6 +36,19 @@ comptime {
 /// A place in the input: a line and a column, both counted from 1, the column in characters.
 pub const Location = positions.Location;
 
+/// A place in a file: the name of the file (empty for an input that has no name), and the line and the column.
+pub const Place = sucheme.Interpreter.Place;
+
+/// Where the text `evalFrom` evaluates comes from: the name of its file, and the place of its first character there.
+///
+/// エディタが、ファイルの全体か一部(カーソルのある式)を評価するときに渡す(ADR-0061)。名前が空なら、
+/// `eval` と同じく、名前のない入力である。名前の文字列は、評価の間、呼び出し側が持つ。始まりの行と桁は、
+/// どちらも 1 から数える(0 は渡さない)。
+pub const Origin = struct {
+    name: []const u8 = "",
+    start: Location = .{},
+};
+
 /// What `Session.init` takes besides the allocator.
 pub const Options = struct {
     /// Where the files of libraries are opened from, or null for none.
@@ -193,6 +206,32 @@ pub fn eval(self: *Session, source: []const u8, out: *std.Io.Writer) error{Write
     };
 }
 
+/// Evaluates every datum in `source` as `eval` does, counting the places of `source` from where `origin` says it
+/// starts in its file.
+///
+/// 誤りの位置は、ファイルの中の行と桁になり、`diagnosticPlace` が、ファイルの名前つきで返す。名前があれば、
+/// 説明の前置きにも名前が付く(`sucheme <file>` の診断と同じ形)。名前と始まりの位置は、この評価だけに効く
+/// (ADR-0061)。
+pub fn evalFrom(self: *Session, source: []const u8, origin: Origin, out: *std.Io.Writer) error{WriteFailed}!Outcome {
+    // 行と桁は 1 から数える。0 は「位置なし」の印(`Spot`)と重なり、誤りの種類で結果が食い違う。
+    std.debug.assert(origin.start.line >= 1 and origin.start.column >= 1);
+    const name = self.interp.file_name;
+    const start = self.interp.input_start;
+    const fold_case = self.interp.fold_case;
+    // 空の名前は、名前のない入力である(位置の表に空の名前で記録される。`file_name` の null と同じ扱い)。
+    self.interp.file_name = origin.name;
+    self.interp.input_start = origin.start;
+    // `#!fold-case` は、同じポートの後続にだけ効く(R7RS 2.1)。この文字列は、それだけで1つのポートなので、
+    // 畳まずに読み始め(`sucheme <file>` と同じ)、読み終えた状態を REPL の入力に持ち出さない。
+    self.interp.fold_case = false;
+    defer {
+        self.interp.file_name = name;
+        self.interp.input_start = start;
+        self.interp.fold_case = fold_case;
+    }
+    return self.eval(source, out);
+}
+
 /// The description of the error the last evaluation ended with, valid until the next evaluation.
 pub fn diagnostic(self: *const Session) []const u8 {
     return self.interp.diagnostic();
@@ -202,9 +241,19 @@ pub fn diagnostic(self: *const Session) []const u8 {
 /// variable, a syntax error of the reader) or is in a file that has a name.
 ///
 /// 行と桁は 1 から数え、桁は文字(コードポイント)で数える。入力は、`eval` に渡した文字列である(`evalPending`
-/// では `pendingText` だった文字列)。`diagnostic` の前置きと同じ位置を、文字列に頼らず値で返す。
+/// では `pendingText` だった文字列)。`diagnostic` の前置きと同じ位置を、文字列に頼らず値で返す。名前を空にした
+/// `evalFrom` では、渡した始まりの位置から数える。
 pub fn diagnosticAt(self: *const Session) ?positions.Location {
     return self.interp.diagnosticInputAt();
+}
+
+/// Where the error the last evaluation ended with was raised, with the name of its file, or null when that is not
+/// known (an unbound variable, a syntax error of the reader) or is in an earlier input that has no name.
+///
+/// 名前のあるファイル(`evalFrom` の名前、ライブラリのファイル)の位置も返す。名前のない入力の位置は、
+/// `diagnosticAt` と同じものを、名前を空にして返す。名前の文字列は、次の評価まで有効である(ADR-0061)。
+pub fn diagnosticPlace(self: *const Session) ?Place {
+    return self.interp.diagnosticPlace();
 }
 
 /// The description of the error the last evaluation ended with, without the place `diagnosticAt` returns.
@@ -513,6 +562,114 @@ test "an error whose place is in a named file keeps the place in its message and
     try std.testing.expectEqualStrings("prog.scm:1:1: wrong type of argument to car 1", session.diagnostic());
     try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
     try std.testing.expectEqualStrings(session.diagnostic(), session.diagnosticMessage());
+}
+
+/// Checks that the last evaluation of `session` ended with an error at `line` and `column` of the file `file`.
+fn expectPlace(session: *const Session, file: []const u8, line: u32, column: u32) !void {
+    const place = session.diagnosticPlace() orelse return error.TestExpectedPlace;
+    try std.testing.expectEqualStrings(file, place.file);
+    try std.testing.expectEqual(positions.Location{ .line = line, .column = column }, place.location);
+}
+
+test "evalFrom counts the places from where the text starts in its file, and diagnosticPlace gives the file and the place" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    // 文字列はファイルの 10 行目から始まる。2 行目の誤りは、ファイルの 11 行目である。
+    try std.testing.expectEqual(.failed, try session.evalFrom("(define x 1)\n  (car x)", .{ .name = "a.scm", .start = .{ .line = 10, .column = 1 } }, &out.writer));
+    try expectPlace(&session, "a.scm", 11, 3);
+    try std.testing.expectEqualStrings("a.scm:11:3: wrong type of argument to car 1", session.diagnostic());
+    // 名前のあるファイルの位置なので、入力の中の位置(`diagnosticAt`)は返さない。これまでと同じである。
+    try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
+    // 始まりの桁は、文字列の 1 行目にだけ効く。
+    try std.testing.expectEqual(.failed, try session.evalFrom("(car 2)", .{ .name = "a.scm", .start = .{ .line = 3, .column = 5 } }, &out.writer));
+    try expectPlace(&session, "a.scm", 3, 5);
+    try std.testing.expectEqual(.failed, try session.evalFrom("1\n(car 2)", .{ .name = "a.scm", .start = .{ .line = 3, .column = 5 } }, &out.writer));
+    try expectPlace(&session, "a.scm", 4, 1);
+    // 展開の誤りも、同じ数え方である。
+    try std.testing.expectEqual(.failed, try session.evalFrom("\n (if)", .{ .name = "a.scm", .start = .{ .line = 20, .column = 1 } }, &out.writer));
+    try expectPlace(&session, "a.scm", 21, 2);
+}
+
+test "a call that evalFrom defined keeps the place in its file, when a later input calls it" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(.finished, try session.evalFrom("(define (f x)\n  (+ 1 (car x)))", .{ .name = "b.scm", .start = .{ .line = 7, .column = 1 } }, &out.writer));
+    try std.testing.expectEqual(.failed, try session.eval("(f 5)", &out.writer));
+    try expectPlace(&session, "b.scm", 8, 8);
+    // REPL の入力から見た位置(`diagnosticAt`)と、文面は、これまでと同じである。
+    try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
+    try std.testing.expectEqualStrings("b.scm:8:8: wrong type of argument to car 5", session.diagnostic());
+}
+
+test "diagnosticPlace gives the place in the input of this evaluation, none for an earlier input, and none without a place" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    // 名前のない入力の位置は、名前が空の場所として返る。`diagnosticAt` と同じ位置である。
+    try std.testing.expectEqual(.failed, try session.eval("1\n (car 2)", &out.writer));
+    try expectPlace(&session, "", 2, 2);
+    // 前の入力が定義した呼び出しの位置は、どの入力のものか区別できないので返さない(`diagnosticAt` と同じ)。
+    try std.testing.expectEqual(.finished, try session.eval("(define (f x) (car x))", &out.writer));
+    try std.testing.expectEqual(.failed, try session.eval("(f 5)", &out.writer));
+    try std.testing.expect(session.diagnosticPlace() == null);
+    // 位置の無い誤り(未束縛の変数、リーダの誤り)は、返さない。
+    try std.testing.expectEqual(.failed, try session.evalFrom("(foo)", .{ .name = "c.scm" }, &out.writer));
+    try std.testing.expect(session.diagnosticPlace() == null);
+    try std.testing.expectEqual(.failed, try session.evalFrom("\n)", .{ .name = "c.scm" }, &out.writer));
+    try std.testing.expect(session.diagnosticPlace() == null);
+    // 成功した評価のあとには、残らない。
+    try std.testing.expectEqual(.failed, try session.evalFrom("(car 1)", .{ .name = "c.scm" }, &out.writer));
+    try std.testing.expect(session.diagnosticPlace() != null);
+    try std.testing.expectEqual(.finished, try session.evalFrom("1", .{ .name = "c.scm" }, &out.writer));
+    try std.testing.expect(session.diagnosticPlace() == null);
+}
+
+test "a fold-case directive in the text of evalFrom does not reach the inputs after it, nor come from those before it" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    // 指令は、同じポートの後続にだけ効く(R7RS 2.1)。evalFrom の文字列は、それだけで1つのポートである。
+    try std.testing.expectEqual(.finished, try session.evalFrom("#!fold-case\n(DEFINE X 1) X", .{ .name = "t.scm" }, &out.writer));
+    try std.testing.expectEqualStrings("1\n", out.written());
+    try std.testing.expectEqual(.failed, try session.eval("(Car '(1))", &out.writer));
+    try std.testing.expectEqualStrings("unbound variable: Car", session.diagnostic());
+    // REPL の入力で立てた指令は、evalFrom の文字列には効かない(ファイルの評価は、畳まずに始まる)。
+    try std.testing.expectEqual(.finished, try session.eval("#!fold-case", &out.writer));
+    try std.testing.expectEqual(.failed, try session.evalFrom("(Car '(1))", .{ .name = "t.scm" }, &out.writer));
+    // 未束縛の変数の参照は位置を持たないので、名前のある評価でも前置きは付かない。
+    try std.testing.expectEqualStrings("unbound variable: Car", session.diagnostic());
+    // REPL の入力の状態は、evalFrom のあとも残る。
+    out.clearRetainingCapacity();
+    try std.testing.expectEqual(.finished, try session.eval("(Car '(1))", &out.writer));
+    try std.testing.expectEqualStrings("1\n", out.written());
+}
+
+test "eval after evalFrom reads a nameless input from its first line again" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(.failed, try session.evalFrom("(car 1)", .{ .name = "d.scm", .start = .{ .line = 30, .column = 4 } }, &out.writer));
+    // 名前と始まりの位置は、その評価だけのものである。
+    try std.testing.expectEqual(.failed, try session.eval("(car 1)", &out.writer));
+    try std.testing.expectEqualStrings("1:1: wrong type of argument to car 1", session.diagnostic());
+    try std.testing.expectEqual(positions.Location{ .line = 1, .column = 1 }, session.diagnosticAt().?);
+    // 名前を空にした evalFrom は、始まりの位置だけを持つ、名前のない入力である。
+    try std.testing.expectEqual(.failed, try session.evalFrom("(car 1)", .{ .start = .{ .line = 5, .column = 2 } }, &out.writer));
+    try std.testing.expectEqualStrings("5:2: wrong type of argument to car 1", session.diagnostic());
+    try std.testing.expectEqual(positions.Location{ .line = 5, .column = 2 }, session.diagnosticAt().?);
+    try expectPlace(&session, "", 5, 2);
 }
 
 test "the arena of an evaluation is reset for the next one, so its size does not grow with the number of evaluations" {
