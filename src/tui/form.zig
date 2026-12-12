@@ -132,6 +132,16 @@ pub const Forms = struct {
                             self.pos += 3;
                             continue;
                         } else self.skipAtom(),
+                        '0'...'9' => {
+                            // データのラベル(`#0=`)は、`'` と同じく、続く式の前置きである。参照(`#0#`)は原子。
+                            var i = self.pos + 1;
+                            while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+                            if (i < t.len and t[i] == '=') {
+                                self.pos = i + 1;
+                                continue;
+                            }
+                            self.skipAtom();
+                        },
                         else => self.skipAtom(),
                     }
                 },
@@ -255,6 +265,14 @@ test "a datum comment drops the form after it, at the top level and inside a lis
     try expectForms("#;(a) (b)", "(b)");
     try expectForms("#; #;(a) (b) (c)", "(c)");
     try expectForms("(x #;(y) z) (w)", "(x #;(y) z)|(w)");
+}
+
+test "a datum label is a prefix of the datum it labels" {
+    try expectForms("#0=(a . #0#) x", "#0=(a . #0#)|x");
+    try expectForms("'#12=(1 2 . #12#) (y)", "'#12=(1 2 . #12#)|(y)");
+    // 参照(`#0#`)と、`=` の無い数字は、前置きではない。
+    try expectForms("#0# x", "#0#|x");
+    try expectForms("#1 (z)", "#1|(z)");
 }
 
 test "an unclosed form runs to the end of the text, and a stray close is not a form" {
