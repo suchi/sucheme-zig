@@ -1783,9 +1783,40 @@ test "Ctrl-X Ctrl-B in the input pane asks for the file, and the line being type
     var more: lr.Script = .{ .bytes = " 1)\r", .height = 24, .cols = 80 };
     pane.inner = scripted(&more);
     try term.begin();
-    defer term.finish();
     const second = try editor.read(term, &out.writer, prompt);
+    term.finish();
     try testing.expectEqualStrings("(f 1)", second.line);
+    // 戻すのは1回だけである。その次の読み始めは、空の行から始まる。
+    var last: lr.Script = .{ .bytes = "x\r", .height = 24, .cols = 80 };
+    pane.inner = scripted(&last);
+    try term.begin();
+    defer term.finish();
+    const third = try editor.read(term, &out.writer, prompt);
+    try testing.expectEqualStrings("x", third.line);
+}
+
+test "Ctrl-X Ctrl-E in the input pane asks for the form" {
+    var tf: TestFile = undefined;
+    try tf.init("(+ 1 2)\n");
+    defer tf.deinit();
+    tf.pane.focused = false;
+    var script: lr.Script = .{ .bytes = "\x18\x05", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var request: ?EvalRequest = null;
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane, .request = &request };
+    defer pane.deinit();
+    pane.editor = &editor;
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    const first = try editor.read(term, &out.writer, prompt);
+    try testing.expect(first == .end);
+    try testing.expectEqual(@as(?EvalRequest, .form), request);
 }
 
 test "Ctrl-X ` moves the cursor of the editor pane to the error and gives it the keys, or says there is none" {
