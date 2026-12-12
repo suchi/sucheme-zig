@@ -17,7 +17,8 @@
 //! - 切り取りと貼り付け: `Ctrl-K` `Ctrl-U` `Ctrl-W` `Alt-D` `Alt-Backspace`、`Ctrl-Y` `Alt-Y`。
 //! - 取り消し: `Ctrl-_`。
 //! - 欄の移動: `Ctrl-X o`(Emacs の窓の移動に合わせる。計画書 0033 の決定2)。保存: `Ctrl-X Ctrl-S`(11d)。
-//!   `Ctrl-X` は前置きで、続くキーがこの2つでなければ、そのキーごと捨てる。
+//!   評価: `Ctrl-X Ctrl-E`(カーソルの最上位の式)、`Ctrl-X Ctrl-B`(テキストの全体)。誤りの位置へ移る:
+//!   `` Ctrl-X ` ``(11e)。`Ctrl-X` は前置きで、続くキーがこれらでなければ、そのキーごと捨てる。
 //! - 括弧つきの貼り付け: 始まりと終わりの印の間を溜め、1つの記録として入れる(`CR` と `CR LF` は改行にする)。
 //!
 //! 行編集との違い: `Enter` は確定せずに改行を入れ、`Tab` は補完せずにタブを入れ、`Ctrl-D` は空のテキストでも
@@ -58,6 +59,12 @@ pub const Action = enum {
     other_pane,
     /// `Ctrl-X Ctrl-S`: save the text to its file.
     save,
+    /// `Ctrl-X Ctrl-E`: evaluate the top-level form at the cursor.
+    eval_form,
+    /// `Ctrl-X Ctrl-B`: evaluate the whole text.
+    eval_file,
+    /// `` Ctrl-X ` ``: go to the place of the last error.
+    jump_to_error,
 };
 
 pub const SetTextError = error{
@@ -159,6 +166,13 @@ pub const Editor = struct {
         self.endPaste();
     }
 
+    /// Puts the cursor at byte `pos` of the text, or at its end when `pos` is past it. `pos` は文字の境界である。
+    pub fn setCursor(self: *Editor, pos: usize) void {
+        self.buf.cursor = @min(pos, self.buf.text().len);
+        self.goal_col = null;
+        self.kill.breakChain();
+    }
+
     /// Leaves the paste mode and drops what it gathered.
     fn endPaste(self: *Editor) void {
         self.pasting = false;
@@ -190,8 +204,17 @@ pub const Editor = struct {
             self.breakChains();
             self.goal_col = null;
             return switch (key) {
-                .insert => |cp| if (cp == 'o') .other_pane else .none,
-                .ctrl => |c| if (c == 0x13) .save else .none,
+                .insert => |cp| switch (cp) {
+                    'o' => .other_pane,
+                    '`' => .jump_to_error,
+                    else => .none,
+                },
+                .ctrl => |c| switch (c) {
+                    0x13 => .save,
+                    0x05 => .eval_form,
+                    0x02 => .eval_file,
+                    else => .none,
+                },
                 else => .none,
             };
         }
@@ -606,6 +629,33 @@ test "Ctrl-X Ctrl-S asks for a save, and Ctrl-S alone does nothing" {
     try expectMarked("a|b", &e);
     // 前置きは使われたので、続く `Ctrl-S` は保存にならない。
     try testing.expectEqual(Action.none, try feed(&e, "\x13"));
+}
+
+test "Ctrl-X Ctrl-E, Ctrl-X Ctrl-B and Ctrl-X ` ask to evaluate the form, the file, and to go to the error" {
+    var e = try fromMarked("a|b");
+    defer e.deinit();
+    try testing.expectEqual(Action.none, try feed(&e, "\x18"));
+    try testing.expectEqual(Action.eval_form, try feed(&e, "\x05"));
+    try testing.expectEqual(Action.none, try feed(&e, "\x18"));
+    try testing.expectEqual(Action.eval_file, try feed(&e, "\x02"));
+    try testing.expectEqual(Action.none, try feed(&e, "\x18"));
+    try testing.expectEqual(Action.jump_to_error, try feed(&e, "`"));
+    try expectMarked("a|b", &e);
+    // 前置きの無い `Ctrl-E` と `Ctrl-B` は、これまでどおり移動である。
+    _ = try feed(&e, "\x05");
+    try expectMarked("ab|", &e);
+}
+
+test "setCursor puts the cursor at a place in the text and forgets the column the up and down keys keep" {
+    var e = try fromMarked("ab\n|cd");
+    defer e.deinit();
+    _ = try feed(&e, "\x1b[A");
+    e.setCursor(4);
+    try expectMarked("ab\nc|d", &e);
+    try testing.expect(e.goal_col == null);
+    // テキストより後ろは、末尾に寄せる。
+    e.setCursor(100);
+    try expectMarked("ab\ncd|", &e);
 }
 
 test "a paste right after Ctrl-X is still a paste" {

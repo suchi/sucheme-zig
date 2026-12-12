@@ -17,6 +17,10 @@
 //!   (`file_pane.zig`、`screen.split`)。行編集の読み取りの間に、`PaneTerminal` が、焦点のある欄へキーを
 //!   振り分ける。`Ctrl-X o` で欄を移り、`Ctrl-X Ctrl-S` で保存する。保存していない変更があるときに終わろうと
 //!   すると、1回は終わらずに案内を出す(`QuitGuard`)。
+//! - 編集の欄の評価(11e): `Ctrl-X Ctrl-E`(カーソルの最上位の式)と `Ctrl-X Ctrl-B`(全体)は、要求を置いて、
+//!   行の読み取りを入力の終わりとして終える。繰り返し(`readEvalLoop`)が、要求を見て、同じ `Session` で
+//!   ファイルの中の位置から評価する(`Session.evalFrom`)。入力欄の書きかけの行は、次の読み始めに戻す。評価の
+//!   たびに、開いたファイルの中の誤りの位置を覚え、`` Ctrl-X ` `` でそこへ移る。
 //!
 //! この版の制約: 評価の間は、画面が更新されず、端末が元の設定(エコーあり)に戻るので、打鍵のエコーが
 //! 画面に出うる。評価中のプログラムの `read` は標準入力から読む(入力欄は使わない)。
@@ -29,6 +33,7 @@ const names = @import("names.zig");
 const history = @import("history.zig");
 const recorder = @import("recorder.zig");
 const caret = @import("caret.zig");
+const form = @import("form.zig");
 const file_pane = @import("file_pane.zig");
 const editor_view = @import("editor_view.zig");
 const editor_mod = @import("editor.zig");
@@ -90,6 +95,11 @@ pub const PaneTerminal = struct {
     key_len: usize = 0,
     /// 編集の欄のカーソルの、画面の上の位置(最後に描いたとき)。
     editor_cursor: editor_view.Cursor = .{ .row = 1, .col = 1 },
+    /// 評価の要求(11e)を、読み取りの外の繰り返し(`readEvalLoop`)へ渡す置き場所。null なら、評価のキーを
+    /// とらえない。要求を置いたら、行の読み取りを入力の終わりとして終わらせる。
+    request: ?*?EvalRequest = null,
+    /// 評価の要求で読み取りを終わらせたときの、入力欄の書きかけの行。次の読み始めに、貼り付けとして戻す。
+    restore: std.ArrayList(u8) = .empty,
 
     const Selection = struct {
         /// 選択モード(Ctrl-O で入り、出る)。
@@ -100,6 +110,33 @@ pub const PaneTerminal = struct {
     pub fn deinit(self: *PaneTerminal) void {
         self.prefix.deinit(self.gpa);
         self.inject.deinit(self.gpa);
+        self.restore.deinit(self.gpa);
+    }
+
+    /// Asks the loop to evaluate the editor pane, and keeps the line being typed in the input pane to give it back.
+    /// 返す値は、読み取りに返す入力の終わり(null)である。行編集は、それを受けて、読み取りを終える。
+    fn requestEval(self: *PaneTerminal, what: EvalRequest) ?u8 {
+        const slot = self.request orelse return null;
+        slot.* = what;
+        self.restore.clearRetainingCapacity();
+        if (self.editor) |e| self.restore.appendSlice(self.gpa, e.buf.text()) catch self.restore.clearRetainingCapacity();
+        self.key_len = 0;
+        return null;
+    }
+
+    /// Moves the cursor of the editor pane to the place of the last error in its file, and gives it the keys.
+    /// 位置が無ければ、履歴の欄に案内を出す。
+    fn jumpToError(self: *PaneTerminal) void {
+        const f = self.file orelse return;
+        const place = f.error_place orelse {
+            self.scroll = 0;
+            showMessage(self.gpa, self.history, .note, "no error to go to in {s}", .{f.path}) catch {};
+            return;
+        };
+        f.editor.setCursor(file_pane.posOf(f.editor.text(), place));
+        f.focused = true;
+        self.selection.focused = false;
+        self.key_len = 0;
     }
 
     pub fn terminal(self: *PaneTerminal) lr.Terminal {
@@ -249,6 +286,14 @@ pub const PaneTerminal = struct {
                             },
                             .save => {
                                 self.saveFile();
+                                self.repaint();
+                                if (!self.panes().alone) return error.Resized;
+                                self.placeCursor();
+                            },
+                            .eval_form => if (self.request != null) return self.requestEval(.form),
+                            .eval_file => if (self.request != null) return self.requestEval(.file),
+                            .jump_to_error => {
+                                self.jumpToError();
                                 self.repaint();
                                 if (!self.panes().alone) return error.Resized;
                                 self.placeCursor();
@@ -441,6 +486,12 @@ pub const PaneTerminal = struct {
         self.inject.clearRetainingCapacity();
         self.inject_pos = 0;
         self.x_prefix = false;
+        // 評価の要求で終えた読み取りの、書きかけの行を戻す。焦点が編集の欄にあっても、貼り付けの列は、先に
+        // 行編集へ渡る(`readByteFn`)。
+        if (self.restore.items.len > 0) {
+            self.queueInject(self.restore.items) catch self.inject.clearRetainingCapacity();
+            self.restore.clearRetainingCapacity();
+        }
         self.repaint();
     }
 
@@ -489,6 +540,14 @@ pub const PaneTerminal = struct {
                         0x13 => {
                             self.saveFile();
                             self.repaint();
+                            return error.Resized;
+                        },
+                        0x05 => if (self.request != null) return self.requestEval(.form) else continue,
+                        0x02 => if (self.request != null) return self.requestEval(.file) else continue,
+                        '`' => {
+                            self.jumpToError();
+                            self.repaint();
+                            if (self.panes().alone) continue;
                             return error.Resized;
                         },
                         0x1B => {},
@@ -621,11 +680,34 @@ fn exitStatus(code: i32) u8 {
     return @truncate(@as(u32, @bitCast(code)));
 }
 
-/// Evaluates the pending input of `session`; a `Ctrl-C` during the evaluation sets its interrupt request.
-fn evalWatched(session: *Session, out: *std.Io.Writer) std.Io.Writer.Error!Session.Outcome {
+/// What the editor pane asks the loop to evaluate (11e).
+pub const EvalRequest = enum {
+    /// `Ctrl-X Ctrl-E`: the top-level form at the cursor (`form.formAt`).
+    form,
+    /// `Ctrl-X Ctrl-B`: the whole text.
+    file,
+};
+
+/// What one evaluation runs: the pending input of the session, or a part of the file in the editor pane.
+const Job = union(enum) {
+    pending,
+    /// `source` を、ファイルの中の `origin` の位置から始まるものとして評価する。`label` は、履歴の欄の組の
+    /// 入力として載せる文字列である。
+    file: struct { source: []const u8, origin: Session.Origin, label: []const u8 },
+
+    fn run(job: Job, session: *Session, out: *std.Io.Writer) std.Io.Writer.Error!Session.Outcome {
+        return switch (job) {
+            .pending => session.evalPending(out),
+            .file => |f| session.evalFrom(f.source, f.origin, out),
+        };
+    }
+};
+
+/// Evaluates `job`; a `Ctrl-C` during the evaluation sets its interrupt request.
+fn evalWatched(session: *Session, job: Job, out: *std.Io.Writer) std.Io.Writer.Error!Session.Outcome {
     line_editor.eval_interrupt.arm(session.interruptRequest());
     defer line_editor.eval_interrupt.disarm();
-    return session.evalPending(out);
+    return job.run(session, out);
 }
 
 /// Runs the TUI on the terminal behind stdin and stdout until the input ends or the program calls `exit`.
@@ -689,8 +771,10 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     pane.query = .{ .ctx = &complete_ctx, .func = CompleteQuery.names };
     pane.editor = &reader.rich.editor;
     reader.setContinuationPrompt(continuation_prompt);
+    var request: ?EvalRequest = null;
+    pane.request = &request;
 
-    return readEvalLoop(gpa, &reader, &session, &hist, &rec, &sinks.value.writer, &pane.scroll, options.file, out, true);
+    return readEvalLoop(gpa, &reader, &session, &hist, &rec, &sinks.value.writer, &pane.scroll, options.file, &request, out, true);
 }
 
 /// Reads expressions with `reader` and evaluates them until the input ends or a program calls `exit`, and
@@ -707,7 +791,8 @@ fn readEvalLoop(
     rec: *recorder.Recorder,
     value: *std.Io.Writer,
     scroll: *usize,
-    file: ?*const file_pane.FilePane,
+    file: ?*file_pane.FilePane,
+    request: *?EvalRequest,
     out: *std.Io.Writer,
     comptime watch: bool,
 ) !u8 {
@@ -716,6 +801,18 @@ fn readEvalLoop(
         const line = switch (try reader.read(out, if (!session.hasPending()) prompt else continuation_prompt)) {
             .line => |l| l,
             .end => {
+                // 編集の欄の評価の要求は、読み取りを入力の終わりとして終える(`PaneTerminal.requestEval`)。
+                if (request.*) |what| {
+                    request.* = null;
+                    scroll.* = 0;
+                    const exited = try evalEditor(gpa, session, hist, rec, value, file, what, watch);
+                    recordErrorPlace(session, file);
+                    if (exited) |exit_status| {
+                        if (guard.attempt(unsavedText(file), .exit, exit_status)) |status| return status;
+                        try showMessage(gpa, hist, .note, unsaved_message, .{});
+                    }
+                    continue;
+                }
                 if (guard.attempt(unsavedText(file), .end_of_input, 0)) |status| return status;
                 try showMessage(gpa, hist, .note, unsaved_message, .{});
                 scroll.* = 0;
@@ -743,11 +840,50 @@ fn readEvalLoop(
             .ready => {},
         }
         try reader.addHistory(session.pendingText());
-        if (try evalAndShow(gpa, session, hist, rec, value, watch)) |exit_status| {
+        const exited = try evalAndShow(gpa, session, hist, rec, value, .pending, watch);
+        recordErrorPlace(session, file);
+        if (exited) |exit_status| {
             if (guard.attempt(unsavedText(file), .exit, exit_status)) |status| return status;
             try showMessage(gpa, hist, .note, unsaved_message, .{});
         }
     }
+}
+
+/// Evaluates the whole text of the editor pane, or the top-level form at its cursor, as a part of its file.
+/// Returns the exit status when the program called `exit`, and null otherwise.
+///
+/// 評価するのは、欄のテキスト(保存していない変更を含む)で、ファイルは読まない。位置は、開いたときの名前と、
+/// ファイルの中の行と桁で数える(`Session.evalFrom`)。履歴の欄の組の入力は、式の評価では式の本文、全体の
+/// 評価では `; <file>` の1行である(1 MiB の本文を載せないため)。カーソルに式が無ければ、案内を出す。
+fn evalEditor(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, file: ?*file_pane.FilePane, what: EvalRequest, comptime watch: bool) !?u8 {
+    const f = file orelse return null;
+    const text = f.editor.text();
+    const range: form.Range = switch (what) {
+        .file => .{ .start = 0, .end = text.len },
+        .form => form.formAt(text, f.editor.buf.cursor) orelse {
+            try showMessage(gpa, hist, .note, "no expression at the cursor in {s}", .{f.path});
+            return null;
+        },
+    };
+    const label = switch (what) {
+        .file => try std.fmt.allocPrint(gpa, "; {s}\n", .{f.path}),
+        .form => try std.fmt.allocPrint(gpa, "{s}\n", .{text[range.start..range.end]}),
+    };
+    defer gpa.free(label);
+    return evalAndShow(gpa, session, hist, rec, value, .{ .file = .{
+        .source = text[range.start..range.end],
+        .origin = .{ .name = f.path, .start = file_pane.locationOf(text, range.start) },
+        .label = label,
+    } }, watch);
+}
+
+/// Remembers where in the file of the editor pane the last evaluation's error was raised, for `` Ctrl-X ` ``.
+/// 誤りが無いか、位置が分からないか、別のファイル(ライブラリ)の位置なら、覚えていた位置も消す。
+fn recordErrorPlace(session: *const Session, file: ?*file_pane.FilePane) void {
+    const f = file orelse return;
+    f.error_place = null;
+    const place = session.diagnosticPlace() orelse return;
+    if (std.mem.eql(u8, place.file, f.path)) f.error_place = place.location;
 }
 
 /// The text of the editor pane when it has changes that are not saved, or null.
@@ -788,16 +924,19 @@ const Sinks = struct {
     }
 };
 
-/// Evaluates the pending input of `session`, and adds the input, what it wrote and how it ended to `hist`.
+/// Evaluates `job`, and adds the input, what it wrote and how it ended to `hist`.
 /// Returns the exit status when the program called `exit`, and null otherwise.
 ///
 /// `value` は、結果の値の書き手で、プログラムの出力と標準エラーの書き手とともに、`rec` に書く。上限に
 /// 達したとき、評価は止まり、そこまでに書いたものを残して、止めたことを書く。`watch` が真のとき、評価の間の
 /// `Ctrl-C` が評価を止める。
-fn evalAndShow(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, comptime watch: bool) !?u8 {
-    try hist.begin(session.pendingText());
+fn evalAndShow(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, job: Job, comptime watch: bool) !?u8 {
+    try hist.begin(switch (job) {
+        .pending => session.pendingText(),
+        .file => |f| f.label,
+    });
     rec.reset();
-    const evaluated = if (watch) evalWatched(session, value) else session.evalPending(value);
+    const evaluated = if (watch) evalWatched(session, job, value) else job.run(session, value);
     const outcome: ?Session.Outcome = evaluated catch |e| switch (e) {
         error.WriteFailed => null,
     };
@@ -1591,6 +1730,88 @@ test "Ctrl-X o leaves the selection mode of the names pane, so that keys after t
     try testing.expect(!pane.selection.focused);
 }
 
+test "Ctrl-X Ctrl-E in the editor pane asks for the form, and ends the read as the end of the input" {
+    var tf: TestFile = undefined;
+    try tf.init("(+ 1 2)\n");
+    defer tf.deinit();
+    var script: lr.Script = .{ .bytes = "\x18\x05x", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var request: ?EvalRequest = null;
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane, .request = &request };
+    defer pane.deinit();
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    try testing.expectEqual(@as(?u8, null), try term.readByte());
+    try testing.expectEqual(@as(?EvalRequest, .form), request);
+    // 要求のあとのキーは、まだ読んでいない。
+    try testing.expectEqualStrings("(+ 1 2)\n", tf.pane.editor.text());
+}
+
+test "Ctrl-X Ctrl-B in the input pane asks for the file, and the line being typed comes back at the next read" {
+    var tf: TestFile = undefined;
+    try tf.init("");
+    defer tf.deinit();
+    tf.pane.focused = false;
+    var script: lr.Script = .{ .bytes = "(f\x18\x02", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+    defer editor.deinit();
+    var request: ?EvalRequest = null;
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane, .request = &request };
+    defer pane.deinit();
+    pane.editor = &editor;
+    const term = pane.terminal();
+    try term.begin();
+    const first = try editor.read(term, &out.writer, prompt);
+    term.finish();
+    try testing.expect(first == .end);
+    try testing.expectEqual(@as(?EvalRequest, .file), request);
+    // 次の読み始めで、書きかけの `(f` が貼り付けとして戻り、続きを打って確定できる。
+    var more: lr.Script = .{ .bytes = " 1)\r", .height = 24, .cols = 80 };
+    pane.inner = scripted(&more);
+    try term.begin();
+    defer term.finish();
+    const second = try editor.read(term, &out.writer, prompt);
+    try testing.expectEqualStrings("(f 1)", second.line);
+}
+
+test "Ctrl-X ` moves the cursor of the editor pane to the error and gives it the keys, or says there is none" {
+    var tf: TestFile = undefined;
+    try tf.init("(a)\n  (car x)\n");
+    defer tf.deinit();
+    tf.pane.focused = false;
+    var script: lr.Script = .{ .bytes = "\x18`\x18`\x18`", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    defer pane.deinit();
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    // 位置が無ければ、案内だけで、焦点は動かない。
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expect(!tf.pane.focused);
+    try testing.expectEqualStrings("no error to go to in a.scm\n", hist.last().?.parts.items[0].text);
+    // 位置があれば、そこへカーソルを置き、編集の欄へ移る(入力欄から移るので、行編集に描き直させる)。
+    tf.pane.error_place = .{ .line = 2, .column = 3 };
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expect(tf.pane.focused);
+    try testing.expectEqual(@as(usize, 6), tf.pane.editor.buf.cursor);
+    // 編集の欄からも移れる。
+    tf.pane.editor.setCursor(0);
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expectEqual(@as(usize, 6), tf.pane.editor.buf.cursor);
+}
+
 test "without a file, Ctrl-X reaches the editor as it did" {
     var script: lr.Script = .{ .bytes = "\x18o", .height = 24, .cols = 80 };
     var hist: history.History = .init(testing.allocator);
@@ -1799,7 +2020,7 @@ const Rig = struct {
     /// Feeds `line` and evaluates it, as `run` does for a closed expression.
     fn eval(self: *Rig, line: []const u8) !?u8 {
         try testing.expectEqual(Session.Feed.ready, try self.session.feed(line));
-        return evalAndShow(testing.allocator, &self.session, &self.hist, &self.rec, &self.sinks.value.writer, false);
+        return evalAndShow(testing.allocator, &self.session, &self.hist, &self.rec, &self.sinks.value.writer, .pending, false);
     }
 
     /// Checks the newest entry: its input, and its parts as kind and text.
@@ -1933,13 +2154,21 @@ test "exit ends the loop with the status from its argument, and what it wrote is
 }
 
 /// Runs the loop on the lines of `input` with a reader that reads them as they are, and returns the status.
-fn loopOn(rig: *Rig, input: []const u8, file: ?*const file_pane.FilePane) !u8 {
+fn loopOn(rig: *Rig, input: []const u8, file: ?*file_pane.FilePane) !u8 {
+    return loopWith(rig, input, file, null);
+}
+
+/// Runs the loop as `loopOn` does, with `first` asked for before the first read ends.
+/// 読み手は、入力が尽きると、終わりを返し続ける。要求は、最初の終わりで評価される。
+fn loopWith(rig: *Rig, input: []const u8, file: ?*file_pane.FilePane, first: ?EvalRequest) !u8 {
     var in: std.Io.Reader = .fixed(input);
     var reader: lr.LineReader = .{ .dumb = .{ .in = &in } };
     defer reader.deinit();
     var scroll: usize = 5;
+    var request: ?EvalRequest = first;
     var out: std.Io.Writer.Discarding = .init(&.{});
-    const status = try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, file, &out.writer, false);
+    const status = try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, file, &request, &out.writer, false);
+    try testing.expect(request == null);
     // 案内を出すか、式を確定すると、履歴の欄は末尾へ戻る。
     try testing.expectEqual(@as(usize, 0), scroll);
     return status;
@@ -1999,6 +2228,89 @@ test "with unsaved changes, exit shows the notice and keeps its status, and a li
     defer again.deinit();
     try testing.expectEqual(@as(u8, 0), try loopOn(&again, "(import (scheme process-context))\n(exit 3)\n(+ 1 1)\n", &tf.pane));
     try testing.expectEqual(@as(usize, 2), unsavedNotices(&again.hist));
+}
+
+/// The text of the last part of the newest entry.
+fn lastPart(hist: *const history.History) history.Part {
+    const parts = hist.last().?.parts.items;
+    return parts[parts.len - 1];
+}
+
+test "evaluating the whole file counts its places in the file, labels the entry with the name, and remembers the error" {
+    var tf: TestFile = undefined;
+    try tf.init("(define (f x)\n  (car x))\n(f 5)\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .file));
+    try testing.expectEqualStrings("; a.scm\n", rig.hist.last().?.input);
+    const part = lastPart(&rig.hist);
+    try testing.expectEqual(Kind.err, part.kind);
+    // 位置は、ファイルの中の行と桁で、説明の前置きにファイルの名前が付く。
+    try testing.expect(std.mem.startsWith(u8, part.text, "a.scm:2:3: "));
+    try testing.expectEqual(file_pane.Location{ .line = 2, .column = 3 }, tf.pane.error_place.?);
+    // 評価したのは欄のテキストで、ファイルは変わらず、変更の印も付かない。
+    try testing.expect(!tf.pane.editor.isModified());
+}
+
+test "evaluating the form at the cursor counts its places from where it starts in the file" {
+    var tf: TestFile = undefined;
+    try tf.init("(+ 1 2)\n\n(car 5)\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // 1つ目の式。値が出て、組の入力は式の本文である。誤りの位置は無い。
+    tf.pane.editor.setCursor(0);
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .form));
+    try testing.expectEqualStrings("(+ 1 2)\n", rig.hist.last().?.input);
+    try testing.expectEqualStrings("3\n", lastPart(&rig.hist).text);
+    try testing.expect(tf.pane.error_place == null);
+    // 3 行目の式。位置は、ファイルの 3 行目から数える。
+    tf.pane.editor.setCursor(10);
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .form));
+    try testing.expectEqualStrings("(car 5)\n", rig.hist.last().?.input);
+    try testing.expectEqual(file_pane.Location{ .line = 3, .column = 1 }, tf.pane.error_place.?);
+}
+
+test "with no form at the cursor, the history says so and nothing is evaluated" {
+    var tf: TestFile = undefined;
+    try tf.init("  ; only a comment\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .form));
+    try testing.expectEqualStrings("no expression at the cursor in a.scm\n", lastPart(&rig.hist).text);
+    try testing.expectEqual(@as(usize, 1), rig.hist.live().len);
+}
+
+test "an error in the input pane that was raised in the file is remembered, and one of the input itself forgets it" {
+    var tf: TestFile = undefined;
+    try tf.init("(define (f x)\n  (car x))\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .file));
+    try testing.expect(tf.pane.error_place == null);
+    // 入力欄の `(f 5)` の誤りは、ファイルの中の `(car x)` で起きる。
+    try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "(f 5)\n", &tf.pane));
+    try testing.expectEqual(file_pane.Location{ .line = 2, .column = 3 }, tf.pane.error_place.?);
+    // 入力そのものの誤りは、ファイルの位置ではないので、覚えていた位置を消す。
+    try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "(car 1)\n", &tf.pane));
+    try testing.expect(tf.pane.error_place == null);
+}
+
+test "exit in the evaluated file ends the loop with its status, as exit in the input pane does" {
+    var tf: TestFile = undefined;
+    try tf.init("(import (scheme process-context))\n(exit 6)\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(u8, 6), try loopWith(&rig, "", &tf.pane, .file));
 }
 
 test "an error message with no input makes an entry of its own, and does not join the entry before it" {

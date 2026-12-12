@@ -9,6 +9,7 @@
 //! 埋める(色に頼らずに、焦点のある欄を見分けるため)。
 
 const std = @import("std");
+const sucheme = @import("sucheme");
 const editor_mod = @import("editor.zig");
 const view = @import("editor_view.zig");
 const editor_file = @import("editor_file.zig");
@@ -30,6 +31,8 @@ pub const FilePane = struct {
     dir: std.Io.Dir,
     /// Whether the keys go to the editor pane (else to the input pane).
     focused: bool = true,
+    /// Where in this file the last evaluation's error was raised, or null (11e). `` Ctrl-X ` `` moves there.
+    error_place: ?Location = null,
 
     /// Reads the file `path` in `dir`; a file that is not there opens as an empty text, and saving creates it.
     pub fn open(gpa: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) OpenError!FilePane {
@@ -75,6 +78,31 @@ pub const FilePane = struct {
         return at;
     }
 };
+
+/// A place in the text: a line and a column, both counted from 1, the column in characters (code points), as the
+/// session counts them (`Session.Location`).
+pub const Location = sucheme.Session.Location;
+
+/// The place of byte `pos` of `text`. `pos` は文字の境界である。
+pub fn locationOf(text: []const u8, pos: usize) Location {
+    const line = view.lineIndex(text, pos);
+    const start = view.lineStartAt(text, line) orelse 0;
+    const column = std.unicode.utf8CountCodepoints(text[start..pos]) catch pos - start;
+    return .{ .line = @intCast(line + 1), .column = @intCast(column + 1) };
+}
+
+/// The byte of `text` at `place`. 行がテキストより後ろなら、テキストの末尾に、桁が行より後ろなら、行末に寄せる。
+pub fn posOf(text: []const u8, place: Location) usize {
+    if (place.line == 0) return 0;
+    const start = view.lineStartAt(text, place.line - 1) orelse return text.len;
+    const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+    var pos = start;
+    var k: usize = 1;
+    while (k < place.column and pos < end) : (k += 1) {
+        pos += std.unicode.utf8ByteSequenceLength(text[pos]) catch 1;
+    }
+    return @min(pos, end);
+}
 
 /// What the status row shows.
 pub const Status = struct {
@@ -215,6 +243,21 @@ test "a file that cannot be opened in the pane is refused with a reason" {
     try testing.expectEqualStrings("some lines end with LF and others with CR LF", describeOpenError(error.MixedLineEndings));
     try testing.expectError(error.InvalidUtf8, FilePane.open(testing.allocator, testing.io, tmp.dir, "bad.scm"));
     try testing.expectEqualStrings("the file is not UTF-8", describeOpenError(error.InvalidUtf8));
+}
+
+test "locationOf and posOf turn a byte into a line and a column in characters, and back" {
+    // 2 行目は、全角 1 文字(3 バイト)とタブのあとに `x`。桁はバイトでも表示の桁でもなく、文字で数える。
+    const text = "ab\nあ\tx\n";
+    try testing.expectEqual(Location{ .line = 1, .column = 1 }, locationOf(text, 0));
+    try testing.expectEqual(Location{ .line = 2, .column = 1 }, locationOf(text, 3));
+    try testing.expectEqual(Location{ .line = 2, .column = 3 }, locationOf(text, 7));
+    try testing.expectEqual(@as(usize, 7), posOf(text, .{ .line = 2, .column = 3 }));
+    try testing.expectEqual(@as(usize, 3), posOf(text, .{ .line = 2, .column = 1 }));
+    // 行より後ろの桁は行末に、テキストより後ろの行は末尾に寄せる。
+    try testing.expectEqual(@as(usize, 2), posOf(text, .{ .line = 1, .column = 50 }));
+    try testing.expectEqual(text.len, posOf(text, .{ .line = 9, .column = 1 }));
+    // 最後の行(改行のあとの空の行)も行である。
+    try testing.expectEqual(text.len, posOf(text, .{ .line = 3, .column = 1 }));
 }
 
 test "the status of a pane counts the line and the display column of the cursor from 1" {
