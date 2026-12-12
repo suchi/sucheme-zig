@@ -244,6 +244,9 @@ test "parentheses inside strings, bar identifiers, characters and comments do no
     try expectForms("(display \")(\") (x)", "(display \")(\")|(x)");
     try expectForms("(f |a)b|) (g)", "(f |a)b|)|(g)");
     try expectForms("(list #\\( #\\)) (h)", "(list #\\( #\\))|(h)");
+    // 文字の括弧が対にならなくても、括弧として数えない。
+    try expectForms("(list #\\() (h)", "(list #\\()|(h)");
+    try expectForms("#\\) (h)", "#\\)|(h)");
     try expectForms("(a ; )\n b) (c)", "(a ; )\n b)|(c)");
     try expectForms("(s \"\\\"(\") (t)", "(s \"\\\"(\")|(t)");
 }
