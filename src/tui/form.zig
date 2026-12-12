@@ -25,8 +25,10 @@ pub fn formAt(text: []const u8, cursor: usize) ?Range {
     var forms: Forms = .{ .text = text };
     var before: ?Range = null;
     while (forms.next()) |r| {
+        // 終わりを先に見る。間に空白の無い次の式(`(a)(b)` の `(b)`)は、カーソルの位置から始まるが、選ばない。
+        if (r.end == cursor) return r;
         if (r.start <= cursor and cursor < r.end) return r;
-        if (r.end <= cursor) before = r else break;
+        if (r.end < cursor) before = r else break;
     }
     return before;
 }
@@ -119,8 +121,11 @@ pub const Forms = struct {
                             continue;
                         },
                         ';' => {
-                            // 式の中のデータコメントは、括弧の数え方を変えない(捨てる式も括弧の対で閉じる)。
+                            // データコメントは、続く式ごと空白と同じに扱う。前置きの直後(`'#;a b`)でも、
+                            // 捨てる式を数えず、その次の式までを1つにする(リーダと同じ読み方)。
                             self.pos += 2;
+                            self.skipAtmosphere();
+                            self.skipDatum();
                             continue;
                         },
                         '\\' => self.skipCharacter(),
@@ -265,6 +270,32 @@ test "a datum comment drops the form after it, at the top level and inside a lis
     try expectForms("#;(a) (b)", "(b)");
     try expectForms("#; #;(a) (b) (c)", "(c)");
     try expectForms("(x #;(y) z) (w)", "(x #;(y) z)|(w)");
+    // 前置きの直後のデータコメントは、捨てる式を前置きの相手に数えない。
+    try expectForms("'#;a b (c)", "'#;a b|(c)");
+    try expectForms("'#; #;a b c (d)", "'#; #;a b c|(d)");
+    // リストの中の捨てる式の括弧も、対で閉じる。
+    try expectForms("(x #;(y (z)) w) (v)", "(x #;(y (z)) w)|(v)");
+}
+
+test "the delimiters and the other spellings at the top level" {
+    // 空白のうちタブと CR も、式を区切る。
+    try expectForms("(a)\t(b)", "(a)|(b)");
+    try expectForms("a\r\nb", "a|b");
+    // 原子は、`|`、`;`、`"` の手前で終わる。
+    // (区切りの `|` のあとに、縦棒の識別子 `|b c|` が続く。)
+    try expectForms("a|b c|", "a||b c|");
+    try expectForms("abc;x\n(y)", "abc|(y)");
+    try expectForms("a\"b\"", "a|\"b\"");
+    // 名前のある文字は、区切りまでが1つの式である。
+    try expectForms("#\\space (h)", "#\\space|(h)");
+    // 閉じていないブロックコメントは、末尾までがコメントである。
+    try expectForms("(a) #| abc", "(a)");
+    // リストの中のブロックコメントの括弧と縦棒は、数えない。
+    try expectForms("(a #| x|y ) |# b) (c)", "(a #| x|y ) |# b)|(c)");
+    // 最上位の `,@` は、続く式の前置きである。
+    try expectForms(",@(a b) (c)", ",@(a b)|(c)");
+    // `#u8` の直後に `(` が無ければ、`#u8` は原子である。
+    try expectForms("#u8 (1)", "#u8|(1)");
 }
 
 test "a datum label is a prefix of the datum it labels" {
@@ -286,8 +317,11 @@ test "formAt picks the form around the cursor, or else the last one that ended b
     // 式の中。始まりの位置も中である。
     try testing.expectEqual(Range{ .start = 0, .end = 12 }, formAt(text, 0).?);
     try testing.expectEqual(Range{ .start = 0, .end = 12 }, formAt(text, 5).?);
-    // 閉じ括弧の直後は、その式。
+    // 閉じ括弧の直後は、その式。間に空白の無い次の式があっても、その式である。
     try testing.expectEqual(Range{ .start = 0, .end = 12 }, formAt(text, 12).?);
+    try testing.expectEqual(Range{ .start = 0, .end = 3 }, formAt("(a)(b)", 3).?);
+    try testing.expectEqual(Range{ .start = 0, .end = 3 }, formAt("(a)\"s\"", 3).?);
+    try testing.expectEqual(Range{ .start = 3, .end = 6 }, formAt("(a)(b)", 4).?);
     // 式の間の空行は、前の式。
     try testing.expectEqual(Range{ .start = 0, .end = 12 }, formAt(text, 13).?);
     try testing.expectEqual(Range{ .start = 14, .end = 19 }, formAt(text, 15).?);
