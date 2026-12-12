@@ -2274,6 +2274,18 @@ test "evaluating the form at the cursor counts its places from where it starts i
     try testing.expectEqual(file_pane.Location{ .line = 3, .column = 1 }, tf.pane.error_place.?);
 }
 
+test "a reader error in the file is remembered at the start of the form that is not closed" {
+    var tf: TestFile = undefined;
+    try tf.init("(define x 1)\n  (car x\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .file));
+    try testing.expectEqual(Kind.err, lastPart(&rig.hist).kind);
+    try testing.expectEqual(file_pane.Location{ .line = 2, .column = 3 }, tf.pane.error_place.?);
+}
+
 test "with no form at the cursor, the history says so and nothing is evaluated" {
     var tf: TestFile = undefined;
     try tf.init("  ; only a comment\n");

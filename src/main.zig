@@ -106,7 +106,9 @@
 //! 開いたときの行の終わり方のまま保存し、結果を履歴の欄に出す。画面が 10 行か 20 桁に満たないときは、
 //! 焦点のある欄だけを描く。保存していない変更があるときに、入力欄の空行の `Ctrl-D` か `exit`(と
 //! `emergency-exit`)で終わろうとすると、1回は終わらずに案内を出し、続く `Ctrl-D` で終わる(`exit` の
-//! 終了ステータスは保つ)。案内のあとにテキストが変わったときは、もう一度案内を出す。
+//! 終了ステータスは保つ)。案内のあとにテキストが変わったときは、もう一度案内を出す。`Ctrl-X Ctrl-E` は
+//! カーソルの最上位の式を、`Ctrl-X Ctrl-B` はテキストの全体を、入力欄と同じ環境で、ファイルの中の位置から
+//! 評価する(スライス 11e)。`` Ctrl-X ` `` は、最後の評価の誤りが開いたファイルの中にあれば、その位置へ移る。
 //!
 //! 構文エラー(`)` だけの行、`(a . )`、`#z`)は、続きを足しても直らないので、
 //! 継続行にならずにその行で報告される。
@@ -226,7 +228,8 @@ pub fn main(init: std.process.Init) !void {
                     "With no argument, reads expressions from stdin and prints their values.\n" ++
                     "--tui runs the REPL on a full screen (it needs a terminal). With a file after it,\n" ++
                     "the file is opened for editing above the REPL; Ctrl-X o moves between them,\n" ++
-                    "and Ctrl-X Ctrl-S saves the file.\n" ++
+                    "Ctrl-X Ctrl-S saves the file, Ctrl-X Ctrl-E evaluates the form at the cursor,\n" ++
+                    "Ctrl-X Ctrl-B the whole file, and Ctrl-X ` goes to the place of the last error.\n" ++
                     "With a file, runs the program in it; what the program writes goes to stdout,\n" ++
                     "and the values of its expressions are not printed.\n" ++
                     "-I <dir> adds a directory to search for the files of libraries; the working\n" ++
