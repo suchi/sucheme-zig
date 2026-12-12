@@ -869,7 +869,11 @@ fn evalEditor(gpa: Allocator, session: *Session, hist: *history.History, rec: *r
     };
     const label = switch (what) {
         .file => try std.fmt.allocPrint(gpa, "; {s}\n", .{f.path}),
-        .form => try std.fmt.allocPrint(gpa, "{s}\n", .{text[range.start..range.end]}),
+        // 閉じていない式は、テキストの末尾まで続き、改行で終わることがある。そのときは改行を足さない。
+        .form => if (std.mem.endsWith(u8, text[range.start..range.end], "\n"))
+            try gpa.dupe(u8, text[range.start..range.end])
+        else
+            try std.fmt.allocPrint(gpa, "{s}\n", .{text[range.start..range.end]}),
     };
     defer gpa.free(label);
     return evalAndShow(gpa, session, hist, rec, value, .{ .file = .{
@@ -2286,6 +2290,17 @@ test "a reader error in the file is remembered at the start of the form that is 
     try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .file));
     try testing.expectEqual(Kind.err, lastPart(&rig.hist).kind);
     try testing.expectEqual(file_pane.Location{ .line = 2, .column = 3 }, tf.pane.error_place.?);
+}
+
+test "the entry of a form that is not closed does not get an empty line after the newline it ends with" {
+    var tf: TestFile = undefined;
+    try tf.init("(car 1\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .form));
+    try testing.expectEqualStrings("(car 1\n", rig.hist.last().?.input);
 }
 
 test "with no form at the cursor, the history says so and nothing is evaluated" {
