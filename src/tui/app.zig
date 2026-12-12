@@ -2280,6 +2280,23 @@ test "evaluating the form at the cursor counts its places from where it starts i
     try testing.expectEqual(file_pane.Location{ .line = 3, .column = 1 }, tf.pane.error_place.?);
 }
 
+test "the form at the cursor is read without the #!fold-case before it, and the whole file with it" {
+    var tf: TestFile = undefined;
+    try tf.init("#!fold-case\n(define x 1)\nX\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // 全体の評価では、`X` を `x` と読む。
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .file));
+    try testing.expectEqualStrings("1\n", lastPart(&rig.hist).text);
+    // 式だけの評価では、前の `#!fold-case` が効かず、`X` は別の名前である(手引きに書いた制約)。
+    tf.pane.editor.setCursor(25);
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .form));
+    try testing.expectEqualStrings("X\n", rig.hist.last().?.input);
+    try testing.expectEqualStrings("unbound variable: X\n", lastPart(&rig.hist).text);
+}
+
 test "a reader error in the file is remembered at the start of the form that is not closed" {
     var tf: TestFile = undefined;
     try tf.init("(define x 1)\n  (car x\n");
