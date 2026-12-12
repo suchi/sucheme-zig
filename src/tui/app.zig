@@ -805,6 +805,8 @@ fn readEvalLoop(
                 if (request.*) |what| {
                     request.* = null;
                     scroll.* = 0;
+                    // 評価は、入力欄の式の確定と同じく、終わるときの確認をやり直させる(`exit` なら、構え直す)。
+                    guard.reset();
                     const exited = try evalEditor(gpa, session, hist, rec, value, file, what, watch);
                     recordErrorPlace(session, file);
                     if (exited) |exit_status| {
@@ -2313,6 +2315,30 @@ test "an error in the input pane that was raised in the file is remembered, and 
     // 入力そのものの誤りは、ファイルの位置ではないので、覚えていた位置を消す。
     try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "(car 1)\n", &tf.pane));
     try testing.expect(tf.pane.error_place == null);
+}
+
+test "an evaluation of the editor pane after the unsaved notice asks again at the next Ctrl-D" {
+    var tf: TestFile = undefined;
+    try tf.init("(+ 1 2)\n");
+    defer tf.deinit();
+    _ = try tf.pane.editor.handleKey(.{ .insert = ' ' });
+    tf.pane.focused = false;
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // 入力欄で Ctrl-D(案内)、Ctrl-X Ctrl-E(式の評価)、Ctrl-D(もう一度案内)。そのあと入力が尽きて終わる。
+    var script: lr.Script = .{ .bytes = "\x04\x18\x05\x04", .height = 24, .cols = 80 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var request: ?EvalRequest = null;
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &rig.hist, .gpa = testing.allocator, .file = &tf.pane, .request = &request };
+    defer pane.deinit();
+    var none: std.Io.Reader = .fixed("");
+    var reader: lr.LineReader = .{ .rich = .{ .editor = .init(testing.allocator), .terminal = pane.terminal(), .fallback = .{ .in = &none } } };
+    defer reader.deinit();
+    pane.editor = &reader.rich.editor;
+    try testing.expectEqual(@as(u8, 0), try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &pane.scroll, &tf.pane, &request, &out.writer, false));
+    try testing.expectEqual(@as(usize, 2), unsavedNotices(&rig.hist));
 }
 
 test "exit in the evaluated file ends the loop with its status, as exit in the input pane does" {
