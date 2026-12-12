@@ -12,7 +12,7 @@
 
 ## 既知の制限
 
-制限は、リリースノートの「既知の制限」の節に、リリースごとにまとめてあります([v1.0.0](../../releases/v1.0.0.md)、[v1.1.0](../../releases/v1.1.0.md)、[v1.2.0](../../releases/v1.2.0.md)、[v1.3.0](../../releases/v1.3.0.md)、[v1.4.0](../../releases/v1.4.0.md))。後の版で直したものは、その版のノートに書きます。直すかどうかを決めていないものは、[docs/design/open-questions.md](../../design/open-questions.md) と [docs/roadmap.md](../../roadmap.md) の項目にあります。
+制限は、リリースノートの「既知の制限」の節に、リリースごとにまとめてあります([v1.0.0](../../releases/v1.0.0.md)、[v1.1.0](../../releases/v1.1.0.md)、[v1.2.0](../../releases/v1.2.0.md)、[v1.3.0](../../releases/v1.3.0.md)、[v1.4.0](../../releases/v1.4.0.md)、[v1.5.0](../../releases/v1.5.0.md))。後の版で直したものは、その版のノートに書きます。直すかどうかを決めていないものは、[docs/design/open-questions.md](../../design/open-questions.md) と [docs/roadmap.md](../../roadmap.md) の項目にあります。
 
 この文書の章で触れたものを挙げます。
 
