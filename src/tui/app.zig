@@ -744,10 +744,15 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     defer rec.deinit();
     var sinks: Sinks = .init(&rec);
 
+    // 評価中のプログラムの `read` は、入力欄で読む(12b)。読み手のバッファは、REPL の標準入力と同じ大きさにする。
+    var console_buf: [Session.max_input]u8 = undefined;
+    var console: ConsoleInput = .init(&console_buf);
+    defer console.deinit(gpa);
+
     var session: Session = undefined;
     try session.init(gpa, .{
         .files = options.files,
-        .console_in = stdin,
+        .console_in = &console.reader,
         .console_out = &sinks.output.writer,
         .console_err = &sinks.stderr.writer,
         .environ = options.environ,
@@ -780,6 +785,7 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     reader.setContinuationPrompt(continuation_prompt);
     var request: ?EvalRequest = null;
     pane.request = &request;
+    console.attach(&reader, &pane, &rec, out, session.interruptRequest());
 
     // 評価の間も、一定の間隔ごとに画面を描き直す(12a)。
     var io_clock: IoClock = .{ .io = options.io };
@@ -1034,6 +1040,115 @@ pub const Redraw = struct {
         self.pane.evaluating = false;
         self.draws += 1;
         self.last = self.clock.now();
+    }
+};
+
+/// The prompt of the input pane while the program reads a line.
+pub const program_prompt = screen.input_program;
+
+/// The console input of the program: lines typed in the input pane while it runs (12b, ADR-0064).
+///
+/// `Session` の `console_in` に渡す読み手である。プログラムが読み、手元の行を読み終えていると、入力欄で1行を読む
+/// (`program_prompt`)。確定した行と改行を、読み手に渡し、履歴の欄の組にも足す(種別 `typed`)。端末の行の
+/// 規律と同じく、文字の単位の読み取り(`read-char` など)も、行の確定まで待つ。
+///
+/// 読み取りの間は、`Session` に問い合わせない(評価の途中である。ADR-0063 の決定2と同じ理由)。Enter は、式の
+/// 完結判定をせずに行を確定し、Tab は補完を問い合わせずに Tab の文字を入れ、束縛名の欄は出さない。編集の欄の評価の
+/// キーも効かせず、キーは入力欄へ送る。どれも、読み取りのあとに戻す。
+///
+/// 空の行の `Ctrl-D` は、その読み取りだけに入力の終わりを返す(次の読み取りは、また入力欄で読む)。`Ctrl-C` は、
+/// 評価の中断を要求して、入力の終わりを返す。機械は、次の歩で要求を見て、評価を止める(ADR-0057)。
+pub const ConsoleInput = struct {
+    reader: std.Io.Reader,
+    /// 読み取りに要るもの。`attach` で置く(`Session` を作るより後にできるもの)。
+    line_reader: *lr.LineReader = undefined,
+    pane: *PaneTerminal = undefined,
+    rec: *recorder.Recorder = undefined,
+    out: *std.Io.Writer = undefined,
+    interrupt: *std.atomic.Value(bool) = undefined,
+    /// 入力欄で確定した行(改行つき)のうち、読み手にまだ渡していない分は `line.items[pos..]`。
+    line: std.ArrayList(u8) = .empty,
+    pos: usize = 0,
+
+    pub fn init(buffer: []u8) ConsoleInput {
+        return .{ .reader = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
+    }
+
+    pub fn attach(self: *ConsoleInput, line_reader: *lr.LineReader, pane: *PaneTerminal, rec: *recorder.Recorder, out: *std.Io.Writer, interrupt: *std.atomic.Value(bool)) void {
+        self.line_reader = line_reader;
+        self.pane = pane;
+        self.rec = rec;
+        self.out = out;
+        self.interrupt = interrupt;
+    }
+
+    pub fn deinit(self: *ConsoleInput, gpa: Allocator) void {
+        self.line.deinit(gpa);
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ConsoleInput = @alignCast(@fieldParentPtr("reader", r));
+        if (self.pos == self.line.items.len) try self.nextLine();
+        const rest = self.line.items[self.pos..];
+        const n = limit.minInt(rest.len);
+        try w.writeAll(rest[0..n]);
+        self.pos += n;
+        return n;
+    }
+
+    /// Reads a line in the input pane into `line`.
+    fn nextLine(self: *ConsoleInput) error{ EndOfStream, ReadFailed }!void {
+        const p = self.pane;
+        self.line.clearRetainingCapacity();
+        self.pos = 0;
+        // それまでの出力(問いの文など)を、プロンプトより先に、履歴に出す。
+        self.rec.breakPiece() catch return error.ReadFailed;
+        // 読み取りの間だけ、`Session` への問い合わせと、編集の欄へのキーを止める。
+        const editor = switch (self.line_reader.*) {
+            .rich => |*rich| &rich.editor,
+            .dumb => null,
+        };
+        const incomplete = if (editor) |e| e.incomplete else null;
+        const complete = if (editor) |e| e.complete else null;
+        const query = p.query;
+        const request = p.request;
+        const focused = if (p.file) |f| f.focused else false;
+        // 編集の欄の評価で終えた読み取りの、書きかけの行は、プログラムへの入力に混ぜず、次の式の読み始めまで取っておく。
+        const restore = p.restore;
+        p.restore = .empty;
+        if (editor) |e| {
+            e.incomplete = null;
+            e.complete = null;
+        }
+        p.query = null;
+        p.request = null;
+        if (p.file) |f| f.focused = false;
+        defer {
+            if (editor) |e| {
+                e.incomplete = incomplete;
+                e.complete = complete;
+            }
+            p.query = query;
+            p.request = request;
+            if (p.file) |f| f.focused = focused;
+            p.restore.deinit(p.gpa);
+            p.restore = restore;
+        }
+        const result = self.line_reader.read(self.out, program_prompt) catch return error.ReadFailed;
+        switch (result) {
+            .line => |l| {
+                self.line.ensureTotalCapacity(p.gpa, l.len + 1) catch return error.ReadFailed;
+                self.line.appendSliceAssumeCapacity(l);
+                self.line.appendAssumeCapacity('\n');
+                p.history.add(.typed, self.line.items) catch return error.ReadFailed;
+            },
+            .interrupted => {
+                self.interrupt.store(true, .monotonic);
+                return error.EndOfStream;
+            },
+            // 行編集では、長すぎる行は起きない(`dumb` だけ)。入力の終わりと同じに扱う。
+            .end, .too_long => return error.EndOfStream,
+        }
     }
 };
 
@@ -2123,6 +2238,8 @@ test "colorEnabled is off only when NO_COLOR is set to something" {
 
 /// What `evalAndShow` needs for one evaluation, set up as `run` does, with small limits.
 const Rig = struct {
+    /// プログラムの `read` の読み手。null なら、コンソールの入力は無い。`start` の前に置く。
+    console_in: ?*std.Io.Reader = null,
     session: Session = undefined,
     hist: history.History = undefined,
     rec: recorder.Recorder = undefined,
@@ -2133,7 +2250,7 @@ const Rig = struct {
         self.hist = .init(testing.allocator);
         self.rec = .init(testing.allocator, &self.hist, limits);
         self.sinks = .init(&self.rec);
-        try self.session.init(testing.allocator, .{ .console_out = &self.sinks.output.writer, .console_err = &self.sinks.stderr.writer });
+        try self.session.init(testing.allocator, .{ .console_in = self.console_in, .console_out = &self.sinks.output.writer, .console_err = &self.sinks.stderr.writer });
     }
 
     fn deinit(self: *Rig) void {
@@ -2666,4 +2783,129 @@ test "exitStatus keeps the low 8 bits of the exit code" {
     try testing.expectEqual(@as(u8, 3), exitStatus(3));
     try testing.expectEqual(@as(u8, 255), exitStatus(-1));
     try testing.expectEqual(@as(u8, 0), exitStatus(256));
+}
+
+/// A session whose program reads its console input from the input pane, on a scripted terminal of 24 rows (12b).
+const InputRig = struct {
+    buf: [64]u8 = undefined,
+    input: ConsoleInput = undefined,
+    rig: Rig = .{},
+    script: lr.Script = undefined,
+    out: std.Io.Writer.Allocating = undefined,
+    pane: PaneTerminal = undefined,
+    none: std.Io.Reader = .fixed(""),
+    reader: lr.LineReader = undefined,
+
+    /// `typing` は、端末に打つバイトである。`file` があれば、編集の欄を置く。
+    fn start(self: *InputRig, typing: []const u8, file: ?*file_pane.FilePane) !void {
+        self.input = .init(&self.buf);
+        self.rig.console_in = &self.input.reader;
+        try self.rig.start(roomy);
+        self.script = .{ .bytes = typing, .height = 24, .cols = 80 };
+        self.out = .init(testing.allocator);
+        self.pane = .{ .inner = self.script.terminal(), .out = &self.out.writer, .history = &self.rig.hist, .gpa = testing.allocator, .file = file };
+        self.reader = .{ .rich = .{ .editor = .init(testing.allocator), .terminal = self.pane.terminal(), .fallback = .{ .in = &self.none } } };
+        self.pane.editor = &self.reader.rich.editor;
+        self.input.attach(&self.reader, &self.pane, &self.rig.rec, &self.out.writer, self.rig.session.interruptRequest());
+    }
+
+    fn deinit(self: *InputRig) void {
+        self.input.deinit(testing.allocator);
+        self.reader.deinit();
+        self.pane.deinit();
+        self.out.deinit();
+        self.rig.deinit();
+    }
+};
+
+test "a read of the program takes a line typed in the input pane, and the line is kept in the history" {
+    var r: InputRig = .{};
+    try r.start("(1 2 3)\r", null);
+    defer r.deinit();
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base) (scheme write) (scheme read))"));
+    // 出力の語は、組の入力に現れないよう、綴りを分けて作る。
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(begin (display (string-append \"na\" \"me? \")) (read))"));
+    try r.rig.expectLast("(begin (display (string-append \"na\" \"me? \")) (read))\n", &.{
+        .{ .output, "name? " },
+        .{ .typed, "(1 2 3)\n" },
+        .{ .value, "(1 2 3)\n" },
+    });
+    // 読み取りの間、入力欄は読み取りのプロンプトを描き、打った文字が見える。描く前に、それまでの出力が履歴に出ている。
+    const drawn = r.out.written();
+    const at = std.mem.indexOf(u8, drawn, program_prompt ++ "(1 2 3)") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, drawn[0..at], "name? ") != null);
+}
+
+test "read-line takes the line, read-char waits for a whole line and leaves the rest for the next read" {
+    var r: InputRig = .{};
+    try r.start("abc\rxyz\r", null);
+    defer r.deinit();
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base) (scheme write))"));
+    // 1行目の最初の文字を読み、残りの "bc" と改行は、次の read-line が読む。2行目は、その次の read-line が読む。
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(list (read-char) (read-line) (read-line))"));
+    try r.rig.expectLast("(list (read-char) (read-line) (read-line))\n", &.{
+        .{ .typed, "abc\nxyz\n" },
+        .{ .value, "(#\\a \"bc\" \"xyz\")\n" },
+    });
+}
+
+test "Ctrl-D on an empty input line is the end for that read only, and the next read asks again" {
+    var r: InputRig = .{};
+    try r.start("\x04" ++ "again\r", null);
+    defer r.deinit();
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base))"));
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(eof-object? (read-line))"));
+    try r.rig.expectLast("(eof-object? (read-line))\n", &.{.{ .value, "#t\n" }});
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(read-line)"));
+    try r.rig.expectLast("(read-line)\n", &.{ .{ .typed, "again\n" }, .{ .value, "\"again\"\n" } });
+}
+
+test "Ctrl-C in the input pane while the program reads stops the evaluation, and keeps the definitions" {
+    var r: InputRig = .{};
+    try r.start("ab\x03", null);
+    defer r.deinit();
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base) (scheme write))"));
+    // 中断されなければ、読み取りの結果を書いて、`after` まで進む。
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(define kept 1) (write (read-line)) (display \"after\")"));
+    const entry = r.rig.hist.last().?;
+    try testing.expectEqual(Kind.note, entry.parts.items[entry.parts.items.len - 1].kind);
+    try testing.expectEqualStrings("interrupted\n", entry.parts.items[entry.parts.items.len - 1].text);
+    for (entry.parts.items) |part| try testing.expect(part.kind != .output);
+    // 要求は降り、定義は残る。
+    try testing.expect(!r.rig.session.interruptRequest().load(.monotonic));
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("kept"));
+    try r.rig.expectLast("kept\n", &.{.{ .value, "1\n" }});
+}
+
+test "while the program reads, Enter takes the line as it is and Tab does not ask the session for names" {
+    var r: InputRig = .{};
+    // 閉じていない括弧の行も、Enter で確定する。Tab は補完を問い合わせない(問い合わせれば、候補の一覧を描く)。
+    try r.start("(car\t\r", null);
+    defer r.deinit();
+    var query: CountQuery = .{};
+    r.pane.query = .{ .ctx = &query, .func = CountQuery.names };
+    r.reader.setComplete(.{ .ctx = &query, .func = CountQuery.names });
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base))"));
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(read-line)"));
+    try r.rig.expectLast("(read-line)\n", &.{ .{ .typed, "(car\t\n" }, .{ .value, "\"(car\\t\"\n" } });
+    try testing.expectEqual(@as(usize, 0), query.asked);
+    // 読み取りのあとは、欄の問い合わせと補完が戻る。
+    try testing.expect(r.pane.query != null);
+    try testing.expect(r.reader.rich.editor.complete != null);
+}
+
+test "while the program reads, the keys go to the input pane even when the editor pane had them, and come back after" {
+    var tf: TestFile = undefined;
+    try tf.init("(+ 1 2)\n");
+    defer tf.deinit();
+    tf.pane.focused = true;
+    var r: InputRig = .{};
+    try r.start("typed\r", &tf.pane);
+    defer r.deinit();
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base))"));
+    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(read-line)"));
+    try r.rig.expectLast("(read-line)\n", &.{ .{ .typed, "typed\n" }, .{ .value, "\"typed\"\n" } });
+    // 編集の欄のテキストは変わらず、焦点は戻る。
+    try testing.expectEqualStrings("(+ 1 2)\n", tf.pane.editor.text());
+    try testing.expect(tf.pane.focused);
 }

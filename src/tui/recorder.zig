@@ -65,6 +65,13 @@ pub const Recorder = struct {
         self.piece_open = false;
     }
 
+    /// Moves what is pending into the history, and makes the next write start a new piece: the caller adds a part
+    /// of its own to the newest entry in between (12b, a line the program read).
+    pub fn breakPiece(self: *Recorder) Allocator.Error!void {
+        try self.flush();
+        self.piece_open = false;
+    }
+
     /// Moves what is pending into the newest entry of the history.
     pub fn flush(self: *Recorder) Allocator.Error!void {
         if (self.pending.items.len == 0) return;

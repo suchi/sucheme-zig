@@ -19,6 +19,8 @@ pub const Kind = enum {
     output,
     /// What the program wrote to `current-error-port`.
     stderr,
+    /// A line the program read from the input pane while it ran (12b).
+    typed,
     /// The value an expression gave.
     value,
     /// The description of the error that ended the evaluation.
