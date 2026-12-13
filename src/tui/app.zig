@@ -2922,14 +2922,31 @@ test "while the program reads, Enter takes the line as it is and Tab does not as
     var query: CountQuery = .{};
     r.pane.query = .{ .ctx = &query, .func = CountQuery.names };
     r.reader.setComplete(.{ .ctx = &query, .func = CountQuery.names });
+    // 式の完結判定は、いつも「閉じていない」と答える。問い合わせれば、Enter は確定せずに改行を入れる。
+    var open: AlwaysOpen = .{};
+    r.reader.setIncomplete(.{ .ctx = &open, .func = AlwaysOpen.isIncomplete });
     try testing.expectEqual(@as(?u8, null), try r.eval("(import (scheme base))"));
     try testing.expectEqual(@as(?u8, null), try r.eval("(read-line)"));
     try r.rig.expectLast("(read-line)\n", &.{ .{ .typed, "(car\t\n" }, .{ .value, "\"(car\\t\"\n" } });
     try testing.expectEqual(@as(usize, 0), query.asked);
-    // 読み取りのあとは、欄の問い合わせと補完が戻る。
+    try testing.expectEqual(@as(usize, 0), open.asked);
+    // 読み取りのあとは、欄の問い合わせと補完と完結判定が戻る。
     try testing.expect(r.pane.query != null);
     try testing.expect(r.reader.rich.editor.complete != null);
+    try testing.expect(r.reader.rich.editor.incomplete != null);
 }
+
+/// A check of completeness for the tests that always says the text is open, and counts how often it is asked.
+const AlwaysOpen = struct {
+    asked: usize = 0,
+
+    fn isIncomplete(ctx: *anyopaque, text: []const u8) bool {
+        _ = text;
+        const self: *AlwaysOpen = @ptrCast(@alignCast(ctx));
+        self.asked += 1;
+        return true;
+    }
+};
 
 test "while the program reads, the keys go to the input pane even when the editor pane had them, and come back after" {
     var tf: TestFile = undefined;
