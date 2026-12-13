@@ -22,8 +22,11 @@
 //!   ファイルの中の位置から評価する(`Session.evalFrom`)。入力欄の書きかけの行は、次の読み始めに戻す。評価の
 //!   たびに、開いたファイルの中の誤りの位置を覚え、`` Ctrl-X ` `` でそこへ移る。
 //!
-//! この版の制約: 評価の間は、画面が更新されず、端末が元の設定(エコーあり)に戻るので、打鍵のエコーが
-//! 画面に出うる。評価中のプログラムの `read` は標準入力から読む(入力欄は使わない)。
+//! - 評価の間の描き直し(12a): 評価の区切りごとに `Session` が呼ぶ口(`Session.setPause`)で、前に描いてから
+//!   `redraw_interval_ns` が過ぎていれば、それまでの出力を履歴に移して、画面を描き直す(`Redraw`)。
+//!
+//! この版の制約: 評価の間は、端末が元の設定(エコーあり)に戻るので、打鍵のエコーが画面に出うる(次の描き直しで
+//! 消える)。評価中のプログラムの `read` は標準入力から読む(入力欄は使わない)。
 
 const std = @import("std");
 const sucheme = @import("sucheme");
@@ -100,6 +103,8 @@ pub const PaneTerminal = struct {
     request: ?*?EvalRequest = null,
     /// 評価の要求で読み取りを終わらせたときの、入力欄の書きかけの行。次の読み始めに、貼り付けとして戻す。
     restore: std.ArrayList(u8) = .empty,
+    /// 評価の途中の描き直し(`Redraw`)の間だけ真。名前の欄を問い合わせずに描く。
+    evaluating: bool = false,
 
     const Selection = struct {
         /// 選択モード(Ctrl-O で入り、出る)。
@@ -207,7 +212,9 @@ pub const PaneTerminal = struct {
         // 履歴が許す範囲に詰められた位置を、覚え直す(末尾より下、先頭より上へは行かない)。
         self.scroll = screen.draw(self.out, self.gpa, lay, self.history, .{ .scroll = self.scroll, .color = self.color }) catch return;
         // 束縛名の欄と編集の欄は、画面の描画のあとに書き、カーソルを入力欄の先頭へ戻す。
-        const geo = names.geometry(lay);
+        // Why: 評価の途中(`Redraw`)は、名前の欄を描かない。一覧は `Session` への問い合わせで作るが、評価の途中の
+        // 口から `Session` に問い合わせない(ADR-0063 の決定2)。欄の場所は空になり、評価のあとの描画で戻る。
+        const geo = if (self.evaluating) null else names.geometry(lay);
         if (geo) |g| self.drawNames(g) catch return;
         if (p.editor) |area| self.drawFile(area);
         if (geo != null or p.editor != null) self.out.print("\x1b[{d};1H", .{lay.input_top}) catch return;
@@ -774,7 +781,11 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     var request: ?EvalRequest = null;
     pane.request = &request;
 
-    return readEvalLoop(gpa, &reader, &session, &hist, &rec, &sinks.value.writer, &pane.scroll, options.file, &request, out, true);
+    // 評価の間も、一定の間隔ごとに画面を描き直す(12a)。
+    var io_clock: IoClock = .{ .io = options.io };
+    var redraw: Redraw = .{ .pane = &pane, .rec = &rec, .clock = io_clock.clock() };
+
+    return readEvalLoop(gpa, &reader, &session, &hist, &rec, &sinks.value.writer, &pane.scroll, options.file, &request, out, true, &redraw);
 }
 
 /// Reads expressions with `reader` and evaluates them until the input ends or a program calls `exit`, and
@@ -783,6 +794,7 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
 /// 端末に触れないので、テストは、行をそのまま読む読み手(`LineReader.dumb`)で走らせる。`scroll` は、履歴の
 /// 欄の位置で、式を確定したときと、案内を出したときに、末尾へ戻す。`watch` が真のとき、評価の間の `Ctrl-C`
 /// が評価を止める。保存していない変更があるときに終わろうとすると、`QuitGuard` が1回は止めて、案内を出す。
+/// `redraw` があれば、評価の間に、間隔を置いて画面を描き直す。
 fn readEvalLoop(
     gpa: Allocator,
     reader: *lr.LineReader,
@@ -795,6 +807,7 @@ fn readEvalLoop(
     request: *?EvalRequest,
     out: *std.Io.Writer,
     comptime watch: bool,
+    redraw: ?*Redraw,
 ) !u8 {
     var guard: QuitGuard = .{};
     while (true) {
@@ -807,7 +820,7 @@ fn readEvalLoop(
                     scroll.* = 0;
                     // 評価は、入力欄の式の確定と同じく、終わるときの確認をやり直させる(`exit` なら、構え直す)。
                     guard.reset();
-                    const exited = try evalEditor(gpa, session, hist, rec, value, file, what, watch);
+                    const exited = try evalEditor(gpa, session, hist, rec, value, file, what, watch, redraw);
                     recordErrorPlace(session, file);
                     if (exited) |exit_status| {
                         if (guard.attempt(unsavedText(file), .exit, exit_status)) |status| return status;
@@ -842,7 +855,7 @@ fn readEvalLoop(
             .ready => {},
         }
         try reader.addHistory(session.pendingText());
-        const exited = try evalAndShow(gpa, session, hist, rec, value, .pending, watch);
+        const exited = try evalAndShow(gpa, session, hist, rec, value, .pending, watch, redraw);
         recordErrorPlace(session, file);
         if (exited) |exit_status| {
             if (guard.attempt(unsavedText(file), .exit, exit_status)) |status| return status;
@@ -857,7 +870,7 @@ fn readEvalLoop(
 /// 評価するのは、欄のテキスト(保存していない変更を含む)で、ファイルは読まない。位置は、開いたときの名前と、
 /// ファイルの中の行と桁で数える(`Session.evalFrom`)。履歴の欄の組の入力は、式の評価では式の本文、全体の
 /// 評価では `; <file>` の1行である(1 MiB の本文を載せないため)。カーソルに式が無ければ、案内を出す。
-fn evalEditor(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, file: ?*file_pane.FilePane, what: EvalRequest, comptime watch: bool) !?u8 {
+fn evalEditor(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, file: ?*file_pane.FilePane, what: EvalRequest, comptime watch: bool, redraw: ?*Redraw) !?u8 {
     const f = file orelse return null;
     const text = f.editor.text();
     const range: form.Range = switch (what) {
@@ -880,7 +893,7 @@ fn evalEditor(gpa: Allocator, session: *Session, hist: *history.History, rec: *r
         .source = text[range.start..range.end],
         .origin = .{ .name = f.path, .start = file_pane.locationOf(text, range.start) },
         .label = label,
-    } }, watch);
+    } }, watch, redraw);
 }
 
 /// Remembers where in the file of the editor pane the last evaluation's error was raised, for `` Ctrl-X ` ``.
@@ -935,13 +948,18 @@ const Sinks = struct {
 ///
 /// `value` は、結果の値の書き手で、プログラムの出力と標準エラーの書き手とともに、`rec` に書く。上限に
 /// 達したとき、評価は止まり、そこまでに書いたものを残して、止めたことを書く。`watch` が真のとき、評価の間の
-/// `Ctrl-C` が評価を止める。
-fn evalAndShow(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, job: Job, comptime watch: bool) !?u8 {
+/// `Ctrl-C` が評価を止める。`redraw` があれば、評価の区切りごとに、間隔が過ぎていれば画面を描き直す。
+fn evalAndShow(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, job: Job, comptime watch: bool, redraw: ?*Redraw) !?u8 {
     try hist.begin(switch (job) {
         .pending => session.pendingText(),
         .file => |f| f.label,
     });
     rec.reset();
+    if (redraw) |r| {
+        r.begin();
+        session.setPause(r.pause());
+    }
+    defer if (redraw != null) session.setPause(null);
     const evaluated = if (watch) evalWatched(session, job, value) else job.run(session, value);
     const outcome: ?Session.Outcome = evaluated catch |e| switch (e) {
         error.WriteFailed => null,
@@ -962,6 +980,76 @@ fn evalAndShow(gpa: Allocator, session: *Session, hist: *history.History, rec: *
     }
     return null;
 }
+
+/// The least time from the end of one draw of the screen during an evaluation to the start of the next (12a).
+///
+/// Why: 区切り(`Session.eval_step_budget`)ごとに描くと、出力の多い評価や、履歴の欄の大きい画面で、描く費用が
+/// 評価の時間に乗る。間隔を、描いたあとから数えるので、描く時間が間隔に比べて小さい限り、評価の時間に占める
+/// 描画の割合は小さい。0.1 秒は、人が途中経過として追える速さの目安で、測定は 12a の PR にある(ADR-0063)。
+pub const redraw_interval_ns: i96 = 100 * std.time.ns_per_ms;
+
+/// Draws the screen again during an evaluation, at the end of a slice, when `redraw_interval_ns` has passed since
+/// the evaluation began or since the last draw ended (12a, ADR-0063).
+///
+/// 描く前に、記録(`rec`)が溜めた出力を履歴へ移す。描くのは、読み始めの描画と同じ `PaneTerminal.repaint` で、
+/// 入力欄は空に描かれる(評価のあとの読み始めで、行編集が描き直す)。名前の欄は、`Session` に問い合わせないよう、
+/// 描かない(`PaneTerminal.evaluating`)。評価の間の端末は元の設定のままで、
+/// `Ctrl-C` と `Ctrl-Z` の扱いは変えない(ADR-0057、ADR-0062)。
+pub const Redraw = struct {
+    pane: *PaneTerminal,
+    rec: *recorder.Recorder,
+    clock: Clock,
+    /// 間隔の数え始め(単調な時計のナノ秒)。
+    last: i96 = 0,
+    /// 評価の途中に描いた回数(試験と測定のため)。
+    draws: usize = 0,
+
+    /// A monotonic clock in nanoseconds.
+    pub const Clock = struct {
+        ctx: *anyopaque,
+        func: *const fn (ctx: *anyopaque) i96,
+
+        fn now(c: Clock) i96 {
+            return c.func(c.ctx);
+        }
+    };
+
+    /// Starts counting the interval at the beginning of an evaluation.
+    fn begin(self: *Redraw) void {
+        self.last = self.clock.now();
+    }
+
+    /// What the session calls between the slices of the evaluation.
+    fn pause(self: *Redraw) Session.Pause {
+        return .{ .ctx = self, .func = pauseFn };
+    }
+
+    fn pauseFn(ctx: *anyopaque) void {
+        const self: *Redraw = @ptrCast(@alignCast(ctx));
+        if (self.clock.now() - self.last < redraw_interval_ns) return;
+        // 履歴へ移せない(メモリが足りない)ときは、溜めたまま描く。出力は、評価のあとの `flush` が移す。
+        self.rec.flush() catch {};
+        self.pane.evaluating = true;
+        self.pane.repaint();
+        self.pane.evaluating = false;
+        self.draws += 1;
+        self.last = self.clock.now();
+    }
+};
+
+/// The monotonic clock of `io` (`std.Io.Clock.awake`).
+const IoClock = struct {
+    io: std.Io,
+
+    fn read(ctx: *anyopaque) i96 {
+        const self: *IoClock = @ptrCast(@alignCast(ctx));
+        return std.Io.Clock.awake.now(self.io).nanoseconds;
+    }
+
+    fn clock(self: *IoClock) Redraw.Clock {
+        return .{ .ctx = self, .func = read };
+    }
+};
 
 /// Adds an error message, as an error line, to the newest entry.
 fn addError(gpa: Allocator, hist: *history.History, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
@@ -2058,7 +2146,7 @@ const Rig = struct {
     /// Feeds `line` and evaluates it, as `run` does for a closed expression.
     fn eval(self: *Rig, line: []const u8) !?u8 {
         try testing.expectEqual(Session.Feed.ready, try self.session.feed(line));
-        return evalAndShow(testing.allocator, &self.session, &self.hist, &self.rec, &self.sinks.value.writer, .pending, false);
+        return evalAndShow(testing.allocator, &self.session, &self.hist, &self.rec, &self.sinks.value.writer, .pending, false, null);
     }
 
     /// Checks the newest entry: its input, and its parts as kind and text.
@@ -2075,6 +2163,153 @@ const Rig = struct {
 
 /// Limits that no test but the ones about limits reaches.
 const roomy: recorder.Limits = .{ .output = 1 << 20, .stderr = 1 << 20 };
+
+/// A clock for the tests that goes on by `step` nanoseconds each time it is read.
+const StepClock = struct {
+    now: i96 = 0,
+    step: i96,
+    reads: usize = 0,
+
+    fn read(ctx: *anyopaque) i96 {
+        const self: *StepClock = @ptrCast(@alignCast(ctx));
+        self.reads += 1;
+        self.now += self.step;
+        return self.now;
+    }
+
+    fn clock(self: *StepClock) Redraw.Clock {
+        return .{ .ctx = self, .func = read };
+    }
+};
+
+/// A pane on a scripted terminal of 24 rows, drawing into `out`, and a `Redraw` over it.
+const RedrawRig = struct {
+    script: lr.Script = .{ .bytes = "", .height = 24, .cols = 80 },
+    out: std.Io.Writer.Allocating = undefined,
+    pane: PaneTerminal = undefined,
+    redraw: Redraw = undefined,
+
+    fn start(self: *RedrawRig, rig: *Rig, clock: Redraw.Clock) void {
+        self.out = .init(testing.allocator);
+        self.pane = .{ .inner = self.script.terminal(), .out = &self.out.writer, .history = &rig.hist, .gpa = testing.allocator };
+        self.redraw = .{ .pane = &self.pane, .rec = &rig.rec, .clock = clock };
+    }
+
+    fn deinit(self: *RedrawRig) void {
+        self.pane.deinit();
+        self.out.deinit();
+    }
+
+    /// Feeds `line` and evaluates it, as `run` does, with the redraw.
+    fn eval(self: *RedrawRig, rig: *Rig, line: []const u8) !?u8 {
+        try testing.expectEqual(Session.Feed.ready, try rig.session.feed(line));
+        return evalAndShow(testing.allocator, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, .pending, false, &self.redraw);
+    }
+};
+
+test "during a long evaluation, the screen is drawn again with what the evaluation has written so far" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // 読むたびに間隔の半分だけ進む時計: 2回目の区切りで、間隔が過ぎる。
+    var clock: StepClock = .{ .step = redraw_interval_ns / 2 };
+    var r: RedrawRig = .{};
+    r.start(&rig, clock.clock());
+    defer r.deinit();
+    try testing.expectEqual(@as(?u8, null), try r.eval(&rig, "(import (scheme write))"));
+    // 出力の語は、組の入力(画面に描かれる)に現れないよう、綴りを分けて作る。
+    const source = "(begin (display (string-append \"fir\" \"st\")) (let loop ((i 0)) (if (< i 200000) (loop (+ i 1)))) (display (string-append \"la\" \"st\")))";
+    try testing.expectEqual(@as(?u8, null), try r.eval(&rig, source));
+    // 評価のあとには描かないので、画面にある `first` は、評価の途中に描いたものである。`last` は、まだ描いていない。
+    const drawn = r.out.written();
+    try testing.expect(std.mem.indexOf(u8, drawn, "first") != null);
+    try testing.expect(std.mem.indexOf(u8, drawn, "last") == null);
+    // 履歴の組は、描き直しの無い評価と同じ形である(出力は1つの断片に続く)。
+    try rig.expectLast(source ++ "\n", &.{.{ .output, "firstlast" }});
+    // 評価のあとは、口を外している。
+    try testing.expectEqual(@as(?Session.Pause, null), rig.session.pause);
+}
+
+test "the screen is not drawn during an evaluation before the interval has passed since it began" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // 時計が進まない: 区切りは来るが、間隔は過ぎない。
+    var clock: StepClock = .{ .step = 0 };
+    var r: RedrawRig = .{};
+    r.start(&rig, clock.clock());
+    defer r.deinit();
+    try testing.expectEqual(@as(?u8, null), try r.eval(&rig, "(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) i))"));
+    try testing.expectEqualStrings("", r.out.written());
+    // 区切りごとに時計を読んでいる(読まなければ、間隔の判定をしていない)。
+    try testing.expect(clock.reads > 2);
+}
+
+/// A clock for the tests that gives the times in `times` one by one, then the last of them for ever.
+const ListClock = struct {
+    times: []const i96,
+    next: usize = 0,
+
+    fn read(ctx: *anyopaque) i96 {
+        const self: *ListClock = @ptrCast(@alignCast(ctx));
+        const t = self.times[@min(self.next, self.times.len - 1)];
+        self.next += 1;
+        return t;
+    }
+
+    fn clock(self: *ListClock) Redraw.Clock {
+        return .{ .ctx = self, .func = read };
+    }
+};
+
+test "the interval is counted from the end of the last draw, so a slow draw does not make the next one come at once" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    const i = redraw_interval_ns;
+    // 読み取りの順: 始まり 0、区切り1 の判定 I(描く)、描いたあと 1.9I、区切り2 の判定 2.0I、区切り3 の判定 3.0I(描く)、
+    // 描いたあと 3.9I、以降はずっと 3.9I。描いたあとから数えれば、区切り2 は 0.1I で描かず、描くのは2回である。
+    // 判定の時刻から数えると、区切り2 も描く(描いたあとの読み取りを捨てても、読まなくても、3回になる)。
+    var clock: ListClock = .{ .times = &.{ 0, i, @divExact(19 * i, 10), 2 * i, 3 * i, @divExact(39 * i, 10) } };
+    var r: RedrawRig = .{};
+    r.start(&rig, clock.clock());
+    defer r.deinit();
+    try testing.expectEqual(@as(?u8, null), try r.eval(&rig, "(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) i))"));
+    try testing.expectEqual(@as(usize, 2), r.redraw.draws);
+}
+
+/// A query of names for the tests that counts how many times it is asked.
+const CountQuery = struct {
+    asked: usize = 0,
+
+    fn names(ctx: *anyopaque, alloc: Allocator, prefix: []const u8) Allocator.Error![]const []const u8 {
+        _ = prefix;
+        const self: *CountQuery = @ptrCast(@alignCast(ctx));
+        self.asked += 1;
+        return alloc.alloc([]const u8, 0);
+    }
+};
+
+test "a redraw during an evaluation does not ask for the names, and leaves the names pane out" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    var clock: StepClock = .{ .step = redraw_interval_ns };
+    var r: RedrawRig = .{};
+    r.start(&rig, clock.clock());
+    defer r.deinit();
+    // 80 桁では、名前の欄が出る。評価の外の描画は、欄のために問い合わせる(対照)。
+    var query: CountQuery = .{};
+    r.pane.query = .{ .ctx = &query, .func = CountQuery.names };
+    r.pane.repaint();
+    try testing.expectEqual(@as(usize, 1), query.asked);
+    try testing.expectEqual(@as(?u8, null), try r.eval(&rig, "(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) i))"));
+    try testing.expect(r.redraw.draws > 0);
+    try testing.expectEqual(@as(usize, 1), query.asked);
+    // 評価のあとの描画は、また問い合わせる。
+    r.pane.repaint();
+    try testing.expectEqual(@as(usize, 2), query.asked);
+}
 
 test "an evaluation makes an entry with its input, then the value; an input of several lines is kept as it was" {
     var rig: Rig = .{};
@@ -2205,7 +2440,7 @@ fn loopWith(rig: *Rig, input: []const u8, file: ?*file_pane.FilePane, first: ?Ev
     var scroll: usize = 5;
     var request: ?EvalRequest = first;
     var out: std.Io.Writer.Discarding = .init(&.{});
-    const status = try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, file, &request, &out.writer, false);
+    const status = try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, file, &request, &out.writer, false, null);
     try testing.expect(request == null);
     // 案内を出すか、式を確定すると、履歴の欄は末尾へ戻る。
     try testing.expectEqual(@as(usize, 0), scroll);
@@ -2401,7 +2636,7 @@ test "an evaluation of the editor pane after the unsaved notice asks again at th
     var reader: lr.LineReader = .{ .rich = .{ .editor = .init(testing.allocator), .terminal = pane.terminal(), .fallback = .{ .in = &none } } };
     defer reader.deinit();
     pane.editor = &reader.rich.editor;
-    try testing.expectEqual(@as(u8, 0), try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &pane.scroll, &tf.pane, &request, &out.writer, false));
+    try testing.expectEqual(@as(u8, 0), try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &pane.scroll, &tf.pane, &request, &out.writer, false, null));
     try testing.expectEqual(@as(usize, 2), unsavedNotices(&rig.hist));
 }
 
