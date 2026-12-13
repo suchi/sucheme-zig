@@ -70,6 +70,8 @@ pub fn column(text: []const u8, cursor: usize) usize {
     const after = elementEnd(text, first, end) orelse return first_col;
     const second = skipBlanks(text, after, end);
     if (!startsElement(text, second, end)) return first_col;
+    // 最初の要素が行をまたぐときは、2つ目の要素は最初の要素と同じ行に無い。
+    if (std.mem.indexOfAny(u8, text[first..second], "\n\r") != null) return first_col;
     return view.column(text, line_start, second);
 }
 
@@ -227,6 +229,11 @@ test "without a second element on the same line, the first element is the column
     try expectColumn(1, "(a #;@");
     // 2つ目の要素は、最初の要素と同じ行にあるものだけ。
     try expectColumn(1, "(f\n   x@");
+    // 最初の要素が行をまたぐとき(括弧、文字列、引用、バイトベクタ)。
+    try expectColumn(1, "((lambda (x)\n   x) 3@");
+    try expectColumn(1, "(\"a\nb\" c@");
+    try expectColumn(1, "('(a\n  b) c@");
+    try expectColumn(1, "(#u8(1\n 2) x@");
     // 最初の要素がカーソルで終わるとき。
     try expectColumn(1, "(#u8@");
     try expectColumn(1, "(#\\(@");

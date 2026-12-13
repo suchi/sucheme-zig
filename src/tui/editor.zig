@@ -401,7 +401,7 @@ pub const Editor = struct {
         var end = cur;
         if (!parens.enclosing(t, cur).in_token) {
             while (start > 0 and isBlank(t[start - 1])) start -= 1;
-            if (start < cur and start > 0 and t[start - 1] == '\\') start += 1;
+            if (start < cur and isCharacterPrefix(t, start)) start += 1;
             while (end < t.len and isBlank(t[end])) end += 1;
         }
         const col = indent.column(t, start);
@@ -413,6 +413,13 @@ pub const Editor = struct {
         @memset(s[1..], ' ');
         try check(self.undo.replaceRange(&self.buf, .{ .start = start, .end = end }, s));
         return true;
+    }
+
+    /// Whether the text just before `pos` is `#\`, so that the blank at `pos` is the character `#\ `.
+    /// `#\\`(バックスラッシュの文字)のあとの空白は区切りなので、当たらない。
+    fn isCharacterPrefix(t: []const u8, pos: usize) bool {
+        if (pos < 2 or t[pos - 1] != '\\' or t[pos - 2] != '#') return false;
+        return !(pos >= 3 and t[pos - 3] == '\\');
     }
 
     fn isBlank(c: u8) bool {
@@ -570,7 +577,7 @@ test "Enter in the middle of a line drops the blanks around the cursor before it
         // 前の空白は、前の行の末尾に残らない。
         .{ .start = "(f a |b)", .want = "(f a\n   |b)" },
         .{ .start = "(f a \t |\t b)", .want = "(f a\n   |b)" },
-        // 字下げの桁は、前の空白を除いたテキストで決まる。
+        // 本体を持つ形の名前のあとの空白も消える。
         .{ .start = "(define   |x)", .want = "(define\n  |x)" },
         // 空白だけの行は、空になる。
         .{ .start = "(a\n   |", .want = "(a\n\n |" },
@@ -579,6 +586,8 @@ test "Enter in the middle of a line drops the blanks around the cursor before it
         // 空白の文字(`#\ `)の空白は、消さない。
         .{ .start = "(f #\\ |)", .want = "(f #\\ \n   |)" },
         .{ .start = "(f #\\   |)", .want = "(f #\\ \n   |)" },
+        // バックスラッシュの文字(`#\\`)のあとの空白は、区切りなので消す。
+        .{ .start = "(f #\\\\ |)", .want = "(f #\\\\\n   |)" },
     };
     for (cases) |c| {
         var e = try fromMarked(c.start);
