@@ -791,7 +791,7 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     var io_clock: IoClock = .{ .io = options.io };
     var redraw: Redraw = .{ .pane = &pane, .rec = &rec, .clock = io_clock.clock() };
 
-    return readEvalLoop(gpa, &reader, &session, &hist, &rec, &sinks.value.writer, &pane.scroll, options.file, &request, out, true, &redraw);
+    return readEvalLoop(gpa, &reader, &session, &hist, &rec, &sinks.value.writer, &pane.scroll, options.file, &request, out, true, .{ .redraw = &redraw, .console = &console });
 }
 
 /// Reads expressions with `reader` and evaluates them until the input ends or a program calls `exit`, and
@@ -800,7 +800,7 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
 /// 端末に触れないので、テストは、行をそのまま読む読み手(`LineReader.dumb`)で走らせる。`scroll` は、履歴の
 /// 欄の位置で、式を確定したときと、案内を出したときに、末尾へ戻す。`watch` が真のとき、評価の間の `Ctrl-C`
 /// が評価を止める。保存していない変更があるときに終わろうとすると、`QuitGuard` が1回は止めて、案内を出す。
-/// `redraw` があれば、評価の間に、間隔を置いて画面を描き直す。
+/// `hooks` は、評価の間の描き直しと、プログラムの入力である(`Hooks`)。
 fn readEvalLoop(
     gpa: Allocator,
     reader: *lr.LineReader,
@@ -813,7 +813,7 @@ fn readEvalLoop(
     request: *?EvalRequest,
     out: *std.Io.Writer,
     comptime watch: bool,
-    redraw: ?*Redraw,
+    hooks: Hooks,
 ) !u8 {
     var guard: QuitGuard = .{};
     while (true) {
@@ -826,7 +826,7 @@ fn readEvalLoop(
                     scroll.* = 0;
                     // 評価は、入力欄の式の確定と同じく、終わるときの確認をやり直させる(`exit` なら、構え直す)。
                     guard.reset();
-                    const exited = try evalEditor(gpa, session, hist, rec, value, file, what, watch, redraw);
+                    const exited = try evalEditor(gpa, session, hist, rec, value, file, what, watch, hooks);
                     recordErrorPlace(session, file);
                     if (exited) |exit_status| {
                         if (guard.attempt(unsavedText(file), .exit, exit_status)) |status| return status;
@@ -861,7 +861,7 @@ fn readEvalLoop(
             .ready => {},
         }
         try reader.addHistory(session.pendingText());
-        const exited = try evalAndShow(gpa, session, hist, rec, value, .pending, watch, redraw);
+        const exited = try evalAndShow(gpa, session, hist, rec, value, .pending, watch, hooks);
         recordErrorPlace(session, file);
         if (exited) |exit_status| {
             if (guard.attempt(unsavedText(file), .exit, exit_status)) |status| return status;
@@ -876,7 +876,7 @@ fn readEvalLoop(
 /// 評価するのは、欄のテキスト(保存していない変更を含む)で、ファイルは読まない。位置は、開いたときの名前と、
 /// ファイルの中の行と桁で数える(`Session.evalFrom`)。履歴の欄の組の入力は、式の評価では式の本文、全体の
 /// 評価では `; <file>` の1行である(1 MiB の本文を載せないため)。カーソルに式が無ければ、案内を出す。
-fn evalEditor(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, file: ?*file_pane.FilePane, what: EvalRequest, comptime watch: bool, redraw: ?*Redraw) !?u8 {
+fn evalEditor(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, file: ?*file_pane.FilePane, what: EvalRequest, comptime watch: bool, hooks: Hooks) !?u8 {
     const f = file orelse return null;
     const text = f.editor.text();
     const range: form.Range = switch (what) {
@@ -899,7 +899,7 @@ fn evalEditor(gpa: Allocator, session: *Session, hist: *history.History, rec: *r
         .source = text[range.start..range.end],
         .origin = .{ .name = f.path, .start = file_pane.locationOf(text, range.start) },
         .label = label,
-    } }, watch, redraw);
+    } }, watch, hooks);
 }
 
 /// Remembers where in the file of the editor pane the last evaluation's error was raised, for `` Ctrl-X ` ``.
@@ -954,18 +954,20 @@ const Sinks = struct {
 ///
 /// `value` は、結果の値の書き手で、プログラムの出力と標準エラーの書き手とともに、`rec` に書く。上限に
 /// 達したとき、評価は止まり、そこまでに書いたものを残して、止めたことを書く。`watch` が真のとき、評価の間の
-/// `Ctrl-C` が評価を止める。`redraw` があれば、評価の区切りごとに、間隔が過ぎていれば画面を描き直す。
-fn evalAndShow(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, job: Job, comptime watch: bool, redraw: ?*Redraw) !?u8 {
+/// `Ctrl-C` が評価を止める。`hooks.redraw` があれば、評価の区切りごとに、間隔が過ぎていれば画面を描き直す。
+/// `hooks.console` があれば、評価が終わったとき、プログラムが読み残した入力を捨てる(`ConsoleInput.dropUnread`)。
+fn evalAndShow(gpa: Allocator, session: *Session, hist: *history.History, rec: *recorder.Recorder, value: *std.Io.Writer, job: Job, comptime watch: bool, hooks: Hooks) !?u8 {
     try hist.begin(switch (job) {
         .pending => session.pendingText(),
         .file => |f| f.label,
     });
     rec.reset();
-    if (redraw) |r| {
+    if (hooks.redraw) |r| {
         r.begin();
         session.setPause(r.pause());
     }
-    defer if (redraw != null) session.setPause(null);
+    defer if (hooks.redraw != null) session.setPause(null);
+    defer if (hooks.console) |c| c.dropUnread();
     const evaluated = if (watch) evalWatched(session, job, value) else job.run(session, value);
     const outcome: ?Session.Outcome = evaluated catch |e| switch (e) {
         error.WriteFailed => null,
@@ -1086,6 +1088,16 @@ pub const ConsoleInput = struct {
         self.line.deinit(gpa);
     }
 
+    /// Drops what the program read from the input pane and did not use, at the end of an evaluation.
+    ///
+    /// Why: 端末の REPL では、プログラムが読み残した行の残り(`(read)` のあとの改行など)は、同じ標準入力の読み手から、
+    /// REPL が次の入力として読む。TUI では、入力欄と、プログラムの入力が別なので、残りが次の評価の読み取りに回り、
+    /// 打っていない空の行を返す。評価の終わりに捨てて、次の評価の読み取りを、入力欄で打つ行から始める。
+    pub fn dropUnread(self: *ConsoleInput) void {
+        self.pos = self.line.items.len;
+        self.reader.seek = self.reader.end;
+    }
+
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
         const self: *ConsoleInput = @alignCast(@fieldParentPtr("reader", r));
         if (self.pos == self.line.items.len) try self.nextLine();
@@ -1164,6 +1176,13 @@ const IoClock = struct {
     fn clock(self: *IoClock) Redraw.Clock {
         return .{ .ctx = self, .func = read };
     }
+};
+
+/// What the loop does around an evaluation besides running it: the redraw during it (12a), and the input of the
+/// program (12b). Null is none (the tests that do not need them).
+const Hooks = struct {
+    redraw: ?*Redraw = null,
+    console: ?*ConsoleInput = null,
 };
 
 /// Adds an error message, as an error line, to the newest entry.
@@ -2262,7 +2281,7 @@ const Rig = struct {
     /// Feeds `line` and evaluates it, as `run` does for a closed expression.
     fn eval(self: *Rig, line: []const u8) !?u8 {
         try testing.expectEqual(Session.Feed.ready, try self.session.feed(line));
-        return evalAndShow(testing.allocator, &self.session, &self.hist, &self.rec, &self.sinks.value.writer, .pending, false, null);
+        return evalAndShow(testing.allocator, &self.session, &self.hist, &self.rec, &self.sinks.value.writer, .pending, false, .{});
     }
 
     /// Checks the newest entry: its input, and its parts as kind and text.
@@ -2319,7 +2338,7 @@ const RedrawRig = struct {
     /// Feeds `line` and evaluates it, as `run` does, with the redraw.
     fn eval(self: *RedrawRig, rig: *Rig, line: []const u8) !?u8 {
         try testing.expectEqual(Session.Feed.ready, try rig.session.feed(line));
-        return evalAndShow(testing.allocator, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, .pending, false, &self.redraw);
+        return evalAndShow(testing.allocator, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, .pending, false, .{ .redraw = &self.redraw });
     }
 };
 
@@ -2556,7 +2575,7 @@ fn loopWith(rig: *Rig, input: []const u8, file: ?*file_pane.FilePane, first: ?Ev
     var scroll: usize = 5;
     var request: ?EvalRequest = first;
     var out: std.Io.Writer.Discarding = .init(&.{});
-    const status = try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, file, &request, &out.writer, false, null);
+    const status = try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, file, &request, &out.writer, false, .{});
     try testing.expect(request == null);
     // 案内を出すか、式を確定すると、履歴の欄は末尾へ戻る。
     try testing.expectEqual(@as(usize, 0), scroll);
@@ -2752,7 +2771,7 @@ test "an evaluation of the editor pane after the unsaved notice asks again at th
     var reader: lr.LineReader = .{ .rich = .{ .editor = .init(testing.allocator), .terminal = pane.terminal(), .fallback = .{ .in = &none } } };
     defer reader.deinit();
     pane.editor = &reader.rich.editor;
-    try testing.expectEqual(@as(u8, 0), try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &pane.scroll, &tf.pane, &request, &out.writer, false, null));
+    try testing.expectEqual(@as(u8, 0), try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &pane.scroll, &tf.pane, &request, &out.writer, false, .{}));
     try testing.expectEqual(@as(usize, 2), unsavedNotices(&rig.hist));
 }
 
@@ -2809,6 +2828,12 @@ const InputRig = struct {
         self.input.attach(&self.reader, &self.pane, &self.rig.rec, &self.out.writer, self.rig.session.interruptRequest());
     }
 
+    /// Feeds `line` and evaluates it, as `run` does, with the console input.
+    fn eval(self: *InputRig, line: []const u8) !?u8 {
+        try testing.expectEqual(Session.Feed.ready, try self.rig.session.feed(line));
+        return evalAndShow(testing.allocator, &self.rig.session, &self.rig.hist, &self.rig.rec, &self.rig.sinks.value.writer, .pending, false, .{ .console = &self.input });
+    }
+
     fn deinit(self: *InputRig) void {
         self.input.deinit(testing.allocator);
         self.reader.deinit();
@@ -2822,9 +2847,9 @@ test "a read of the program takes a line typed in the input pane, and the line i
     var r: InputRig = .{};
     try r.start("(1 2 3)\r", null);
     defer r.deinit();
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base) (scheme write) (scheme read))"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(import (scheme base) (scheme write) (scheme read))"));
     // 出力の語は、組の入力に現れないよう、綴りを分けて作る。
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(begin (display (string-append \"na\" \"me? \")) (read))"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(begin (display (string-append \"na\" \"me? \")) (read))"));
     try r.rig.expectLast("(begin (display (string-append \"na\" \"me? \")) (read))\n", &.{
         .{ .output, "name? " },
         .{ .typed, "(1 2 3)\n" },
@@ -2840,23 +2865,35 @@ test "read-line takes the line, read-char waits for a whole line and leaves the 
     var r: InputRig = .{};
     try r.start("abc\rxyz\r", null);
     defer r.deinit();
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base) (scheme write))"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(import (scheme base) (scheme write))"));
     // 1行目の最初の文字を読み、残りの "bc" と改行は、次の read-line が読む。2行目は、その次の read-line が読む。
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(list (read-char) (read-line) (read-line))"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(list (read-char) (read-line) (read-line))"));
     try r.rig.expectLast("(list (read-char) (read-line) (read-line))\n", &.{
         .{ .typed, "abc\nxyz\n" },
         .{ .value, "(#\\a \"bc\" \"xyz\")\n" },
     });
 }
 
+test "what the program left unread is dropped when the evaluation ends, so the next read takes a new line" {
+    var r: InputRig = .{};
+    try r.start("(1 2 3)\rnext\r", null);
+    defer r.deinit();
+    try testing.expectEqual(@as(?u8, null), try r.eval("(import (scheme base) (scheme read))"));
+    // `read` は、データの後ろの改行を読み残す。
+    try testing.expectEqual(@as(?u8, null), try r.eval("(read)"));
+    // 読み残しを捨てるので、次の評価の read-line は、空の行でなく、入力欄で打つ次の行を読む。
+    try testing.expectEqual(@as(?u8, null), try r.eval("(read-line)"));
+    try r.rig.expectLast("(read-line)\n", &.{ .{ .typed, "next\n" }, .{ .value, "\"next\"\n" } });
+}
+
 test "Ctrl-D on an empty input line is the end for that read only, and the next read asks again" {
     var r: InputRig = .{};
     try r.start("\x04" ++ "again\r", null);
     defer r.deinit();
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base))"));
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(eof-object? (read-line))"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(import (scheme base))"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(eof-object? (read-line))"));
     try r.rig.expectLast("(eof-object? (read-line))\n", &.{.{ .value, "#t\n" }});
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(read-line)"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(read-line)"));
     try r.rig.expectLast("(read-line)\n", &.{ .{ .typed, "again\n" }, .{ .value, "\"again\"\n" } });
 }
 
@@ -2864,16 +2901,16 @@ test "Ctrl-C in the input pane while the program reads stops the evaluation, and
     var r: InputRig = .{};
     try r.start("ab\x03", null);
     defer r.deinit();
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base) (scheme write))"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(import (scheme base) (scheme write))"));
     // 中断されなければ、読み取りの結果を書いて、`after` まで進む。
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(define kept 1) (write (read-line)) (display \"after\")"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(define kept 1) (write (read-line)) (display \"after\")"));
     const entry = r.rig.hist.last().?;
     try testing.expectEqual(Kind.note, entry.parts.items[entry.parts.items.len - 1].kind);
     try testing.expectEqualStrings("interrupted\n", entry.parts.items[entry.parts.items.len - 1].text);
     for (entry.parts.items) |part| try testing.expect(part.kind != .output);
     // 要求は降り、定義は残る。
     try testing.expect(!r.rig.session.interruptRequest().load(.monotonic));
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("kept"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("kept"));
     try r.rig.expectLast("kept\n", &.{.{ .value, "1\n" }});
 }
 
@@ -2885,8 +2922,8 @@ test "while the program reads, Enter takes the line as it is and Tab does not as
     var query: CountQuery = .{};
     r.pane.query = .{ .ctx = &query, .func = CountQuery.names };
     r.reader.setComplete(.{ .ctx = &query, .func = CountQuery.names });
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base))"));
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(read-line)"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(import (scheme base))"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(read-line)"));
     try r.rig.expectLast("(read-line)\n", &.{ .{ .typed, "(car\t\n" }, .{ .value, "\"(car\\t\"\n" } });
     try testing.expectEqual(@as(usize, 0), query.asked);
     // 読み取りのあとは、欄の問い合わせと補完が戻る。
@@ -2902,8 +2939,8 @@ test "while the program reads, the keys go to the input pane even when the edito
     var r: InputRig = .{};
     try r.start("typed\r", &tf.pane);
     defer r.deinit();
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(import (scheme base))"));
-    try testing.expectEqual(@as(?u8, null), try r.rig.eval("(read-line)"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(import (scheme base))"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(read-line)"));
     try r.rig.expectLast("(read-line)\n", &.{ .{ .typed, "typed\n" }, .{ .value, "\"typed\"\n" } });
     // 編集の欄のテキストは変わらず、焦点は戻る。
     try testing.expectEqualStrings("(+ 1 2)\n", tf.pane.editor.text());
