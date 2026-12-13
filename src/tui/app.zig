@@ -103,6 +103,8 @@ pub const PaneTerminal = struct {
     request: ?*?EvalRequest = null,
     /// 評価の要求で読み取りを終わらせたときの、入力欄の書きかけの行。次の読み始めに、貼り付けとして戻す。
     restore: std.ArrayList(u8) = .empty,
+    /// 評価の途中の描き直し(`Redraw`)の間だけ真。名前の欄を問い合わせずに描く。
+    evaluating: bool = false,
 
     const Selection = struct {
         /// 選択モード(Ctrl-O で入り、出る)。
@@ -210,7 +212,9 @@ pub const PaneTerminal = struct {
         // 履歴が許す範囲に詰められた位置を、覚え直す(末尾より下、先頭より上へは行かない)。
         self.scroll = screen.draw(self.out, self.gpa, lay, self.history, .{ .scroll = self.scroll, .color = self.color }) catch return;
         // 束縛名の欄と編集の欄は、画面の描画のあとに書き、カーソルを入力欄の先頭へ戻す。
-        const geo = names.geometry(lay);
+        // Why: 評価の途中(`Redraw`)は、名前の欄を描かない。一覧は `Session` への問い合わせで作るが、評価の途中の
+        // 口から `Session` に問い合わせない(ADR-0063 の決定2)。欄の場所は空になり、評価のあとの描画で戻る。
+        const geo = if (self.evaluating) null else names.geometry(lay);
         if (geo) |g| self.drawNames(g) catch return;
         if (p.editor) |area| self.drawFile(area);
         if (geo != null or p.editor != null) self.out.print("\x1b[{d};1H", .{lay.input_top}) catch return;
@@ -988,7 +992,8 @@ pub const redraw_interval_ns: i96 = 100 * std.time.ns_per_ms;
 /// the evaluation began or since the last draw ended (12a, ADR-0063).
 ///
 /// 描く前に、記録(`rec`)が溜めた出力を履歴へ移す。描くのは、読み始めの描画と同じ `PaneTerminal.repaint` で、
-/// 入力欄は空に描かれる(評価のあとの読み始めで、行編集が描き直す)。評価の間の端末は元の設定のままで、
+/// 入力欄は空に描かれる(評価のあとの読み始めで、行編集が描き直す)。名前の欄は、`Session` に問い合わせないよう、
+/// 描かない(`PaneTerminal.evaluating`)。評価の間の端末は元の設定のままで、
 /// `Ctrl-C` と `Ctrl-Z` の扱いは変えない(ADR-0057、ADR-0062)。
 pub const Redraw = struct {
     pane: *PaneTerminal,
@@ -1024,7 +1029,9 @@ pub const Redraw = struct {
         if (self.clock.now() - self.last < redraw_interval_ns) return;
         // 履歴へ移せない(メモリが足りない)ときは、溜めたまま描く。出力は、評価のあとの `flush` が移す。
         self.rec.flush() catch {};
+        self.pane.evaluating = true;
         self.pane.repaint();
+        self.pane.evaluating = false;
         self.draws += 1;
         self.last = self.clock.now();
     }
@@ -2181,10 +2188,10 @@ const RedrawRig = struct {
     pane: PaneTerminal = undefined,
     redraw: Redraw = undefined,
 
-    fn start(self: *RedrawRig, rig: *Rig, clock: *StepClock) void {
+    fn start(self: *RedrawRig, rig: *Rig, clock: Redraw.Clock) void {
         self.out = .init(testing.allocator);
         self.pane = .{ .inner = self.script.terminal(), .out = &self.out.writer, .history = &rig.hist, .gpa = testing.allocator };
-        self.redraw = .{ .pane = &self.pane, .rec = &rig.rec, .clock = clock.clock() };
+        self.redraw = .{ .pane = &self.pane, .rec = &rig.rec, .clock = clock };
     }
 
     fn deinit(self: *RedrawRig) void {
@@ -2206,7 +2213,7 @@ test "during a long evaluation, the screen is drawn again with what the evaluati
     // 読むたびに間隔の半分だけ進む時計: 2回目の区切りで、間隔が過ぎる。
     var clock: StepClock = .{ .step = redraw_interval_ns / 2 };
     var r: RedrawRig = .{};
-    r.start(&rig, &clock);
+    r.start(&rig, clock.clock());
     defer r.deinit();
     try testing.expectEqual(@as(?u8, null), try r.eval(&rig, "(import (scheme write))"));
     // 出力の語は、組の入力(画面に描かれる)に現れないよう、綴りを分けて作る。
@@ -2229,7 +2236,7 @@ test "the screen is not drawn during an evaluation before the interval has passe
     // 時計が進まない: 区切りは来るが、間隔は過ぎない。
     var clock: StepClock = .{ .step = 0 };
     var r: RedrawRig = .{};
-    r.start(&rig, &clock);
+    r.start(&rig, clock.clock());
     defer r.deinit();
     try testing.expectEqual(@as(?u8, null), try r.eval(&rig, "(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) i))"));
     try testing.expectEqualStrings("", r.out.written());
@@ -2237,19 +2244,70 @@ test "the screen is not drawn during an evaluation before the interval has passe
     try testing.expect(clock.reads > 2);
 }
 
+/// A clock for the tests that gives the times in `times` one by one, then the last of them for ever.
+const ListClock = struct {
+    times: []const i96,
+    next: usize = 0,
+
+    fn read(ctx: *anyopaque) i96 {
+        const self: *ListClock = @ptrCast(@alignCast(ctx));
+        const t = self.times[@min(self.next, self.times.len - 1)];
+        self.next += 1;
+        return t;
+    }
+
+    fn clock(self: *ListClock) Redraw.Clock {
+        return .{ .ctx = self, .func = read };
+    }
+};
+
 test "the interval is counted from the end of the last draw, so a slow draw does not make the next one come at once" {
     var rig: Rig = .{};
     try rig.start(roomy);
     defer rig.deinit();
-    // 読むたびに、ちょうど間隔だけ進む時計: 区切りごとに描く。描いたあとの読み取りが、次の数え始めである。
-    var clock: StepClock = .{ .step = redraw_interval_ns };
+    const i = redraw_interval_ns;
+    // 読み取りの順: 始まり 0、区切り1 の判定 I(描く)、描いたあと 1.9I、区切り2 の判定 2.0I、区切り3 の判定 3.0I(描く)、
+    // 描いたあと 3.9I、以降はずっと 3.9I。描いたあとから数えれば、区切り2 は 0.1I で描かず、描くのは2回である。
+    // 判定の時刻から数えると、区切り2 も描く(描いたあとの読み取りを捨てても、読まなくても、3回になる)。
+    var clock: ListClock = .{ .times = &.{ 0, i, @divExact(19 * i, 10), 2 * i, 3 * i, @divExact(39 * i, 10) } };
     var r: RedrawRig = .{};
-    r.start(&rig, &clock);
+    r.start(&rig, clock.clock());
     defer r.deinit();
     try testing.expectEqual(@as(?u8, null), try r.eval(&rig, "(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) i))"));
-    // 始まりで1回、区切りごとに、判定と描いたあとの2回読む。
-    try testing.expectEqual(2 * r.redraw.draws + 1, clock.reads);
-    try testing.expect(r.redraw.draws > 1);
+    try testing.expectEqual(@as(usize, 2), r.redraw.draws);
+}
+
+/// A query of names for the tests that counts how many times it is asked.
+const CountQuery = struct {
+    asked: usize = 0,
+
+    fn names(ctx: *anyopaque, alloc: Allocator, prefix: []const u8) Allocator.Error![]const []const u8 {
+        _ = prefix;
+        const self: *CountQuery = @ptrCast(@alignCast(ctx));
+        self.asked += 1;
+        return alloc.alloc([]const u8, 0);
+    }
+};
+
+test "a redraw during an evaluation does not ask for the names, and leaves the names pane out" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    var clock: StepClock = .{ .step = redraw_interval_ns };
+    var r: RedrawRig = .{};
+    r.start(&rig, clock.clock());
+    defer r.deinit();
+    // 80 桁では、名前の欄が出る。評価の外の描画は、欄のために問い合わせる(対照)。
+    var query: CountQuery = .{};
+    r.pane.query = .{ .ctx = &query, .func = CountQuery.names };
+    r.pane.repaint();
+    try testing.expectEqual(@as(usize, 1), query.asked);
+    try testing.expectEqual(@as(?u8, null), try r.eval(&rig, "(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) i))"));
+    try testing.expect(r.redraw.draws > 0);
+    try testing.expectEqual(@as(usize, 1), query.asked);
+    // 評価のあとの描画は、また問い合わせる。
+    r.pane.repaint();
+    try testing.expectEqual(@as(usize, 2), query.asked);
 }
 
 test "an evaluation makes an entry with its input, then the value; an input of several lines is kept as it was" {
