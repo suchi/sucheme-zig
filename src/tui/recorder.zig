@@ -255,6 +255,23 @@ test "a flush in the middle of a run of one kind does not start a new piece: the
     try testing.expectError(error.WriteFailed, rig.values.writer.writeAll("1"));
 }
 
+test "breakPiece moves what is pending, and the next write of the same kind starts a new piece after the caller's part" {
+    var rig: Rig = .{ .h = undefined };
+    rig.start(.{ .output = piece_cost + 6, .stderr = 1000 });
+    defer rig.deinit();
+    try rig.h.begin("");
+    try rig.output.writer.writeAll("abc");
+    try rig.rec.breakPiece();
+    // 呼び出し側が、自分の断片を足す(12b の読んだ行)。
+    try rig.h.add(.typed, "x\n");
+    // 続く出力は、新しい断片なので、費用を数え直し、上限(断片1つ分と 6 バイト)を超える。
+    try testing.expectError(error.WriteFailed, rig.output.writer.writeAll("d"));
+    try rig.rec.flush();
+    const parts = rig.h.last().?.parts.items;
+    try testing.expectEqualStrings("abc", parts[0].text);
+    try testing.expectEqual(Kind.typed, parts[1].kind);
+}
+
 test "after reset, a write of the same kind as the last one starts a new piece and costs it again" {
     // 次の評価は、履歴の新しい組に書くので、前の評価の続きの断片ではない。
     var rig: Rig = .{ .h = undefined };
