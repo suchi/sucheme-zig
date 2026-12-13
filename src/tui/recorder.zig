@@ -248,6 +248,21 @@ test "a flush in the middle of a run of one kind does not start a new piece: the
     try testing.expectError(error.WriteFailed, rig.values.writer.writeAll("1"));
 }
 
+test "after reset, a write of the same kind as the last one starts a new piece and costs it again" {
+    // 次の評価は、履歴の新しい組に書くので、前の評価の続きの断片ではない。
+    var rig: Rig = .{ .h = undefined };
+    rig.start(.{ .output = piece_cost + 6, .stderr = 1000 });
+    defer rig.deinit();
+    try rig.h.begin("");
+    try rig.output.writer.writeAll("abc");
+    try rig.rec.flush();
+    rig.rec.reset();
+    try rig.h.begin("");
+    // 断片の費用を数え直すので、7 バイトは収まらない(数え直さなければ、収まる)。
+    try testing.expectError(error.WriteFailed, rig.output.writer.writeAll("defghij"));
+    try testing.expectEqual(@as(?Stream, .output), rig.rec.overflowed);
+}
+
 test "reset clears the use of the standard error and of the output, so the next evaluation has the whole limit again" {
     var rig: Rig = .{ .h = undefined };
     rig.start(.{ .output = piece_cost + 6, .stderr = piece_cost + 6 });
