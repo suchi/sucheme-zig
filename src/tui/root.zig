@@ -17,6 +17,7 @@ pub const editor_view = @import("editor_view.zig");
 pub const editor_file = @import("editor_file.zig");
 pub const file_pane = @import("file_pane.zig");
 pub const form = @import("form.zig");
+pub const indent = @import("indent.zig");
 
 test {
     std.testing.refAllDecls(@This());

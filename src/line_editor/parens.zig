@@ -27,6 +27,43 @@ pub fn matching(text: []const u8, cursor: usize) ?usize {
     return null;
 }
 
+/// What encloses the end of a text: the innermost open parenthesis, and whether the text ends inside a token.
+pub const Enclosing = struct {
+    /// 閉じていない `(` のうち、最も内側(最後に開いた)ものの位置。無ければ null。
+    open: ?usize,
+    /// 文字列、縦棒の識別子、ブロックコメント、文字の本体のどれかの中で、テキストが終わる。
+    in_token: bool,
+};
+
+/// Returns the innermost parenthesis that `text[0..pos]` leaves open (TUI の編集の欄の字下げ。計画書 0034 の 12c)。
+///
+/// 数える括弧は `matching` と同じである。対応する `(` の無い `)` は、深さを変えない。`pos` が `text.len` を
+/// 超えるときは、`text.len` として扱う。確保はしない。
+pub fn enclosing(text: []const u8, pos: usize) Enclosing {
+    const prefix = text[0..@min(pos, text.len)];
+    // 1回目で、末尾の深さ D を求める。2回目で、深さが D-1 から D に上がった最後の `(` を拾う。
+    // その後の深さは D を下回らないので、それが閉じていない最も内側の `(` である。
+    var depth: usize = 0;
+    var scan: Scanner = .{ .text = prefix };
+    while (scan.next()) |p| switch (p.kind) {
+        .open => depth += 1,
+        .close => depth -|= 1,
+    };
+    const result: Enclosing = .{ .open = null, .in_token = scan.unterminated };
+    if (depth == 0) return result;
+    var level: usize = 0;
+    var candidate: ?usize = null;
+    scan = .{ .text = prefix };
+    while (scan.next()) |p| switch (p.kind) {
+        .open => {
+            level += 1;
+            if (level == depth) candidate = p.index;
+        },
+        .close => level -|= 1,
+    };
+    return .{ .open = candidate, .in_token = result.in_token };
+}
+
 /// A parenthesis outside strings, characters, comments and identifiers.
 const Paren = struct { index: usize, kind: enum { open, close } };
 
@@ -425,6 +462,51 @@ test "a text that ends inside a token leaves the parentheses before it matched" 
     try expectPair("(a) \"x", 0, 2);
     try expectPair("(a) #| (", 0, 2);
     try expectPair("(a) ; (", 0, 2);
+}
+
+fn expectEnclosing(text: []const u8, pos: usize, open: ?usize, in_token: bool) !void {
+    const got = enclosing(text, pos);
+    std.testing.expectEqual(open, got.open) catch |e| {
+        std.debug.print("open of {f} at {d}\n", .{ std.zig.fmtString(text), pos });
+        return e;
+    };
+    try std.testing.expectEqual(in_token, got.in_token);
+}
+
+test "enclosing finds the innermost parenthesis left open before the position" {
+    try expectEnclosing("", 0, null, false);
+    try expectEnclosing("(a b)", 5, null, false);
+    try expectEnclosing("(a b", 4, 0, false);
+    try expectEnclosing("(a (b c", 7, 3, false);
+    // 閉じた内側の括弧のあとは、外側に戻る。
+    try expectEnclosing("(a (b) c", 8, 0, false);
+    try expectEnclosing("(a (b) (c", 9, 7, false);
+    try expectEnclosing("((a) (b)) (c", 12, 10, false);
+    // 位置より後ろは見ない。
+    try expectEnclosing("(a (b) c)", 4, 3, false);
+    try expectEnclosing("(a (b) c)", 1, 0, false);
+    try expectEnclosing("(a (b) c)", 0, null, false);
+    // 位置がテキストを超えるときは、末尾として扱う。
+    try expectEnclosing("(a", 100, 0, false);
+    // 対応する `(` の無い `)` は、深さを変えない。
+    try expectEnclosing(") (a", 4, 2, false);
+    try expectEnclosing("(a)) (b", 7, 5, false);
+    try expectEnclosing("(a)))(b (c)", 11, 5, false);
+    // ベクタの開きは `(` の位置。
+    try expectEnclosing("#(1 2", 5, 1, false);
+}
+
+test "enclosing does not count parentheses in strings, characters and comments, and tells when it ends in a token" {
+    try expectEnclosing("(a \"(b", 6, 0, true);
+    try expectEnclosing("(a \"(\" (b", 9, 7, false);
+    try expectEnclosing("(a #\\( (b", 9, 7, false);
+    try expectEnclosing("(a #\\)", 6, 0, false);
+    try expectEnclosing("(a ; (b\n", 8, 0, false);
+    try expectEnclosing("(a ; (b", 7, 0, false);
+    try expectEnclosing("(a #| (b", 8, 0, true);
+    try expectEnclosing("(a #| (b |# (c", 14, 12, false);
+    try expectEnclosing("(a |(b", 6, 0, true);
+    try expectEnclosing("(a #\\", 5, 0, true);
 }
 
 // `isIncomplete` との照合。
