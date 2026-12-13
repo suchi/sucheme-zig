@@ -83,6 +83,8 @@ pub const Prompt = struct {
     origin_scroll: view.Scroll,
     /// The last search found nothing (the cursor stays at the last match).
     failed: bool = false,
+    /// The cursor is at a match. 一致がまだ無い間の後方の検索は、カーソルの位置から始まる一致を数えない。
+    at_match: bool = false,
 
     pub const Kind = enum { search_forward, search_backward, goto_line };
 };
@@ -235,9 +237,11 @@ pub const Editor = struct {
     pub fn handleKey(self: *Editor, key: Key) Allocator.Error!Action {
         if (self.pasting) return self.handlePasteKey(key);
         if (self.prompt != null) {
-            // 問い合わせはカーソルを横にも動かすので、上下の移動の目標の桁を忘れる。
-            self.goal_col = null;
             if (try self.handlePromptKey(key)) |action| return action;
+            // 問い合わせを閉じたので、状態の行を描き直させる。キー自身が何も変えなくても(割り当ての無いキー、
+            // `Ctrl-X` の前置き)、古い問い合わせが状態の行に残らないようにする。
+            const action = try self.handleKey(key);
+            return if (action == .none) .redraw else action;
         }
         // 貼り付けの始まりは、前置きを取り消して、貼り付けとして扱う(本文がキーとして解釈されないように)。
         if (self.prefix and key != .paste_begin) {
@@ -400,11 +404,13 @@ pub const Editor = struct {
     /// prompt has ended and the key is to be handled as usual.
     ///
     /// 逐次検索の間(行編集の逐次検索と同じ形):
-    /// - 文字: 問い合わせに足し、カーソルの位置(いまの一致か、始めた位置)から、向きに合わせて探す。
+    /// - 文字: 問い合わせに足し、カーソルの位置(いまの一致か、始めた位置)から、向きに合わせて探す。一致がまだ
+    ///   無い後方の検索は、カーソルの位置から始まる一致を数えない(カーソルより前を探す)。
     /// - `Ctrl-S` と `Ctrl-R`: 向きをそれに変えて、次(前)の一致へ。回り込まない。問い合わせが空なら、向きだけ変える。
     /// - `Backspace`: 問い合わせを1文字縮め、始めた位置から探し直す。
     /// - `Enter`: いまの位置で終える。`Ctrl-G` と `Ctrl-C`: 始めた位置とスクロールに戻って終える。
-    /// - それ以外のキー(貼り付けの始まりを含む): いまの位置で終え、そのキーを通常の割り当てで処理する。
+    /// - それ以外のキー(貼り付けの始まりを含む): いまの位置で終え、そのキーを通常の割り当てで処理する。キーが
+    ///   何も変えなくても、状態の行を描き直させる(`handleKey`)。
     ///
     /// 行の番号への移動の間:
     /// - 数字: 足す(`max_line_digits` 桁まで)。`Backspace`: 1桁消す。
@@ -435,7 +441,11 @@ pub const Editor = struct {
                         while (cut > 0 and q[cut] & 0xC0 == 0x80) cut -= 1;
                         self.query.shrinkRetainingCapacity(cut);
                     }
-                    if (p.kind != .goto_line) self.searchFrom(p.origin, p.kind, false);
+                    if (p.kind != .goto_line) {
+                        // 始めた位置には一致が無いとみなして探し直す(後方なら、始めた位置から始まる一致を数えない)。
+                        p.at_match = false;
+                        self.searchFrom(p.origin, p.kind, p.kind == .search_backward);
+                    }
                     return .redraw;
                 },
                 0x13, 0x12 => if (p.kind != .goto_line) { // Ctrl-S, Ctrl-R
@@ -454,7 +464,8 @@ pub const Editor = struct {
                 var tmp: [4]u8 = undefined;
                 const len = std.unicode.utf8Encode(cp, &tmp) catch return .none;
                 try self.query.appendSlice(self.gpa, tmp[0..len]);
-                self.searchFrom(self.buf.cursor, p.kind, false);
+                // いまの一致が伸びるかを見る。一致がまだ無い後方の検索は、カーソルの位置より前を探す(Emacs と同じ)。
+                self.searchFrom(self.buf.cursor, p.kind, p.kind == .search_backward and !p.at_match);
                 return .redraw;
             },
             else => {},
@@ -476,6 +487,7 @@ pub const Editor = struct {
         if (q.len == 0) {
             self.buf.cursor = from;
             p.failed = false;
+            p.at_match = false;
             return;
         }
         const found: ?usize = switch (kind) {
@@ -491,6 +503,7 @@ pub const Editor = struct {
         if (found) |at| {
             self.buf.cursor = at;
             p.failed = false;
+            p.at_match = true;
         } else p.failed = true;
     }
 
@@ -913,8 +926,8 @@ test "Ctrl-X Ctrl-S asks for a save, and Ctrl-S alone begins a search" {
     // 前置きは使われたので、続く `Ctrl-S` は保存にならず、検索を始める。
     try testing.expectEqual(Action.redraw, try feed(&e, "\x13"));
     try expectPrompt("I-search: ", &e);
-    // 検索の間の Ctrl-X は、検索を終えてから前置きになる。
-    try testing.expectEqual(Action.none, try feed(&e, "\x18"));
+    // 検索の間の Ctrl-X は、検索を終えてから前置きになる。状態の行を描き直させる。
+    try testing.expectEqual(Action.redraw, try feed(&e, "\x18"));
     try expectPrompt("", &e);
     try testing.expectEqual(Action.save, try feed(&e, "\x13"));
 }
@@ -1508,6 +1521,58 @@ test "the go-to-line prompt takes only digits, up to its limit, and Ctrl-G leave
     try expectMarked("ab\n|cd", &e);
     try expectPrompt("", &e);
     try testing.expectEqualStrings("ab\ncd", e.text());
+}
+
+test "a key that ends a prompt asks for a redraw even when it does nothing itself, so the old prompt is not left" {
+    // 割り当ての無いキー(PageUp、Ctrl-Q、Alt-x)と、Ctrl-X の前置き。
+    for ([_][]const u8{ "\x1b[5~", "\x11", "\x1bx", "\x18" }) |k| {
+        var e = try fromMarked("|abc");
+        defer e.deinit();
+        _ = try feed(&e, "\x13b");
+        try testing.expectEqual(Action.redraw, try feed(&e, k));
+        try expectPrompt("", &e);
+        try expectMarked("a|bc", &e);
+    }
+    // 行への移動の間の貼り付けは、問い合わせを閉じてから、貼り付けとして入る。
+    var g = try fromMarked("|ab");
+    defer g.deinit();
+    _ = try feed(&g, "\x1bg");
+    try testing.expectEqual(Action.none, try feed(&g, "\x1b[200~X"));
+    try expectPrompt("", &g);
+    try testing.expectEqual(Action.redraw, try feed(&g, "\x1b[201~"));
+    try expectMarked("X|ab", &g);
+}
+
+test "a backward search does not take the match at the cursor where it begins" {
+    var e = try fromMarked("あい|あい");
+    defer e.deinit();
+    _ = try feed(&e, "\x12あ");
+    try expectMarked("|あいあい", &e);
+    try expectPrompt("I-search backward: あ", &e);
+    // 一致のあとで伸ばすときは、いまの一致を数える。
+    _ = try feed(&e, "い");
+    try expectMarked("|あいあい", &e);
+    // Backspace で探し直すときも、始めた位置の一致は数えない。
+    _ = try feed(&e, "\x7f");
+    try expectMarked("|あいあい", &e);
+    // 前方の検索は、始めた位置の一致を数える。
+    var f = try fromMarked("あい|あい");
+    defer f.deinit();
+    _ = try feed(&f, "\x13あ");
+    try expectMarked("あい|あい", &f);
+}
+
+test "shrinking a failed query to nothing brings back the plain label" {
+    var e = try fromMarked("|abc");
+    defer e.deinit();
+    _ = try feed(&e, "\x13zz");
+    try expectPrompt("Failing I-search: zz", &e);
+    _ = try feed(&e, "\x7f\x7f");
+    try expectPrompt("I-search: ", &e);
+    var b = try fromMarked("abc|");
+    defer b.deinit();
+    _ = try feed(&b, "\x12zz\x7f\x7f");
+    try expectPrompt("I-search backward: ", &b);
 }
 
 test "setText ends a prompt, and the text is never changed by one" {
