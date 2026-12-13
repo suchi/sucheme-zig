@@ -12,7 +12,7 @@
 //! - 移動: `Ctrl-B` `Ctrl-F` と左右の矢印(1文字)、`Alt-B` `Alt-F`(単語)、`Ctrl-A` `Ctrl-E` と `Home`
 //!   `End`(行頭と行末)、`Ctrl-P` `Ctrl-N` と上下の矢印(上下の行)、`Alt-V` `Ctrl-V`(1画面ぶん上下)、
 //!   `Alt-<` `Alt->`(テキストの先頭と末尾)。
-//! - 編集: 文字の入力、`Enter`(改行を入れる)、`Tab`(タブを入れる)、`Backspace`、`Ctrl-D` と `Delete`
+//! - 編集: 文字の入力、`Enter`(改行を入れ、次の行を `indent.zig` の規則で字下げする。12c)、`Tab`(タブを入れる)、`Backspace`、`Ctrl-D` と `Delete`
 //!   (カーソルの文字を消す)、`Ctrl-T`(入れ替え)。
 //! - 切り取りと貼り付け: `Ctrl-K` `Ctrl-U` `Ctrl-W` `Alt-D` `Alt-Backspace`、`Ctrl-Y` `Alt-Y`。
 //! - 取り消し: `Ctrl-_`。
@@ -23,7 +23,8 @@
 //!
 //! 行編集との違い: `Enter` は確定せずに改行を入れ、`Tab` は補完せずにタブを入れ、`Ctrl-D` は空のテキストでも
 //! 終わりにしない。上下の移動は、先頭と末尾の行で止まる(履歴を呼び出さない)。桁は、タブ位置で数える
-//! (`editor_view.zig`)。
+//! (`editor_view.zig`)。カーソルの隣の括弧に対応する括弧は、行編集と同じ規則(`line_editor/parens.zig` の
+//! `matching`)で求め、`draw` が反転して描く(12c)。
 
 const std = @import("std");
 const buffer = @import("../line_editor/buffer.zig");
@@ -31,6 +32,8 @@ const undo_mod = @import("../line_editor/undo.zig");
 const kill_ring = @import("../line_editor/kill_ring.zig");
 const keys = @import("../line_editor/keys.zig");
 const view = @import("editor_view.zig");
+const indent = @import("indent.zig");
+const parens = @import("../line_editor/parens.zig");
 
 const Allocator = std.mem.Allocator;
 const Buffer = buffer.Buffer;
@@ -87,6 +90,9 @@ pub const Editor = struct {
     scroll: view.Scroll = .{},
     /// The rows of the pane at the last `draw`. `Ctrl-V` and `Alt-V` move by this, less one.
     page_rows: usize = 1,
+    /// Whether `draw` shows the parenthesis that matches the one next to the cursor.
+    /// 焦点の無い欄では、カーソルがそこに無いので、呼び出し側が偽にする(`file_pane.zig`)。
+    show_match: bool = true,
     /// `Ctrl-X` was the last key.
     prefix: bool = false,
     /// Between the marks of a bracketed paste.
@@ -189,6 +195,7 @@ pub const Editor = struct {
         return view.draw(w, .{
             .text = self.buf.text(),
             .cursor = self.buf.cursor,
+            .highlight = if (self.show_match) parens.matching(self.buf.text(), self.buf.cursor) else null,
             .scroll = self.scroll,
             .top_row = top_row,
             .rows = rows,
@@ -270,8 +277,7 @@ pub const Editor = struct {
                 self.kill.breakChain();
             },
             0x0A, 0x0D => { // Enter
-                if (!self.fits(1)) return .none;
-                try check(self.undo.insertSlice(&self.buf, "\n"));
+                if (!try self.newlineAndIndent()) return .none;
                 self.kill.breakChain();
             },
             0x0B => try check(self.kill.killToEnd(&self.buf, &self.undo)), // Ctrl-K
@@ -381,6 +387,43 @@ pub const Editor = struct {
             return;
         }
         try self.paste_text.appendSlice(self.gpa, s);
+    }
+
+    /// Breaks the line at the cursor and indents the new line (計画書 0034 の決定4)。
+    ///
+    /// カーソルの前後の空白とタブ(同じ行の中)を取り除いてから、改行と字下げの空白を入れる。全体を1つの取り消しの
+    /// 記録にする。カーソルが文字列などの字句の中にあるときは、何も取り除かず、改行だけを入れる(中身を変えない)。
+    /// `#\ `(空白の文字)の空白も取り除かない。上限に入らなければ、何も変えずに偽を返す。
+    fn newlineAndIndent(self: *Editor) Allocator.Error!bool {
+        const t = self.buf.text();
+        const cur = self.buf.cursor;
+        var start = cur;
+        var end = cur;
+        if (!parens.enclosing(t, cur).in_token) {
+            while (start > 0 and isBlank(t[start - 1])) start -= 1;
+            if (start < cur and isCharacterPrefix(t, start)) start += 1;
+            while (end < t.len and isBlank(t[end])) end += 1;
+        }
+        const col = indent.column(t, start);
+        const removed = end - start;
+        if (1 + col > removed and !self.fits(1 + col - removed)) return false;
+        const s = try self.gpa.alloc(u8, 1 + col);
+        defer self.gpa.free(s);
+        s[0] = '\n';
+        @memset(s[1..], ' ');
+        try check(self.undo.replaceRange(&self.buf, .{ .start = start, .end = end }, s));
+        return true;
+    }
+
+    /// Whether the text just before `pos` is `#\`, so that the blank at `pos` is the character `#\ `.
+    /// `#\\`(バックスラッシュの文字)のあとの空白は区切りなので、当たらない。
+    fn isCharacterPrefix(t: []const u8, pos: usize) bool {
+        if (pos < 2 or t[pos - 1] != '\\' or t[pos - 2] != '#') return false;
+        return !(pos >= 3 and t[pos - 3] == '\\');
+    }
+
+    fn isBlank(c: u8) bool {
+        return c == ' ' or c == '\t';
     }
 
     /// Whether `n` more bytes keep the text within the limit.
@@ -504,10 +547,83 @@ test "typing, Enter and Tab insert text, and nothing is accepted or completed" {
     var e = try fromMarked("|");
     defer e.deinit();
     try testing.expectEqual(Action.redraw, try feed(&e, "(f\rab\tc"));
-    try expectMarked("(f\nab\tc|", &e);
+    try expectMarked("(f\n ab\tc|", &e);
     // `LF` の Enter も改行を入れる。
     _ = try feed(&e, "\n");
-    try expectMarked("(f\nab\tc\n|", &e);
+    try expectMarked("(f\n ab\tc\n |", &e);
+}
+
+test "Enter indents the new line by the rule of the indent module, and one undo removes the break and the spaces" {
+    var e = try fromMarked("|");
+    defer e.deinit();
+    _ = try feed(&e, "(define (sq x)\r(* x x))\r");
+    try expectMarked("(define (sq x)\n  (* x x))\n|", &e);
+    _ = try feed(&e, "(display (sq 3)\r\"a\r");
+    // 文字列の中の改行は、字下げしない。
+    try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)\n         \"a\n|", &e);
+    _ = try feed(&e, "\x1f");
+    try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)\n         \"a|", &e);
+    _ = try feed(&e, "\x1f");
+    try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)\n         |", &e);
+    // 改行と字下げの空白は、1回の取り消しで消える。
+    _ = try feed(&e, "\x1f");
+    try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)|", &e);
+}
+
+test "Enter in the middle of a line drops the blanks around the cursor before it indents" {
+    const cases = [_]struct { start: []const u8, want: []const u8 }{
+        // 後ろの空白は、字下げの前に消える(`b` は規則の桁に来る)。
+        .{ .start = "(f a| b)", .want = "(f a\n   |b)" },
+        // 前の空白は、前の行の末尾に残らない。
+        .{ .start = "(f a |b)", .want = "(f a\n   |b)" },
+        .{ .start = "(f a \t |\t b)", .want = "(f a\n   |b)" },
+        // 本体を持つ形の名前のあとの空白も消える。
+        .{ .start = "(define   |x)", .want = "(define\n  |x)" },
+        // 空白だけの行は、空になる。
+        .{ .start = "(a\n   |", .want = "(a\n\n |" },
+        // 文字列の中の空白は、消さない。
+        .{ .start = "(f \"a | b\")", .want = "(f \"a \n| b\")" },
+        // 空白の文字(`#\ `)の空白は、消さない。
+        .{ .start = "(f #\\ |)", .want = "(f #\\ \n   |)" },
+        .{ .start = "(f #\\   |)", .want = "(f #\\ \n   |)" },
+        // バックスラッシュの文字(`#\\`)のあとの空白は、区切りなので消す。
+        .{ .start = "(f #\\\\ |)", .want = "(f #\\\\\n   |)" },
+    };
+    for (cases) |c| {
+        var e = try fromMarked(c.start);
+        defer e.deinit();
+        _ = try feed(&e, "\r");
+        try expectMarked(c.want, &e);
+        // 1回の取り消しで、元に戻る。
+        _ = try feed(&e, "\x1f");
+        try expectMarked(c.start, &e);
+    }
+}
+
+test "Enter is refused when the line break and its indentation do not fit" {
+    var e = try fromMarked("|");
+    defer e.deinit();
+    e.limit = 6;
+    _ = try feed(&e, "(let");
+    // 改行と2桁の字下げで 7 バイトになるので、断る。
+    try testing.expectEqual(Action.none, try feed(&e, "\r"));
+    try expectMarked("(let|", &e);
+    _ = try feed(&e, "\x7f\x7f");
+    _ = try feed(&e, "\r");
+    try expectMarked("(l\n |", &e);
+}
+
+test "draw shows the parenthesis that matches the one next to the cursor, unless the match is turned off" {
+    var e = try fromMarked("(a (b))|");
+    defer e.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try e.draw(&out.writer, 1, 1, 20);
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 \x1b[7m(\x1b[27ma (b))", out.written());
+    out.clearRetainingCapacity();
+    e.show_match = false;
+    _ = try e.draw(&out.writer, 1, 1, 20);
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 (a (b))", out.written());
 }
 
 test "Ctrl-D and Delete remove the character at the cursor, and Ctrl-D on an empty text does not end anything" {

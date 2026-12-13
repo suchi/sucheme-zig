@@ -153,6 +153,9 @@ pub fn follow(text: []const u8, cursor: usize, scroll: Scroll, rows: usize, cols
 pub const View = struct {
     text: []const u8,
     cursor: usize,
+    /// The byte position of a character to draw in reverse video (the matching parenthesis. 計画書 0034 の 12c)。
+    /// 欄の外(上下に外れた行、左右に外れた桁、`$` の印の下)にあれば、描かない。文字の先頭でなければ、何も強調しない。
+    highlight: ?usize = null,
     scroll: Scroll,
     /// The screen row of the top of the pane, counted from 1.
     top_row: usize,
@@ -185,7 +188,8 @@ pub fn draw(w: *std.Io.Writer, view: View) std.Io.Writer.Error!Cursor {
             try w.print("{d} ", .{n});
         }
         const e = lineEndFrom(text, s);
-        try drawLine(w, text[s..e], view.scroll.left, text_cols);
+        const mark: ?usize = if (view.highlight) |h| (if (h >= s and h < e) h - s else null) else null;
+        try drawLine(w, text[s..e], view.scroll.left, text_cols, mark);
         start = if (e < text.len) e + 1 else null;
     }
     const line = lineIndex(text, view.cursor);
@@ -196,8 +200,9 @@ pub fn draw(w: *std.Io.Writer, view: View) std.Io.Writer.Error!Cursor {
     return .{ .row = view.top_row + row_off, .col = 1 + g + col_off };
 }
 
-/// Writes the part of `line` that is seen from column `left`, in `text_cols` columns.
-fn drawLine(w: *std.Io.Writer, line: []const u8, left: usize, text_cols: usize) std.Io.Writer.Error!void {
+/// Writes the part of `line` that is seen from column `left`, in `text_cols` columns, with the character that
+/// starts at byte `mark` of the line in reverse video.
+fn drawLine(w: *std.Io.Writer, line: []const u8, left: usize, text_cols: usize, mark: ?usize) std.Io.Writer.Error!void {
     if (text_cols == 0) return;
     // 右端を超えるかは、見える範囲の終わりまで数えれば分かる(行の全体は走査しない)。幅0の文字だけが
     // 残るときは、超えない。
@@ -231,7 +236,11 @@ fn drawLine(w: *std.Io.Writer, line: []const u8, left: usize, text_cols: usize) 
             continue;
         }
         if (out + c > avail) break;
+        // 反転は、文字の分の桁だけを覆い、桁を足さない(行編集の `render.zig` と同じ)。
+        const reverse = mark == from;
+        if (reverse) try w.writeAll("\x1b[7m");
         try writeGlyph(w, line[from..i], d.cp, c);
+        if (reverse) try w.writeAll("\x1b[27m");
         out += c;
     }
     if (overflow) {
@@ -473,6 +482,42 @@ test "the empty last line after a final newline gets its number" {
     defer d.deinit();
     try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 a\x1b[2;1H\x1b[K2 \x1b[3;1H\x1b[K", d.text);
     try testing.expectEqual(Cursor{ .row = 2, .col = 3 }, d.cursor);
+}
+
+test "the highlighted character is wrapped in reverse video, also on a later line" {
+    const d = try drawn(.{ .text = "(a\n b)", .cursor = 0, .highlight = 5, .scroll = .{}, .top_row = 1, .rows = 2, .cols = 20 });
+    defer d.deinit();
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 (a\x1b[2;1H\x1b[K2  b\x1b[7m)\x1b[27m", d.text);
+    // 反転は桁を足さないので、カーソルの位置は変わらない。
+    try testing.expectEqual(Cursor{ .row = 1, .col = 3 }, d.cursor);
+}
+
+test "a highlight outside the pane is not drawn, and the rows are drawn as without it" {
+    // 開き括弧が欄の上(スクロールで外れた行)にある。
+    const text = "(define (f x)\n  (g x)\n  x)";
+    const plain = try drawn(.{ .text = text, .cursor = text.len, .scroll = .{ .top = 1 }, .top_row = 3, .rows = 2, .cols = 20 });
+    defer plain.deinit();
+    const above = try drawn(.{ .text = text, .cursor = text.len, .highlight = 0, .scroll = .{ .top = 1 }, .top_row = 3, .rows = 2, .cols = 20 });
+    defer above.deinit();
+    try testing.expectEqualStrings(plain.text, above.text);
+    try testing.expectEqual(plain.cursor, above.cursor);
+    // 欄の下の行。
+    const below = try drawn(.{ .text = text, .cursor = 0, .highlight = text.len - 1, .scroll = .{}, .top_row = 1, .rows = 2, .cols = 20 });
+    defer below.deinit();
+    try testing.expect(std.mem.indexOf(u8, below.text, "\x1b[7m") == null);
+    // 左に外れた桁と、`$` の印の下の桁と、右に外れた桁。
+    const wide = "(abcdefghij)";
+    for ([_]usize{ 0, 6, 11 }) |h| {
+        const cut = try drawn(.{ .text = wide, .cursor = 2, .highlight = h, .scroll = .{ .left = 1 }, .top_row = 1, .rows = 1, .cols = 8 });
+        defer cut.deinit();
+        try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 abcde$", cut.text);
+    }
+    // 範囲の外の位置と、文字の途中の位置も、何も強調しない。
+    for ([_]usize{ 100, 2 }) |h| {
+        const odd = try drawn(.{ .text = "(あ)", .cursor = 0, .highlight = h, .scroll = .{}, .top_row = 1, .rows = 1, .cols = 20 });
+        defer odd.deinit();
+        try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 (あ)", odd.text);
+    }
 }
 
 test "a screen with no columns only clears its rows" {
