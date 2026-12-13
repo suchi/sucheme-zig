@@ -41,6 +41,11 @@ pub const Recorder = struct {
     /// What has been written since the last `flush`, all of `pending_kind`.
     pending: std.ArrayList(u8) = .empty,
     pending_kind: Kind = .output,
+    /// Whether this evaluation has started a piece of `pending_kind` that a write of the same kind continues.
+    ///
+    /// Why: 評価の途中の `flush`(12a の描き直し)で `pending` が空になっても、同じ種別の続きは同じ断片である。
+    /// 費用を数え直すと、同じ出力が、描き直しの回数で上限に当たるかどうかが変わる。`reset` で降ろす。
+    piece_open: bool = false,
     /// The limit that stopped a write, or null. Cleared by `reset`.
     overflowed: ?Stream = null,
 
@@ -57,6 +62,7 @@ pub const Recorder = struct {
         self.used_output = 0;
         self.used_stderr = 0;
         self.overflowed = null;
+        self.piece_open = false;
     }
 
     /// Moves what is pending into the newest entry of the history.
@@ -72,7 +78,7 @@ pub const Recorder = struct {
         const stream: Stream = if (kind == .stderr) .stderr else .output;
         const used = if (stream == .stderr) &self.used_stderr else &self.used_output;
         const limit = if (stream == .stderr) self.limits.stderr else self.limits.output;
-        const starts_piece = self.pending.items.len == 0 or self.pending_kind != kind;
+        const starts_piece = !self.piece_open or self.pending_kind != kind;
         if (self.pending.items.len > 0 and self.pending_kind != kind) self.flush() catch return error.WriteFailed;
         const cost: usize = if (starts_piece) piece_cost else 0;
         const room = limit -| (used.* +| cost);
@@ -83,6 +89,7 @@ pub const Recorder = struct {
         }
         used.* += cost + fit;
         self.pending_kind = kind;
+        self.piece_open = true;
         self.pending.appendSlice(self.gpa, bytes[0..fit]) catch return error.WriteFailed;
         if (fit < bytes.len) {
             self.overflowed = stream;
@@ -220,6 +227,25 @@ test "a change of kind costs a piece, so alternating one-byte writes reach the l
     try testing.expect(failed);
     // 1断片は 64 + 1 バイトを数える。3つで 195、4つ目は 260 になり、上限の 256 を超える。
     try testing.expectEqual(@as(usize, 3), i);
+}
+
+test "a flush in the middle of a run of one kind does not start a new piece: the run costs one piece and stays one part" {
+    // 評価の途中の描き直し(12a)は、区切りごとに flush する。flush で断片の費用を数え直すと、同じ出力が、
+    // 描き直しの回数によって上限に当たったり当たらなかったりする。
+    var rig: Rig = .{ .h = undefined };
+    rig.start(.{ .output = piece_cost + 6, .stderr = 1000 });
+    defer rig.deinit();
+    try rig.h.begin("");
+    try rig.output.writer.writeAll("abc");
+    try rig.rec.flush();
+    try rig.output.writer.writeAll("def");
+    try rig.rec.flush();
+    try testing.expectEqual(@as(?Stream, null), rig.rec.overflowed);
+    const parts = rig.h.last().?.parts.items;
+    try testing.expectEqual(@as(usize, 1), parts.len);
+    try testing.expectEqualStrings("abcdef", parts[0].text);
+    // 種別が変われば、flush のあとでも、新しい断片である。
+    try testing.expectError(error.WriteFailed, rig.values.writer.writeAll("1"));
 }
 
 test "reset clears the use of the standard error and of the output, so the next evaluation has the whole limit again" {
