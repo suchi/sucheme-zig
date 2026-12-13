@@ -553,11 +553,11 @@ test "Enter indents the new line by the rule of the indent module, and one undo 
     try expectMarked("(define (sq x)\n  (* x x))\n|", &e);
     _ = try feed(&e, "(display (sq 3)\r\"a\r");
     // 文字列の中の改行は、字下げしない。
-    try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)\n \"a\n|", &e);
+    try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)\n         \"a\n|", &e);
     _ = try feed(&e, "\x1f");
-    try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)\n \"a|", &e);
+    try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)\n         \"a|", &e);
     _ = try feed(&e, "\x1f");
-    try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)\n |", &e);
+    try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)\n         |", &e);
     // 改行と字下げの空白は、1回の取り消しで消える。
     _ = try feed(&e, "\x1f");
     try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)|", &e);
@@ -566,10 +566,10 @@ test "Enter indents the new line by the rule of the indent module, and one undo 
 test "Enter in the middle of a line drops the blanks around the cursor before it indents" {
     const cases = [_]struct { start: []const u8, want: []const u8 }{
         // 後ろの空白は、字下げの前に消える(`b` は規則の桁に来る)。
-        .{ .start = "(f a| b)", .want = "(f a\n |b)" },
+        .{ .start = "(f a| b)", .want = "(f a\n   |b)" },
         // 前の空白は、前の行の末尾に残らない。
-        .{ .start = "(f a |b)", .want = "(f a\n |b)" },
-        .{ .start = "(f a \t |\t b)", .want = "(f a\n |b)" },
+        .{ .start = "(f a |b)", .want = "(f a\n   |b)" },
+        .{ .start = "(f a \t |\t b)", .want = "(f a\n   |b)" },
         // 字下げの桁は、前の空白を除いたテキストで決まる。
         .{ .start = "(define   |x)", .want = "(define\n  |x)" },
         // 空白だけの行は、空になる。
@@ -577,8 +577,8 @@ test "Enter in the middle of a line drops the blanks around the cursor before it
         // 文字列の中の空白は、消さない。
         .{ .start = "(f \"a | b\")", .want = "(f \"a \n| b\")" },
         // 空白の文字(`#\ `)の空白は、消さない。
-        .{ .start = "(f #\\ |)", .want = "(f #\\ \n |)" },
-        .{ .start = "(f #\\   |)", .want = "(f #\\ \n |)" },
+        .{ .start = "(f #\\ |)", .want = "(f #\\ \n   |)" },
+        .{ .start = "(f #\\   |)", .want = "(f #\\ \n   |)" },
     };
     for (cases) |c| {
         var e = try fromMarked(c.start);
