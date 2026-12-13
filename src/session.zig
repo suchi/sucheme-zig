@@ -68,6 +68,16 @@ pub const Options = struct {
     environ: ?*const std.process.Environ.Map = null,
 };
 
+/// What a session calls between two slices of an evaluation (ADR-0063).
+///
+/// 表示の層が、評価の途中で画面を描き直すために渡す(スライス 12a)。呼ぶのは、`eval_step_budget` の歩を走らせた
+/// 区切りが、評価の終わりでないときだけで、評価の最初と最後には呼ばない。呼ばれた側は、同じ `Session` の評価、
+/// 継続行の保留、問い合わせを呼ばない(評価の途中の状態を見る)。評価を止めたいときは、`interruptRequest` を立てる。
+pub const Pause = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque) void,
+};
+
 /// How `Session.eval` ended, when it did not fail to write.
 pub const Outcome = union(enum) {
     /// Every datum was evaluated.
@@ -101,6 +111,8 @@ incremental: sucheme.IncrementalCheck,
 /// 継続行の保留。エントリ層は確保を起動と終了に限るので、固定長にする。
 pending: [max_input]u8,
 kept: usize,
+/// 評価の区切りごとに呼ぶ口(`setPause`)。null なら、区切りで呼ばない。
+pause: ?Pause,
 
 // 型そのものがこのファイルである(`sucheme.Session`)。型の名前の下に、次の宣言が並ぶ。
 
@@ -119,6 +131,7 @@ pub fn init(self: *Session, gpa: std.mem.Allocator, options: Options) error{OutO
     self.interp.console_out = options.console_out;
     self.incremental = .init(gpa);
     self.kept = 0;
+    self.pause = null;
 }
 
 pub fn deinit(self: *Session) void {
@@ -133,6 +146,13 @@ pub fn deinit(self: *Session) void {
 /// 機械が1歩ごとに見て、評価だけを捨てる(`Outcome.interrupted`)。
 pub fn interruptRequest(self: *Session) *std.atomic.Value(bool) {
     return &self.interp.ctx.interrupt;
+}
+
+/// Sets what the session calls between the slices of the evaluations that follow, or null for nothing.
+///
+/// 既存の評価の入口(`eval`、`evalPending`、`evalFrom`)の形と出力は変えない。口は、外すまで、どの入口の評価にも効く。
+pub fn setPause(self: *Session, pause: ?Pause) void {
+    self.pause = pause;
 }
 
 /// Adds `line` and the newline `takeDelimiter` dropped to the pending input, and says whether it is closed.
@@ -195,7 +215,7 @@ pub fn evalPending(self: *Session, out: *std.Io.Writer) error{WriteFailed}!Outco
 /// 書き手の持ち主が決める。
 pub fn eval(self: *Session, source: []const u8, out: *std.Io.Writer) error{WriteFailed}!Outcome {
     _ = self.arena.reset(.retain_capacity);
-    const end = evalInSlices(&self.interp, self.arena.allocator(), source, out, eval_step_budget) catch |e| switch (e) {
+    const end = evalInSlices(&self.interp, self.arena.allocator(), source, out, eval_step_budget, self.pause) catch |e| switch (e) {
         error.WriteFailed => return error.WriteFailed,
         error.Exited => return .{ .exited = self.interp.ctx.exit_code },
         else => return .failed,
@@ -279,12 +299,13 @@ const EvalEnd = enum {
 ///
 /// 出力、誤り、`diagnostic` は `evalPrint` と同じである。機械が割り込みの印(`Context.interrupt`)を
 /// 見て `interrupted` で戻ったら、評価だけを捨てて(`abortEval`)`.interrupted` を返す。定義は
-/// 残り、`dynamic-wind` の `after` は走らず、`guard` は捕まえない(ADR-0057)。
-fn evalInSlices(interp: *sucheme.Interpreter, arena: std.mem.Allocator, source: []const u8, out: *std.Io.Writer, budget: u64) sucheme.Error!EvalEnd {
+/// 残り、`dynamic-wind` の `after` は走らず、`guard` は捕まえない(ADR-0057)。`pause` があれば、続きのある
+/// 区切りのあとに呼ぶ。
+fn evalInSlices(interp: *sucheme.Interpreter, arena: std.mem.Allocator, source: []const u8, out: *std.Io.Writer, budget: u64, pause: ?Pause) sucheme.Error!EvalEnd {
     try interp.beginEval(arena, source, out);
     while (true) switch (try interp.stepEval(budget)) {
         .done => return .finished,
-        .more => {},
+        .more => if (pause) |p| p.func(p.ctx),
         .interrupted => {
             interp.abortEval();
             return .interrupted;
@@ -322,7 +343,7 @@ fn evaluated(source: []const u8, budget: ?u64) !Evaluated {
     var ended: []const u8 = "ok";
     var failed: ?sucheme.Error = null;
     if (budget) |b| {
-        _ = evalInSlices(&interp, arena.allocator(), source, &out.writer, b) catch |e| {
+        _ = evalInSlices(&interp, arena.allocator(), source, &out.writer, b, null) catch |e| {
             failed = e;
         };
     } else interp.evalPrint(arena.allocator(), source, &out.writer) catch |e| {
@@ -375,6 +396,71 @@ test "an evaluation longer than one slice gives control back after eval_step_bud
     while (try interp.stepEval(eval_step_budget) == .more) rounds += 1;
     try std.testing.expect(rounds > 1);
     try std.testing.expectEqualStrings("200000\n", out.written());
+}
+
+/// A pause for the tests: counts the calls, and keeps a copy of what the evaluation had written at the first one.
+const CountPauses = struct {
+    calls: usize = 0,
+    seen: *std.Io.Writer.Allocating,
+    first: ?[]u8 = null,
+
+    fn pause(ctx: *anyopaque) void {
+        const self: *CountPauses = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        if (self.first == null) self.first = std.testing.allocator.dupe(u8, self.seen.written()) catch null;
+    }
+
+    fn deinit(self: *CountPauses) void {
+        if (self.first) |f| std.testing.allocator.free(f);
+    }
+};
+
+test "a pause set with setPause is called between the slices of a long evaluation, and sees what was written so far" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var count: CountPauses = .{ .seen = &out };
+    defer count.deinit();
+    session.setPause(.{ .ctx = &count, .func = CountPauses.pause });
+    const outcome = try session.eval("(import (scheme write)) (display \"first\") (let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) i))", &out.writer);
+    try std.testing.expectEqual(.finished, outcome);
+    // 出力は、口の無い評価と同じである。
+    try std.testing.expectEqualStrings("first200000\n", out.written());
+    // 20 万回の周回は、1区切り(1 万歩)に収まらない。最初の呼び出しの時点で、先の出力は書かれている。
+    try std.testing.expect(count.calls > 1);
+    try std.testing.expectEqualStrings("first", count.first.?);
+    // 1区切りに収まる評価では、呼ばない。最後の区切りのあとにも呼ばない。
+    const before = count.calls;
+    try std.testing.expectEqual(.finished, try session.eval("(+ 1 2)", &out.writer));
+    try std.testing.expectEqual(before, count.calls);
+    // 外した口は、呼ばない。
+    session.setPause(null);
+    try std.testing.expectEqual(.finished, try session.eval("(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) i))", &out.writer));
+    try std.testing.expectEqual(before, count.calls);
+}
+
+test "the number of pauses is the number of slices less one" {
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var count: CountPauses = .{ .seen = &out };
+    defer count.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // 1歩ずつ区切ると、歩数から1を引いた回数だけ呼ぶ。歩数は、口の無い評価で数える。
+    const source = "(let loop ((i 0)) (if (< i 3) (loop (+ i 1)) i))";
+    var slices: usize = 0;
+    try session.interp.beginEval(arena.allocator(), source, &out.writer);
+    while (true) {
+        slices += 1;
+        if (try session.interp.stepEval(1) != .more) break;
+    }
+    try std.testing.expectEqual(.finished, try evalInSlices(&session.interp, arena.allocator(), source, &out.writer, 1, .{ .ctx = &count, .func = CountPauses.pause }));
+    try std.testing.expectEqual(slices - 1, count.calls);
 }
 
 /// A writer that, once it is given `trigger`, sets the interrupt request of the session; it keeps what it was given.
@@ -432,7 +518,7 @@ test "a request in interruptRequest stops the evaluation only: definitions stay,
         defer t.deinit();
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        const end = try evalInSlices(&session.interp, arena.allocator(), "(import (scheme base) (scheme write)) (define a 1) (dynamic-wind (lambda () (display \"in \")) (lambda () (guard (e (#t (display \"caught \"))) (display \"go\") (let loop () (loop)))) (lambda () (display \" after\")))", &t.interface, budget);
+        const end = try evalInSlices(&session.interp, arena.allocator(), "(import (scheme base) (scheme write)) (define a 1) (dynamic-wind (lambda () (display \"in \")) (lambda () (guard (e (#t (display \"caught \"))) (display \"go\") (let loop () (loop)))) (lambda () (display \" after\")))", &t.interface, budget, null);
         try std.testing.expectEqual(.interrupted, end);
         // `after` も、`guard` の節も走らない。
         try std.testing.expectEqualStrings("in go", t.seen.written());
@@ -442,7 +528,7 @@ test "a request in interruptRequest stops the evaluation only: definitions stay,
         // 定義は残り、次の評価は、止められずに最後まで進む。
         var after: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer after.deinit();
-        try std.testing.expectEqual(.finished, try evalInSlices(&session.interp, arena.allocator(), "a (+ 1 2)", &after.writer, budget));
+        try std.testing.expectEqual(.finished, try evalInSlices(&session.interp, arena.allocator(), "a (+ 1 2)", &after.writer, budget, null));
         try std.testing.expectEqualStrings("1\n3\n", after.written());
     }
 }
