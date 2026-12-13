@@ -2886,6 +2886,21 @@ test "what the program left unread is dropped when the evaluation ends, so the n
     try r.rig.expectLast("(read-line)\n", &.{ .{ .typed, "next\n" }, .{ .value, "\"next\"\n" } });
 }
 
+test "a line longer than the buffer of the reader is read whole, and its unread rest is dropped as well" {
+    var r: InputRig = .{};
+    const long: [150]u8 = @splat('a');
+    try r.start(long ++ "\r" ++ long ++ "\rnext\r", null);
+    defer r.deinit();
+    try testing.expectEqual(@as(?u8, null), try r.eval("(import (scheme base))"));
+    // 読み手のバッファ(64 バイト)より長い行も、続けて読めば全体を読める。
+    try testing.expectEqual(@as(?u8, null), try r.eval("(list (read-char) (string-length (read-line)))"));
+    try r.rig.expectLast("(list (read-char) (string-length (read-line)))\n", &.{ .{ .typed, long ++ "\n" }, .{ .value, "(#\\a 149)\n" } });
+    // 1文字だけ読んだ評価のあと、バッファに入りきらなかった行の残りも捨てる。
+    try testing.expectEqual(@as(?u8, null), try r.eval("(read-char)"));
+    try testing.expectEqual(@as(?u8, null), try r.eval("(read-line)"));
+    try r.rig.expectLast("(read-line)\n", &.{ .{ .typed, "next\n" }, .{ .value, "\"next\"\n" } });
+}
+
 test "Ctrl-D on an empty input line is the end for that read only, and the next read asks again" {
     var r: InputRig = .{};
     try r.start("\x04" ++ "again\r", null);
