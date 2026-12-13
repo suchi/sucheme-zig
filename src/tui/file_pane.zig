@@ -73,6 +73,8 @@ pub const FilePane = struct {
     /// Draws the pane in `area`, `cols` wide, with its status row, and returns where its cursor is on the screen.
     /// カーソルは動かさない(欄を描いたあと、どこに置くかは呼び出し側が決める)。
     pub fn draw(self: *FilePane, w: *std.Io.Writer, area: screen.EditorArea, cols: usize) std.Io.Writer.Error!view.Cursor {
+        // 対応する括弧は、キーが欄に来ているときだけ示す(焦点の無い欄には、カーソルが無い)。
+        self.editor.show_match = self.focused;
         const at = try self.editor.draw(w, area.top, area.rows, cols);
         if (area.status_row != 0) try writeStatus(w, area.status_row, cols, self.status());
         return at;
@@ -284,4 +286,21 @@ test "the status of a pane counts the line and the display column of the cursor 
     defer quiet.deinit();
     _ = try pane.draw(&quiet.writer, .{ .top = 1, .rows = 1, .status_row = 0 }, 20);
     try testing.expect(std.mem.indexOf(u8, quiet.written(), "a.scm") == null);
+}
+
+test "the matching parenthesis is shown only while the pane has the keys" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.scm", .data = "(a)" });
+    var pane = try FilePane.open(testing.allocator, testing.io, tmp.dir, "a.scm");
+    defer pane.deinit();
+    pane.editor.buf.cursor = 3;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try pane.draw(&out.writer, .{ .top = 1, .rows = 1, .status_row = 0 }, 20);
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 \x1b[7m(\x1b[27ma)", out.written());
+    out.clearRetainingCapacity();
+    pane.focused = false;
+    _ = try pane.draw(&out.writer, .{ .top = 1, .rows = 1, .status_row = 0 }, 20);
+    try testing.expectEqualStrings("\x1b[1;1H\x1b[K1 (a)", out.written());
 }

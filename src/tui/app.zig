@@ -1838,7 +1838,8 @@ test "with a file, the editor pane and its status row are drawn above the histor
     defer term.finish();
     const frame = out.written();
     // 24 行: 編集の欄 1〜10 行目、状態の行 11 行目、履歴の欄 12〜20 行目、区切り線 21 行目、入力欄 22〜24 行目。
-    try testing.expect(std.mem.indexOf(u8, frame, "\x1b[1;1H\x1b[K1 (define x 1)") != null);
+    // カーソルは `(` の上にあるので、対応する `)` が反転する(12c)。
+    try testing.expect(std.mem.indexOf(u8, frame, "\x1b[1;1H\x1b[K1 (define x 1\x1b[7m)\x1b[27m") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "\x1b[11;1H== a.scm L1 C1 ==") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "\x1b[20;1H=> 2\x1b[K") != null);
     // 描いたあと、カーソルは入力欄の先頭にある(行編集がそこから描く)。
