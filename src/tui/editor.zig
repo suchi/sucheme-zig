@@ -277,14 +277,7 @@ pub const Editor = struct {
                 self.kill.breakChain();
             },
             0x0A, 0x0D => { // Enter
-                // 改行と、次の行の字下げの空白を、1つの記録として入れる(計画書 0034 の決定4)。
-                const col = indent.column(self.buf.text(), self.buf.cursor);
-                if (!self.fits(1 + col)) return .none;
-                const s = try self.gpa.alloc(u8, 1 + col);
-                defer self.gpa.free(s);
-                s[0] = '\n';
-                @memset(s[1..], ' ');
-                try check(self.undo.insertSlice(&self.buf, s));
+                if (!try self.newlineAndIndent()) return .none;
                 self.kill.breakChain();
             },
             0x0B => try check(self.kill.killToEnd(&self.buf, &self.undo)), // Ctrl-K
@@ -394,6 +387,36 @@ pub const Editor = struct {
             return;
         }
         try self.paste_text.appendSlice(self.gpa, s);
+    }
+
+    /// Breaks the line at the cursor and indents the new line (計画書 0034 の決定4)。
+    ///
+    /// カーソルの前後の空白とタブ(同じ行の中)を取り除いてから、改行と字下げの空白を入れる。全体を1つの取り消しの
+    /// 記録にする。カーソルが文字列などの字句の中にあるときは、何も取り除かず、改行だけを入れる(中身を変えない)。
+    /// `#\ `(空白の文字)の空白も取り除かない。上限に入らなければ、何も変えずに偽を返す。
+    fn newlineAndIndent(self: *Editor) Allocator.Error!bool {
+        const t = self.buf.text();
+        const cur = self.buf.cursor;
+        var start = cur;
+        var end = cur;
+        if (!parens.enclosing(t, cur).in_token) {
+            while (start > 0 and isBlank(t[start - 1])) start -= 1;
+            if (start < cur and start > 0 and t[start - 1] == '\\') start += 1;
+            while (end < t.len and isBlank(t[end])) end += 1;
+        }
+        const col = indent.column(t, start);
+        const removed = end - start;
+        if (1 + col > removed and !self.fits(1 + col - removed)) return false;
+        const s = try self.gpa.alloc(u8, 1 + col);
+        defer self.gpa.free(s);
+        s[0] = '\n';
+        @memset(s[1..], ' ');
+        try check(self.undo.replaceRange(&self.buf, .{ .start = start, .end = end }, s));
+        return true;
+    }
+
+    fn isBlank(c: u8) bool {
+        return c == ' ' or c == '\t';
     }
 
     /// Whether `n` more bytes keep the text within the limit.
@@ -538,6 +561,34 @@ test "Enter indents the new line by the rule of the indent module, and one undo 
     // 改行と字下げの空白は、1回の取り消しで消える。
     _ = try feed(&e, "\x1f");
     try expectMarked("(define (sq x)\n  (* x x))\n(display (sq 3)|", &e);
+}
+
+test "Enter in the middle of a line drops the blanks around the cursor before it indents" {
+    const cases = [_]struct { start: []const u8, want: []const u8 }{
+        // 後ろの空白は、字下げの前に消える(`b` は規則の桁に来る)。
+        .{ .start = "(f a| b)", .want = "(f a\n |b)" },
+        // 前の空白は、前の行の末尾に残らない。
+        .{ .start = "(f a |b)", .want = "(f a\n |b)" },
+        .{ .start = "(f a \t |\t b)", .want = "(f a\n |b)" },
+        // 字下げの桁は、前の空白を除いたテキストで決まる。
+        .{ .start = "(define   |x)", .want = "(define\n  |x)" },
+        // 空白だけの行は、空になる。
+        .{ .start = "(a\n   |", .want = "(a\n\n |" },
+        // 文字列の中の空白は、消さない。
+        .{ .start = "(f \"a | b\")", .want = "(f \"a \n| b\")" },
+        // 空白の文字(`#\ `)の空白は、消さない。
+        .{ .start = "(f #\\ |)", .want = "(f #\\ \n |)" },
+        .{ .start = "(f #\\   |)", .want = "(f #\\ \n |)" },
+    };
+    for (cases) |c| {
+        var e = try fromMarked(c.start);
+        defer e.deinit();
+        _ = try feed(&e, "\r");
+        try expectMarked(c.want, &e);
+        // 1回の取り消しで、元に戻る。
+        _ = try feed(&e, "\x1f");
+        try expectMarked(c.start, &e);
+    }
 }
 
 test "Enter is refused when the line break and its indentation do not fit" {

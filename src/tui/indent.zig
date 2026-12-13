@@ -138,6 +138,8 @@ test "any other form lines up with the first element after its parenthesis" {
     try expectColumn(6, "(let ((a 1)@");
     // 括弧の後ろの空白を飛ばした最初の要素の桁。
     try expectColumn(3, "(  a b@");
+    // 括弧の後ろのタブも飛ばす。
+    try expectColumn(8, "(\tfoo bar@");
     // 括弧の直後の別の括弧も、最初の要素である。
     try expectColumn(1, "((lambda (x) x)@");
     // 語の一部だけが本体を持つ形の名前と同じでも、そろえるだけである。
@@ -153,6 +155,8 @@ test "a parenthesis at the end of its line, or followed only by a comment, inden
     try expectColumn(5, "(a b\n    (@");
     // 括弧の直後のカーソルでは、後ろの要素は次の行へ移るので、見ない。
     try expectColumn(1, "(@foo bar)");
+    // 語はカーソルの前で切る。後ろに続く `define` は、本体を持つ形の名前として見ない。
+    try expectColumn(1, "(@define x)");
 }
 
 test "the cursor inside a string, a block comment or an identifier in bars gives the first column" {
