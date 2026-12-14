@@ -922,11 +922,7 @@ fn evalEditor(gpa: Allocator, session: *Session, hist: *history.History, rec: *r
     };
     const label = switch (what) {
         .file, .fresh => try std.fmt.allocPrint(gpa, "; {s}\n", .{f.path}),
-        // 閉じていない式は、テキストの末尾まで続き、改行で終わることがある。そのときは改行を足さない。
-        .form => if (std.mem.endsWith(u8, text[range.start..range.end], "\n"))
-            try gpa.dupe(u8, text[range.start..range.end])
-        else
-            try std.fmt.allocPrint(gpa, "{s}\n", .{text[range.start..range.end]}),
+        .form => try formLabel(gpa, text[range.start..range.end]),
     };
     defer gpa.free(label);
     return evalAndShow(gpa, session, hist, rec, value, .{ .file = .{
@@ -934,6 +930,17 @@ fn evalEditor(gpa: Allocator, session: *Session, hist: *history.History, rec: *r
         .origin = .{ .name = f.path, .start = file_pane.locationOf(text, range.start) },
         .label = label,
     } }, watch, hooks);
+}
+
+/// The input of the entry for a form of the editor pane: the form, or its first line and ` ...` when it has more.
+///
+/// Why: 複数行の定義の全体を組の入力に載せると、低い画面では履歴の欄が入力だけで埋まり、結果が見えない(12f、
+/// 計画書 0034 の T8)。名前のあるファイルの誤りには `^` の印を付けないので、組の入力を畳んでも誤りの表示は変わらない。
+/// 改行で終わらない1行の式は、改行を足す(閉じていない式は、テキストの末尾まで続き、改行で終わることがある)。
+fn formLabel(gpa: Allocator, source: []const u8) Allocator.Error![]u8 {
+    const body = std.mem.trimEnd(u8, source, "\n");
+    const first_end = std.mem.indexOfScalar(u8, body, '\n') orelse return std.fmt.allocPrint(gpa, "{s}\n", .{body});
+    return std.fmt.allocPrint(gpa, "{s} ...\n", .{std.mem.trimEnd(u8, body[0..first_end], " \t")});
 }
 
 /// Remembers where in the file of the editor pane the last evaluation's error was raised, for `` Ctrl-X ` ``.
@@ -3049,6 +3056,22 @@ test "an error of the reader in the file of the editor pane has no mark, since t
     try testing.expectEqualStrings(rig.session.diagnostic(), err.text[0 .. err.text.len - 1]);
     // 位置は、Ctrl-X ` で移れるように覚えている。
     try testing.expect(tf.pane.error_place != null);
+}
+
+test "the entry of a form of several lines has its first line and ... as its input; a form of one line is as it was" {
+    var tf: TestFile = undefined;
+    try tf.init("(define (f x)\n  (* x x))\n(f 3)\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // カーソルは先頭(1つ目の式)にある。
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .form));
+    try testing.expectEqualStrings("(define (f x) ...\n", rig.hist.last().?.input);
+    // 1行の式は、そのままである。
+    tf.pane.editor.setCursor(tf.pane.editor.text().len - 2);
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .form));
+    try rig.expectLast("(f 3)\n", &.{.{ .value, "9\n" }});
 }
 
 test "exitStatus keeps the low 8 bits of the exit code" {
