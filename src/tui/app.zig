@@ -1274,8 +1274,17 @@ fn addError(gpa: Allocator, hist: *history.History, comptime fmt: []const u8, ar
 /// input is known, the line of the input and a mark under the column follow the message (`caret.describe`).
 /// 入力は、履歴の最新の組が持つ(評価した文字列と同じ)。位置が分からない誤りは、説明だけである。
 fn addFailure(gpa: Allocator, hist: *history.History, session: *const Session) Allocator.Error!void {
-    const at = session.diagnosticAt() orelse return addError(gpa, hist, "{s}", .{session.diagnostic()});
     const input = if (hist.last()) |entry| entry.input else "";
+    const at = session.diagnosticAt() orelse {
+        // 読み取りの誤り(閉じていない括弧など)は、`diagnosticAt` が返さず、説明の前置きにも位置が付かない。位置は
+        // `diagnosticPlace` が、名前の無い入力(この評価の入力)のものとして返す(12f、計画書 0034 の T9)。名前のある
+        // ファイルの位置は、組の入力(`; <file>` など)の行ではないので、印を付けない。
+        const place = session.diagnosticPlace() orelse return addError(gpa, hist, "{s}", .{session.diagnostic()});
+        if (place.file.len != 0) return addError(gpa, hist, "{s}", .{session.diagnostic()});
+        const text = try caret.describe(gpa, input, place.location, session.diagnostic());
+        defer gpa.free(text);
+        return hist.add(.err, text);
+    };
     const text = try caret.describe(gpa, input, at, session.diagnosticMessage());
     defer gpa.free(text);
     try hist.add(.err, text);
@@ -3010,6 +3019,36 @@ test "an empty line, or one of spaces and tabs, with nothing pending adds no ent
     // コメントだけの行は、これまでどおり評価する(組が足される)。
     try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "; note\n", null));
     try testing.expectEqualStrings("; note\n", rig.hist.last().?.input);
+}
+
+test "an error of the reader in the input pane has the line of the input and a mark under its place" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 1 2) )"));
+    const parts = rig.hist.last().?.parts.items;
+    const err = parts[parts.len - 1];
+    try testing.expectEqual(Kind.err, err.kind);
+    // 閉じ括弧は、入力の 9 桁目である。
+    try testing.expect(std.mem.endsWith(u8, err.text, "\n  1 | (+ 1 2) )\n              ^\n"));
+    // 説明の文面は、これまでどおりである(位置の前置きは付けない)。
+    try testing.expect(std.mem.startsWith(u8, err.text, rig.session.diagnostic()));
+}
+
+test "an error of the reader in the file of the editor pane has no mark, since the entry's input is not the file" {
+    var tf: TestFile = undefined;
+    try tf.init("(+ 1 2) )\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .file));
+    const parts = rig.hist.last().?.parts.items;
+    const err = parts[parts.len - 1];
+    try testing.expectEqual(Kind.err, err.kind);
+    try testing.expectEqualStrings(rig.session.diagnostic(), err.text[0 .. err.text.len - 1]);
+    // 位置は、Ctrl-X ` で移れるように覚えている。
+    try testing.expect(tf.pane.error_place != null);
 }
 
 test "exitStatus keeps the low 8 bits of the exit code" {
