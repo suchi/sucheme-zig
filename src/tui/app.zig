@@ -855,7 +855,7 @@ fn readEvalLoop(
                     request.* = null;
                     scroll.* = 0;
                     // 評価は、入力欄の式の確定と同じく、終わるときの確認をやり直させる(`exit` なら、構え直す)。
-                    guard.reset();
+                    resetGuard(&guard, file);
                     if (what == .fresh) {
                         const remake = hooks.remake orelse {
                             try showMessage(gpa, hist, .note, "the environment cannot be made again here", .{});
@@ -891,7 +891,7 @@ fn readEvalLoop(
         if (!session.hasPending() and std.mem.trim(u8, line, " \t").len == 0) continue;
         // 式を確定したら、履歴は末尾へ戻る(これから出る結果が見える)。
         scroll.* = 0;
-        guard.reset();
+        resetGuard(&guard, file);
         switch (try session.feed(line)) {
             .more => continue,
             .overflow => {
@@ -1319,14 +1319,19 @@ fn showMessage(gpa: Allocator, hist: *history.History, kind: Kind, comptime fmt:
 /// What is shown when the TUI is asked to end while the file has changes that are not saved.
 pub const unsaved_message = "the file has unsaved changes: Ctrl-D again ends without saving them, Ctrl-X Ctrl-S saves them";
 
-/// The short form of `unsaved_message` on the status row of the editor pane (12f).
-pub const unsaved_notice = "unsaved changes: Ctrl-D again quits";
-
 /// Shows the notice before quitting with unsaved changes, in the history and on the status row of the editor pane.
-/// 低い画面では、履歴の欄が見えないので、状態の行にも短く出す(12f、計画書 0034 の T6)。
+/// 低い画面では、履歴の欄が見えないので、状態の行にも短く出す(12f、計画書 0034 の T6)。状態の行の文言は、
+/// キーがどちらの欄にあるかで変わる(`file_pane.quit_notice_input` と `quit_notice_editor`)。
 fn showUnsaved(gpa: Allocator, hist: *history.History, file: ?*file_pane.FilePane) Allocator.Error!void {
     try showMessage(gpa, hist, .note, unsaved_message, .{});
-    if (file) |f| f.setNotice(unsaved_notice);
+    if (file) |f| f.setQuitNotice();
+}
+
+/// Takes back the quit that `guard` was asked: an evaluation, or a line accepted in the input pane.
+/// 状態の行の案内(終わる前の案内と、保存の結果)も、古くなったので消す(12f)。
+fn resetGuard(guard: *QuitGuard, file: ?*file_pane.FilePane) void {
+    guard.reset();
+    if (file) |f| f.clearNotice();
 }
 
 /// Asks once before the TUI ends with changes to the file that are not saved (docs/plans/0033-phase11-editor.md, 11d).
@@ -1334,6 +1339,7 @@ fn showUnsaved(gpa: Allocator, hist: *history.History, file: ?*file_pane.FilePan
 /// 終わろうとした(入力欄の空行での `Ctrl-D`、入力の終わり、評価した `exit` と `emergency-exit`)とき、
 /// 変更が残っていれば、終わらずに案内を出す。続けて `Ctrl-D`(か入力の終わり)が来たら、終わる。終了
 /// ステータスは、最初に終わろうとしたときのもの(`exit` の値)を保つ。その間に行を確定したら、確認は取り消す。
+/// ただし、保留が無いときの空の行(空白とタブだけの行も)は、評価しない(12f)ので、確認を取り消さない。
 ///
 /// 案内のあとに、テキストが変わった(編集を足した、保存してから編集した)ときは、足した変更は案内の対象で
 /// ないので、もう一度尋ねる。テキストは、案内を出した時点のハッシュで比べる。保存して変更が無くなったときは、
@@ -2285,7 +2291,41 @@ test "the notice before quitting with unsaved changes is on the status row too" 
     defer rig.deinit();
     // 入力の終わりで1回目は終わらずに案内を出し、2回目で終わる。
     try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "", &tf.pane));
-    try testing.expectEqualStrings(unsaved_notice, tf.pane.status().notice);
+    // キーが編集の欄にあるときは、`Ctrl-D` が1文字を消すので、入力欄へ移るキーを示す。
+    try testing.expectEqualStrings(file_pane.quit_notice_editor, tf.pane.status().notice);
+    tf.pane.focused = false;
+    try testing.expectEqualStrings(file_pane.quit_notice_input, tf.pane.status().notice);
+}
+
+test "a line accepted or an evaluation takes the notice off the status row, and an empty line does not" {
+    var tf: TestFile = undefined;
+    try tf.init("(+ 1 2)\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // 空の行は評価しないので、案内も、終わるときの確認も残す。
+    // (空の行は、履歴の欄の位置も変えないので、`loopOn` の位置の確かめを通らない。直に呼ぶ。)
+    tf.pane.setQuitNotice();
+    var in: std.Io.Reader = .fixed("\n \t\n");
+    var reader: lr.LineReader = .{ .dumb = .{ .in = &in } };
+    defer reader.deinit();
+    var scroll: usize = 0;
+    var request: ?EvalRequest = null;
+    var out: std.Io.Writer.Discarding = .init(&.{});
+    try testing.expectEqual(@as(u8, 0), try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, &tf.pane, &request, &out.writer, false, .{}));
+    try testing.expect(tf.pane.quit_notice);
+    // 入力欄で確定した行は、終わる前の案内を消す。
+    try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "(+ 1 1)\n", &tf.pane));
+    try testing.expectEqualStrings("", tf.pane.status().notice);
+    // 入力欄から保存した結果も、確定した行で消える。
+    tf.pane.setNotice("saved");
+    try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "(+ 1 1)\n", &tf.pane));
+    try testing.expectEqualStrings("", tf.pane.status().notice);
+    // 編集の欄の評価も、案内を消す。
+    tf.pane.setNotice("saved");
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .file));
+    try testing.expectEqualStrings("", tf.pane.status().notice);
 }
 
 test "a save that fails leaves the text marked as changed, and the history has the reason" {
@@ -2309,6 +2349,13 @@ test "a save that fails leaves the text marked as changed, and the history has t
     const part = hist.last().?.parts.items[0];
     try testing.expectEqual(Kind.err, part.kind);
     try testing.expect(std.mem.startsWith(u8, part.text, "cannot save a.scm: "));
+    // 状態の行にも、短い形で理由が出る。
+    try testing.expect(std.mem.startsWith(u8, tf.pane.status().notice, "cannot save: "));
+    try testing.expect(tf.pane.status().notice.len > "cannot save: ".len);
+}
+
+test "the input pane takes a paste one byte shorter than the input, so that it can be evaluated with its newline" {
+    try testing.expectEqual(Session.max_input, lr.max_paste + 1);
 }
 
 test "on a screen too low for both, the focused editor pane takes the screen, and the input pane comes back with Ctrl-X o" {
@@ -3124,6 +3171,16 @@ test "the entry of a form of several lines has its first line and ... as its inp
     tf.pane.editor.setCursor(tf.pane.editor.text().len - 2);
     try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .form));
     try rig.expectLast("(f 3)\n", &.{.{ .value, "9\n" }});
+}
+
+test "formLabel drops the spaces and tabs at the end of the first line before the ..." {
+    const label = try formLabel(testing.allocator, "(define (g x) \t\n  x)\n");
+    defer testing.allocator.free(label);
+    try testing.expectEqualStrings("(define (g x) ...\n", label);
+    // 改行で終わらない1行の式には、改行を足す。
+    const one = try formLabel(testing.allocator, "(g 1)");
+    defer testing.allocator.free(one);
+    try testing.expectEqualStrings("(g 1)\n", one);
 }
 
 test "exitStatus keeps the low 8 bits of the exit code" {
