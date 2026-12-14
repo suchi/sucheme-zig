@@ -17,7 +17,8 @@
 //! - 切り取りと貼り付け: `Ctrl-K` `Ctrl-U` `Ctrl-W` `Alt-D` `Alt-Backspace`、`Ctrl-Y` `Alt-Y`。
 //! - 取り消し: `Ctrl-_`。
 //! - 欄の移動: `Ctrl-X o`(Emacs の窓の移動に合わせる。計画書 0033 の決定2)。保存: `Ctrl-X Ctrl-S`(11d)。
-//!   評価: `Ctrl-X Ctrl-E`(カーソルの最上位の式)、`Ctrl-X Ctrl-B`(テキストの全体)。誤りの位置へ移る:
+//!   評価: `Ctrl-X Ctrl-E`(カーソルの最上位の式)、`Ctrl-X Ctrl-B`(テキストの全体)、`Ctrl-X Ctrl-R`(環境を
+//!   作り直してからテキストの全体。12e)。誤りの位置へ移る:
 //!   `` Ctrl-X ` ``(11e)。`Ctrl-X` は前置きで、続くキーがこれらでなければ、そのキーごと捨てる。
 //! - 括弧つきの貼り付け: 始まりと終わりの印の間を溜め、1つの記録として入れる(`CR` と `CR LF` は改行にする)。
 //!
@@ -66,6 +67,8 @@ pub const Action = enum {
     eval_form,
     /// `Ctrl-X Ctrl-B`: evaluate the whole text.
     eval_file,
+    /// `Ctrl-X Ctrl-R`: make the environment again, then evaluate the whole text (12e).
+    eval_fresh,
     /// `` Ctrl-X ` ``: go to the place of the last error.
     jump_to_error,
 };
@@ -220,6 +223,7 @@ pub const Editor = struct {
                     0x13 => .save,
                     0x05 => .eval_form,
                     0x02 => .eval_file,
+                    0x12 => .eval_fresh,
                     else => .none,
                 },
                 else => .none,
@@ -756,6 +760,8 @@ test "Ctrl-X Ctrl-E, Ctrl-X Ctrl-B and Ctrl-X ` ask to evaluate the form, the fi
     try testing.expectEqual(Action.eval_file, try feed(&e, "\x02"));
     try testing.expectEqual(Action.none, try feed(&e, "\x18"));
     try testing.expectEqual(Action.jump_to_error, try feed(&e, "`"));
+    try testing.expectEqual(Action.none, try feed(&e, "\x18"));
+    try testing.expectEqual(Action.eval_fresh, try feed(&e, "\x12"));
     try expectMarked("a|b", &e);
     // 前置きの無い `Ctrl-E` と `Ctrl-B` は、これまでどおり移動である。
     _ = try feed(&e, "\x05");
