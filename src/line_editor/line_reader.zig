@@ -66,6 +66,12 @@ pub const Result = union(enum) {
 
 pub const ReadError = std.Io.Reader.Error || std.Io.Writer.Error || Allocator.Error;
 
+/// The most bytes one bracketed paste can bring into the line. 超えた貼り付けは、全体を捨てる。
+///
+/// Why: REPL と TUI は、保留の入力を 64 KiB(`Session.max_input`、`src/main.zig` の `max_line`)までしか受けない。
+/// それより長い貼り付けは、入れても評価できないので、溜めない。
+pub const max_paste: usize = 64 * 1024;
+
 /// The plain reader: writes the prompt and reads up to the newline.
 pub const Dumb = struct {
     in: *std.Io.Reader,
@@ -312,6 +318,10 @@ pub const Editor = struct {
     paste_text: std.ArrayList(u8) = .empty,
     /// 直前の貼り付けの文字が `CR` だった。続く `LF` は、同じ改行の一部として捨てる。
     paste_cr: bool = false,
+    /// 貼り付けの本文の上限(バイト)。`max_paste` で、試験が小さくする。
+    paste_limit: usize = max_paste,
+    /// 貼り付けの本文が上限を超えた。終わりの印で、何も入れずに捨てる。
+    paste_overflow: bool = false,
     /// `Tab` で、候補を問い合わせる(9b-2)。null なら、`Tab` はいつも文字として入る。
     complete: ?Complete = null,
     /// 直前のキーが、補完の `Tab` だった。続けて `Tab` を押して、補う文字が無いとき、候補を一覧する。
@@ -366,6 +376,7 @@ pub const Editor = struct {
         self.pasting = false;
         self.paste_text.clearRetainingCapacity();
         self.paste_cr = false;
+        self.paste_overflow = false;
         self.tab_streak = false;
         self.dropListing();
         self.browser = .init(self.gpa, &self.history);
@@ -570,6 +581,7 @@ pub const Editor = struct {
                 self.pasting = true;
                 self.paste_text.clearRetainingCapacity();
                 self.paste_cr = false;
+                self.paste_overflow = false;
                 return .none;
             },
             // 始まりの印が無い終わりの印と、割り当ての無い列は無視する。
@@ -591,7 +603,7 @@ pub const Editor = struct {
             .insert => |cp| {
                 var tmp: [4]u8 = undefined;
                 const len = std.unicode.utf8Encode(cp, &tmp) catch return .none;
-                try self.paste_text.appendSlice(self.gpa, tmp[0..len]);
+                try self.gather(tmp[0..len]);
             },
             .ctrl => |c| switch (c) {
                 0x03 => {
@@ -600,16 +612,20 @@ pub const Editor = struct {
                     return .interrupt;
                 },
                 0x0D => {
-                    try self.paste_text.append(self.gpa, '\n');
+                    try self.gather("\n");
                     self.paste_cr = true;
                 },
-                0x0A => if (!cr) try self.paste_text.append(self.gpa, '\n'),
-                0x09 => try self.paste_text.append(self.gpa, '\t'),
+                0x0A => if (!cr) try self.gather("\n"),
+                0x09 => try self.gather("\t"),
                 else => {},
             },
             .paste_end => {
                 self.pasting = false;
-                if (self.paste_text.items.len > 0) {
+                // 上限を超えた貼り付けは、一部だけを入れず、全体を捨てる(TUI の編集の欄と同じ)。
+                if (self.paste_overflow) {
+                    self.paste_overflow = false;
+                    self.paste_text.clearRetainingCapacity();
+                } else if (self.paste_text.items.len > 0) {
                     try check(self.undo.insertSlice(&self.buf, self.paste_text.items));
                     self.paste_text.clearRetainingCapacity();
                 }
@@ -619,6 +635,19 @@ pub const Editor = struct {
             else => {},
         }
         return .none;
+    }
+
+    /// Adds `bytes` to the paste, unless that would take it past `paste_limit`; then the paste is dropped at its end.
+    /// Why: 上限が無いと、終わりの印が届かない端末や、大きすぎる貼り付けで、本文を際限なく溜める(12f、計画書 0034 の
+    /// T10)。上限を超えたら、それ以上は溜めない。
+    fn gather(self: *Editor, bytes: []const u8) Allocator.Error!void {
+        if (self.paste_overflow) return;
+        if (self.paste_text.items.len + bytes.len > self.paste_limit) {
+            self.paste_overflow = true;
+            self.paste_text.clearAndFree(self.gpa);
+            return;
+        }
+        try self.paste_text.appendSlice(self.gpa, bytes);
     }
 
     fn handleCtrl(self: *Editor, c: u8) Allocator.Error!Action {
@@ -1861,6 +1890,28 @@ test "a paste that ends the input keeps nothing, and the end marker alone does n
     defer run.deinit();
     try testing.expect(run.results.items[0] == .end);
     try expectLines(paste_off ++ "z\r", &.{"z"});
+}
+
+test "a paste longer than its limit is dropped whole, and one that fits goes in" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    editor.paste_limit = 4;
+    // 5 バイトの貼り付けは、何も入れない。そのあとの打鍵は、ふだんどおり入る。4 バイトは入る。
+    var run = try runScript(&editor, paste_on ++ "abcde" ++ paste_off ++ "x\r" ++ paste_on ++ "ab\rc" ++ paste_off ++ "\r", 2);
+    defer run.deinit();
+    try testing.expectEqualStrings("x", run.results.items[0].line);
+    try testing.expectEqualStrings("ab\nc", run.results.items[1].line);
+}
+
+test "a paste whose end marker never comes keeps no more than its limit" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    editor.paste_limit = 4;
+    // 終わりの印が届かないまま、入力が尽きる。溜めた本文は、上限を超えない。
+    var run = try runScript(&editor, paste_on ++ "abcdefghij", 1);
+    defer run.deinit();
+    try testing.expect(run.results.items[0] == .end);
+    try testing.expect(editor.paste_text.items.len <= 4);
 }
 
 test "a paste that ends with ESC O still ends at its end marker" {
