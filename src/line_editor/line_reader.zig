@@ -621,11 +621,8 @@ pub const Editor = struct {
             },
             .paste_end => {
                 self.pasting = false;
-                // 上限を超えた貼り付けは、一部だけを入れず、全体を捨てる(TUI の編集の欄と同じ)。
-                if (self.paste_overflow) {
-                    self.paste_overflow = false;
-                    self.paste_text.clearRetainingCapacity();
-                } else if (self.paste_text.items.len > 0) {
+                // 上限を超えた貼り付けは、溜めた本文を捨ててある(`gather`)ので、何も入らない。
+                if (self.paste_text.items.len > 0) {
                     try check(self.undo.insertSlice(&self.buf, self.paste_text.items));
                     self.paste_text.clearRetainingCapacity();
                 }
@@ -637,9 +634,10 @@ pub const Editor = struct {
         return .none;
     }
 
-    /// Adds `bytes` to the paste, unless that would take it past `paste_limit`; then the paste is dropped at its end.
+    /// Adds `bytes` to the paste, unless that would take it past `paste_limit`; then the paste is dropped whole.
     /// Why: 上限が無いと、終わりの印が届かない端末や、大きすぎる貼り付けで、本文を際限なく溜める(12f、計画書 0034 の
-    /// T10)。上限を超えたら、それ以上は溜めない。
+    /// T10)。上限を超えたら、溜めた本文を捨て、その貼り付けの残りも溜めない。一部だけを入れることはしない(TUI の
+    /// 編集の欄と同じ)。
     fn gather(self: *Editor, bytes: []const u8) Allocator.Error!void {
         if (self.paste_overflow) return;
         if (self.paste_text.items.len + bytes.len > self.paste_limit) {
