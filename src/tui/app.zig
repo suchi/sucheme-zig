@@ -264,9 +264,13 @@ pub const PaneTerminal = struct {
         self.scroll = 0;
         f.save() catch |e| {
             showMessage(self.gpa, self.history, .err, "cannot save {s}: {s}", .{ f.path, file_pane.describeSaveError(e) }) catch {};
+            // 低い画面では履歴の欄が見えないので、状態の行にも短く出す(12f、計画書 0034 の T6)。
+            var buf: [file_pane.notice_bytes]u8 = undefined;
+            f.setNotice(std.fmt.bufPrint(&buf, "cannot save: {s}", .{file_pane.describeSaveError(e)}) catch "cannot save");
             return;
         };
         showMessage(self.gpa, self.history, .note, "saved {s}", .{f.path}) catch {};
+        f.setNotice("saved");
     }
 
     /// Reads keys for the editor pane until the editor in the input pane has to draw again or the input ends.
@@ -289,6 +293,8 @@ pub const PaneTerminal = struct {
                     .invalid => |k| self.dropKeyBytes(k),
                     .key => |d| {
                         self.dropKeyBytes(d.consumed);
+                        // 状態の行の案内(保存の結果など)は、次のキーで消す。
+                        f.clearNotice();
                         // メモリが足りないときは、そのキーを捨てる(編集の部品は、何も変えていない)。
                         switch (f.editor.handleKey(d.key) catch editor_mod.Action.none) {
                             .none => {},
@@ -862,12 +868,12 @@ fn readEvalLoop(
                     recordErrorPlace(session, file);
                     if (exited) |exit_status| {
                         if (guard.attempt(unsavedText(file), .exit, exit_status)) |status| return status;
-                        try showMessage(gpa, hist, .note, unsaved_message, .{});
+                        try showUnsaved(gpa, hist, file);
                     }
                     continue;
                 }
                 if (guard.attempt(unsavedText(file), .end_of_input, 0)) |status| return status;
-                try showMessage(gpa, hist, .note, unsaved_message, .{});
+                try showUnsaved(gpa, hist, file);
                 scroll.* = 0;
                 continue;
             },
@@ -899,7 +905,7 @@ fn readEvalLoop(
         recordErrorPlace(session, file);
         if (exited) |exit_status| {
             if (guard.attempt(unsavedText(file), .exit, exit_status)) |status| return status;
-            try showMessage(gpa, hist, .note, unsaved_message, .{});
+            try showUnsaved(gpa, hist, file);
         }
     }
 }
@@ -1312,6 +1318,16 @@ fn showMessage(gpa: Allocator, hist: *history.History, kind: Kind, comptime fmt:
 
 /// What is shown when the TUI is asked to end while the file has changes that are not saved.
 pub const unsaved_message = "the file has unsaved changes: Ctrl-D again ends without saving them, Ctrl-X Ctrl-S saves them";
+
+/// The short form of `unsaved_message` on the status row of the editor pane (12f).
+pub const unsaved_notice = "unsaved changes: Ctrl-D again quits";
+
+/// Shows the notice before quitting with unsaved changes, in the history and on the status row of the editor pane.
+/// 低い画面では、履歴の欄が見えないので、状態の行にも短く出す(12f、計画書 0034 の T6)。
+fn showUnsaved(gpa: Allocator, hist: *history.History, file: ?*file_pane.FilePane) Allocator.Error!void {
+    try showMessage(gpa, hist, .note, unsaved_message, .{});
+    if (file) |f| f.setNotice(unsaved_notice);
+}
 
 /// Asks once before the TUI ends with changes to the file that are not saved (docs/plans/0033-phase11-editor.md, 11d).
 ///
@@ -2234,6 +2250,42 @@ test "Ctrl-X Ctrl-S saves the file from either pane, and the history says so" {
     try testing.expectEqual(@as(usize, 2), hist.live().len);
     // 入力欄から保存したあとも、画面を描き直して、案内を見せる。
     try testing.expect(std.mem.indexOf(u8, out.written()[mark..], "; saved a.scm") != null);
+}
+
+test "a save shows its result on the status row too, until the editor pane takes its next key" {
+    var tf: TestFile = undefined;
+    try tf.init("(a)\n");
+    defer tf.deinit();
+    // 編集の欄で x を打ち、保存し、もう1つ z を打つ。
+    var script: lr.Script = .{ .bytes = "x\x18\x13z", .height = 24, .cols = 80 };
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expectEqualStrings("saved", tf.pane.status().notice);
+    // 描き直した状態の行に、案内が出ている。
+    try testing.expect(std.mem.indexOf(u8, out.written(), "a.scm saved ") != null);
+    // 次のキーで、案内は消える。
+    try testing.expectEqual(@as(?u8, null), try term.readByte());
+    try testing.expectEqualStrings("", tf.pane.status().notice);
+}
+
+test "the notice before quitting with unsaved changes is on the status row too" {
+    var tf: TestFile = undefined;
+    try tf.init("(a)\n");
+    defer tf.deinit();
+    _ = try tf.pane.editor.handleKey(.{ .insert = ' ' });
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // 入力の終わりで1回目は終わらずに案内を出し、2回目で終わる。
+    try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "", &tf.pane));
+    try testing.expectEqualStrings(unsaved_notice, tf.pane.status().notice);
 }
 
 test "a save that fails leaves the text marked as changed, and the history has the reason" {
