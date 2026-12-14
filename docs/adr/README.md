@@ -97,3 +97,4 @@
 | [0061](0061-session-eval-origin-and-editor-buffer.md) | `Session` は始まりの位置を受け取って評価し、誤りの位置を名前つきの値で返す。エディタは行編集のバッファを流用する | 採用 | 2026-12-11 |
 | [0062](0062-terminal-stop-and-windows-restore-order.md) | 端末の一時停止で戻して入り直し、Windows の戻す順序を生モードから先にする | 採用 | 2026-12-11 |
 | [0063](0063-session-pause-between-slices.md) | `Session` は評価の区切りごとに呼び出し側の口を呼び、TUI は間隔を置いて画面を描き直す | 採用 | 2026-12-13 |
+| [0064](0064-console-input-from-the-input-pane.md) | 評価中のプログラムの入力は、TUI が入力欄で読む読み手を `Session` のコンソールの入力に渡して与える | 採用 | 2026-12-13 |

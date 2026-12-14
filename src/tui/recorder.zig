@@ -65,6 +65,13 @@ pub const Recorder = struct {
         self.piece_open = false;
     }
 
+    /// Moves what is pending into the history, and makes the next write start a new piece: the caller adds a part
+    /// of its own to the newest entry in between (12b, a line the program read).
+    pub fn breakPiece(self: *Recorder) Allocator.Error!void {
+        try self.flush();
+        self.piece_open = false;
+    }
+
     /// Moves what is pending into the newest entry of the history.
     pub fn flush(self: *Recorder) Allocator.Error!void {
         if (self.pending.items.len == 0) return;
@@ -246,6 +253,23 @@ test "a flush in the middle of a run of one kind does not start a new piece: the
     try testing.expectEqualStrings("abcdef", parts[0].text);
     // 種別が変われば、flush のあとでも、新しい断片である。
     try testing.expectError(error.WriteFailed, rig.values.writer.writeAll("1"));
+}
+
+test "breakPiece moves what is pending, and the next write of the same kind starts a new piece after the caller's part" {
+    var rig: Rig = .{ .h = undefined };
+    rig.start(.{ .output = piece_cost + 6, .stderr = 1000 });
+    defer rig.deinit();
+    try rig.h.begin("");
+    try rig.output.writer.writeAll("abc");
+    try rig.rec.breakPiece();
+    // 呼び出し側が、自分の断片を足す(12b の読んだ行)。
+    try rig.h.add(.typed, "x\n");
+    // 続く出力は、新しい断片なので、費用を数え直し、上限(断片1つ分と 6 バイト)を超える。
+    try testing.expectError(error.WriteFailed, rig.output.writer.writeAll("d"));
+    try rig.rec.flush();
+    const parts = rig.h.last().?.parts.items;
+    try testing.expectEqualStrings("abc", parts[0].text);
+    try testing.expectEqual(Kind.typed, parts[1].kind);
 }
 
 test "after reset, a write of the same kind as the last one starts a new piece and costs it again" {

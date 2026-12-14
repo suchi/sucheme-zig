@@ -43,11 +43,14 @@ pub const max_line_bytes: usize = 4096;
 /// The marks at the start of a line, by what the line is. 色に頼らずに、種別を見分けるための印である。
 pub const input_first = "> ";
 pub const input_rest = "... ";
+/// The prompt of the input pane, and the mark of the line in the history, while the program reads a line (12b).
+pub const input_program = "< ";
 
 /// The mark of a line of `kind`. For an input, `first` says whether it is the first line of the expression.
 pub fn prefix(kind: Kind, first: bool) []const u8 {
     return switch (kind) {
         .input => if (first) input_first else input_rest,
+        .typed => input_program,
         .output => "| ",
         .stderr => "2| ",
         .value => "=> ",
@@ -59,7 +62,8 @@ pub fn prefix(kind: Kind, first: bool) []const u8 {
 /// The terminal's attribute that colors a line of `kind`, or null for the terminal's own.
 fn color(kind: Kind) ?[]const u8 {
     return switch (kind) {
-        .input => null,
+        // 読み取りで打った行は、式の入力と同じく、利用者が打ったものなので、色を付けない。
+        .input, .typed => null,
         .output => "\x1b[90m",
         .stderr => "\x1b[33m",
         .value => "\x1b[32m",
