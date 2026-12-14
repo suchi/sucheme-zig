@@ -881,6 +881,8 @@ fn readEvalLoop(
                 continue;
             },
         };
+        // 保留が無いときの、空か空白とタブだけの行は、評価せず、組も足さない(12f、計画書 0034 の T7)。
+        if (!session.hasPending() and std.mem.trim(u8, line, " \t").len == 0) continue;
         // 式を確定したら、履歴は末尾へ戻る(これから出る結果が見える)。
         scroll.* = 0;
         guard.reset();
@@ -2992,6 +2994,22 @@ test "when the session cannot be made again, it is left out of the cleanup, and 
     try testing.expect(failing.has_induced_failure);
     // 持ち主は、作り直せなかったセッションを片付けない(`Rig.deinit` が `live` を見る)。漏れは `testing.allocator` が見る。
     try testing.expect(!rig.live);
+}
+
+test "an empty line, or one of spaces and tabs, with nothing pending adds no entry" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "\n \t\n(+ 1 2)\n", null));
+    const live = rig.hist.live();
+    try testing.expectEqual(@as(usize, 1), live.len);
+    try testing.expectEqualStrings("(+ 1 2)\n", live[0].input);
+    // 式の途中の空の行は、保留に入る(式を閉じない)。
+    try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "(+ 1\n\n2)\n", null));
+    try rig.expectLast("(+ 1\n\n2)\n", &.{.{ .value, "3\n" }});
+    // コメントだけの行は、これまでどおり評価する(組が足される)。
+    try testing.expectEqual(@as(u8, 0), try loopOn(&rig, "; note\n", null));
+    try testing.expectEqualStrings("; note\n", rig.hist.last().?.input);
 }
 
 test "exitStatus keeps the low 8 bits of the exit code" {
