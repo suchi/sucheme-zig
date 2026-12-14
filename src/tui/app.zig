@@ -28,6 +28,9 @@
 //! - 評価中の入力(12b): 評価中のプログラムが標準の入力ポートから読むと、入力欄で1行を読み(プロンプト `< `)、
 //!   確定した行をプログラムに渡して、履歴の欄にも残す(`ConsoleInput`)。
 //!
+//! - 環境の作り直し(12e): `Ctrl-X Ctrl-R`(編集の欄があるとき)は、`Session` を同じ選択で同じ場所に作り直して
+//!   から、ファイルの全体を評価する(`Remake`)。
+//!
 //! この版の制約: 評価の間(読み取りの外)は、端末が元の設定(エコーあり)に戻るので、打鍵のエコーが画面に出うる
 //! (次の描き直しで消える)。
 
@@ -304,6 +307,7 @@ pub const PaneTerminal = struct {
                             },
                             .eval_form => if (self.request != null) return self.requestEval(.form),
                             .eval_file => if (self.request != null) return self.requestEval(.file),
+                            .eval_fresh => if (self.request != null) return self.requestEval(.fresh),
                             .jump_to_error => {
                                 self.jumpToError();
                                 self.repaint();
@@ -558,6 +562,7 @@ pub const PaneTerminal = struct {
                         },
                         0x05 => if (self.request != null) return self.requestEval(.form) else continue,
                         0x02 => if (self.request != null) return self.requestEval(.file) else continue,
+                        0x12 => if (self.request != null) return self.requestEval(.fresh) else continue,
                         '`' => {
                             if (self.reading) continue;
                             self.jumpToError();
@@ -701,6 +706,10 @@ pub const EvalRequest = enum {
     form,
     /// `Ctrl-X Ctrl-B`: the whole text.
     file,
+    /// `Ctrl-X Ctrl-R`: make the environment again, then the whole text (12e). 結果は `sucheme <file>` と同じ環境から
+    /// 評価したものになる(`(command-line)` の値は、`.file` と同じく、`sucheme <file>` とは違う)。全体の評価の部分は
+    /// `.file` と同じである(`evalEditor`)。
+    fresh,
 };
 
 /// What one evaluation runs: the pending input of the session, or a part of the file in the editor pane.
@@ -757,15 +766,18 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     var console: ConsoleInput = .init(&console_buf);
     defer console.deinit(gpa);
 
-    var session: Session = undefined;
-    try session.init(gpa, .{
+    // 環境の作り直し(12e)は、同じ選択で、同じ場所に作り直す。作り直せなかったら、`session_live` が偽になる。
+    const session_options: Session.Options = .{
         .files = options.files,
         .console_in = &console.reader,
         .console_out = &sinks.output.writer,
         .console_err = &sinks.stderr.writer,
         .environ = options.environ,
-    });
-    defer session.deinit();
+    };
+    var session: Session = undefined;
+    try session.init(gpa, session_options);
+    var session_live = true;
+    defer if (session_live) session.deinit();
 
     var pane: PaneTerminal = .{
         .inner = os_terminal.terminal(),
@@ -799,7 +811,11 @@ pub fn run(gpa: Allocator, options: Options, stdin: *std.Io.Reader, out: *std.Io
     var io_clock: IoClock = .{ .io = options.io };
     var redraw: Redraw = .{ .pane = &pane, .rec = &rec, .clock = io_clock.clock() };
 
-    return readEvalLoop(gpa, &reader, &session, &hist, &rec, &sinks.value.writer, &pane.scroll, options.file, &request, out, true, .{ .redraw = &redraw, .console = &console });
+    return readEvalLoop(gpa, &reader, &session, &hist, &rec, &sinks.value.writer, &pane.scroll, options.file, &request, out, true, .{
+        .redraw = &redraw,
+        .console = &console,
+        .remake = .{ .options = &session_options, .live = &session_live },
+    });
 }
 
 /// Reads expressions with `reader` and evaluates them until the input ends or a program calls `exit`, and
@@ -834,6 +850,14 @@ fn readEvalLoop(
                     scroll.* = 0;
                     // 評価は、入力欄の式の確定と同じく、終わるときの確認をやり直させる(`exit` なら、構え直す)。
                     guard.reset();
+                    if (what == .fresh) {
+                        const remake = hooks.remake orelse {
+                            try showMessage(gpa, hist, .note, "the environment cannot be made again here", .{});
+                            continue;
+                        };
+                        try remake.run(gpa, session);
+                        try showMessage(gpa, hist, .note, "the environment was made again", .{});
+                    }
                     const exited = try evalEditor(gpa, session, hist, rec, value, file, what, watch, hooks);
                     recordErrorPlace(session, file);
                     if (exited) |exit_status| {
@@ -888,14 +912,14 @@ fn evalEditor(gpa: Allocator, session: *Session, hist: *history.History, rec: *r
     const f = file orelse return null;
     const text = f.editor.text();
     const range: form.Range = switch (what) {
-        .file => .{ .start = 0, .end = text.len },
+        .file, .fresh => .{ .start = 0, .end = text.len },
         .form => form.formAt(text, f.editor.buf.cursor) orelse {
             try showMessage(gpa, hist, .note, "no expression at the cursor in {s}", .{f.path});
             return null;
         },
     };
     const label = switch (what) {
-        .file => try std.fmt.allocPrint(gpa, "; {s}\n", .{f.path}),
+        .file, .fresh => try std.fmt.allocPrint(gpa, "; {s}\n", .{f.path}),
         // 閉じていない式は、テキストの末尾まで続き、改行で終わることがある。そのときは改行を足さない。
         .form => if (std.mem.endsWith(u8, text[range.start..range.end], "\n"))
             try gpa.dupe(u8, text[range.start..range.end])
@@ -1205,6 +1229,36 @@ const IoClock = struct {
 const Hooks = struct {
     redraw: ?*Redraw = null,
     console: ?*ConsoleInput = null,
+    /// How to make the session again (`Ctrl-X Ctrl-R`, 12e). null は、作り直せないこと。
+    remake: ?Remake = null,
+};
+
+/// Makes a session again in place with the options it was made with: the definitions and imports are dropped, and
+/// the standard environment is installed again (12e).
+///
+/// `Session` の公開の形は変えず、同じ場所で `deinit` と `init` をやり直す(WASM の `sucheme_reset` と同じ形)。
+/// `Session` を指すもの(完結判定と補完の口、中断の印への参照)は、同じ場所を指したまま使える。継続行の保留は、
+/// 作り直しのあとに入れ直す。作り直せなかった(メモリが足りない)ときは、`live` を偽にして誤りを返す。そのあとは、
+/// 持ち主がセッションを `deinit` してはならない。
+const Remake = struct {
+    options: *const Session.Options,
+    live: *bool,
+
+    fn run(self: Remake, gpa: Allocator, session: *Session) !void {
+        const kept = try gpa.dupe(u8, session.pendingText());
+        defer gpa.free(kept);
+        session.deinit();
+        session.init(gpa, self.options.*) catch |e| {
+            self.live.* = false;
+            return e;
+        };
+        // 保留は、改行で終わる行の並びである。1行ずつ入れ直す。
+        var lines = std.mem.splitScalar(u8, kept, '\n');
+        while (lines.next()) |l| {
+            if (lines.peek() == null) break;
+            _ = try session.feed(l);
+        }
+    }
 };
 
 /// Adds an error message, as an error line, to the newest entry.
@@ -2064,6 +2118,32 @@ test "Ctrl-X Ctrl-E in the input pane asks for the form" {
     try testing.expectEqual(@as(?EvalRequest, .form), request);
 }
 
+test "Ctrl-X Ctrl-R asks to make the environment again, from the editor pane and from the input pane" {
+    for ([_]bool{ true, false }) |in_editor| {
+        var tf: TestFile = undefined;
+        try tf.init("(+ 1 2)\n");
+        defer tf.deinit();
+        tf.pane.focused = in_editor;
+        var script: lr.Script = .{ .bytes = "\x18\x12", .height = 24, .cols = 80 };
+        var hist: history.History = .init(testing.allocator);
+        defer hist.deinit();
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var editor: line_editor.line_reader.Editor = .init(testing.allocator);
+        defer editor.deinit();
+        var request: ?EvalRequest = null;
+        var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane, .request = &request };
+        defer pane.deinit();
+        pane.editor = &editor;
+        const term = pane.terminal();
+        try term.begin();
+        defer term.finish();
+        const first = try editor.read(term, &out.writer, prompt);
+        try testing.expect(first == .end);
+        try testing.expectEqual(@as(?EvalRequest, .fresh), request);
+    }
+}
+
 test "Ctrl-X ` moves the cursor of the editor pane to the error and gives it the keys, or says there is none" {
     var tf: TestFile = undefined;
     try tf.init("(a)\n  (car x)\n");
@@ -2282,6 +2362,9 @@ test "colorEnabled is off only when NO_COLOR is set to something" {
 const Rig = struct {
     /// プログラムの `read` の読み手。null なら、コンソールの入力は無い。`start` の前に置く。
     console_in: ?*std.Io.Reader = null,
+    options: Session.Options = .{},
+    /// セッションが作られていて、`deinit` が要るか(作り直しに失敗すると偽)。
+    live: bool = true,
     session: Session = undefined,
     hist: history.History = undefined,
     rec: recorder.Recorder = undefined,
@@ -2292,13 +2375,19 @@ const Rig = struct {
         self.hist = .init(testing.allocator);
         self.rec = .init(testing.allocator, &self.hist, limits);
         self.sinks = .init(&self.rec);
-        try self.session.init(testing.allocator, .{ .console_in = self.console_in, .console_out = &self.sinks.output.writer, .console_err = &self.sinks.stderr.writer });
+        self.options = .{ .console_in = self.console_in, .console_out = &self.sinks.output.writer, .console_err = &self.sinks.stderr.writer };
+        try self.session.init(testing.allocator, self.options);
     }
 
     fn deinit(self: *Rig) void {
-        self.session.deinit();
+        if (self.live) self.session.deinit();
         self.rec.deinit();
         self.hist.deinit();
+    }
+
+    /// How the loop makes this session again (`run` gives the same).
+    fn remake(self: *Rig) Remake {
+        return .{ .options = &self.options, .live = &self.live };
     }
 
     /// Feeds `line` and evaluates it, as `run` does for a closed expression.
@@ -2598,7 +2687,7 @@ fn loopWith(rig: *Rig, input: []const u8, file: ?*file_pane.FilePane, first: ?Ev
     var scroll: usize = 5;
     var request: ?EvalRequest = first;
     var out: std.Io.Writer.Discarding = .init(&.{});
-    const status = try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, file, &request, &out.writer, false, .{});
+    const status = try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, file, &request, &out.writer, false, .{ .remake = rig.remake() });
     try testing.expect(request == null);
     // 案内を出すか、式を確定すると、履歴の欄は末尾へ戻る。
     try testing.expectEqual(@as(usize, 0), scroll);
@@ -2819,6 +2908,90 @@ test "an error message with no input makes an entry of its own, and does not joi
     try testing.expectEqualStrings("", hist.live()[1].input);
     try testing.expectEqual(Kind.err, hist.live()[1].parts.items[0].kind);
     try testing.expectEqualStrings("the line does not fit in the input\n", hist.live()[1].parts.items[0].text);
+}
+
+test "Ctrl-X Ctrl-R makes the environment again and evaluates the whole file: earlier definitions are gone, (scheme base) stays" {
+    var tf: TestFile = undefined;
+    try tf.init("(define x 1)\n(define y (+ x 1))\n");
+    defer tf.deinit();
+    tf.pane.focused = false;
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // 入力欄で定義した名前と、取り込んだライブラリ。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(import (scheme write))"));
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(define old 5)"));
+    try testing.expectEqual(@as(u8, 0), try loopWith(&rig, "", &tf.pane, .fresh));
+    // 作り直したことの案内と、ファイルの全体の評価の組が並ぶ。
+    const live = rig.hist.live();
+    const notice = live[live.len - 2];
+    try testing.expectEqualStrings("the environment was made again\n", notice.parts.items[0].text);
+    try testing.expectEqualStrings("; a.scm\n", live[live.len - 1].input);
+    // ファイルの定義はあり、入力欄の定義と取り込みは無い。`(scheme base)` の名前は残る。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(list x y)"));
+    try rig.expectLast("(list x y)\n", &.{.{ .value, "(1 2)\n" }});
+    try testing.expectEqual(@as(?u8, null), try rig.eval("old"));
+    try rig.expectLast("old\n", &.{.{ .err, "unbound variable: old\n" }});
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(display 1)"));
+    try rig.expectLast("(display 1)\n", &.{.{ .err, "unbound variable: display\n" }});
+    // 編集の欄のテキストは、そのままである。
+    try testing.expectEqualStrings("(define x 1)\n(define y (+ x 1))\n", tf.pane.editor.text());
+}
+
+test "making the environment again keeps the lines of an expression that is still open" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(Session.Feed.more, try rig.session.feed("(define (f a)"));
+    try testing.expectEqual(Session.Feed.more, try rig.session.feed("  (+ a"));
+    try rig.remake().run(testing.allocator, &rig.session);
+    try testing.expectEqualStrings("(define (f a)\n  (+ a\n", rig.session.pendingText());
+    // 保留の続きを足せば、式は閉じて、評価できる。
+    try testing.expectEqual(Session.Feed.ready, try rig.session.feed("1))"));
+    try testing.expectEqual(@as(?u8, null), try evalAndShow(testing.allocator, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, .pending, false, .{}));
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(f 2)"));
+    try rig.expectLast("(f 2)\n", &.{.{ .value, "3\n" }});
+}
+
+test "without a way to make the session again, Ctrl-X Ctrl-R says so and keeps the definitions" {
+    var tf: TestFile = undefined;
+    try tf.init("(define x 1)\n");
+    defer tf.deinit();
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(define old 5)"));
+    var in: std.Io.Reader = .fixed("");
+    var reader: lr.LineReader = .{ .dumb = .{ .in = &in } };
+    defer reader.deinit();
+    var scroll: usize = 0;
+    var request: ?EvalRequest = .fresh;
+    var out: std.Io.Writer.Discarding = .init(&.{});
+    try testing.expectEqual(@as(u8, 0), try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, &tf.pane, &request, &out.writer, false, .{}));
+    // 案内を出し、全体の評価もしない(作り直したことにならないため)。
+    var said = false;
+    for (rig.hist.live()) |entry| {
+        try testing.expect(!std.mem.eql(u8, entry.input, "; a.scm\n"));
+        for (entry.parts.items) |part| {
+            if (std.mem.eql(u8, part.text, "the environment cannot be made again here\n")) said = true;
+        }
+    }
+    try testing.expect(said);
+    try testing.expectEqual(@as(?u8, null), try rig.eval("old"));
+    try rig.expectLast("old\n", &.{.{ .value, "5\n" }});
+}
+
+test "when the session cannot be made again, it is left out of the cleanup, and nothing is freed twice or kept" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // 保留があれば、作り直しの前に写しを取る(1つ目の確保)。2つ目の確保(作り直しの中)で、メモリが尽きる。
+    try testing.expectEqual(Session.Feed.more, try rig.session.feed("(define (f a)"));
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 1 });
+    try testing.expectError(error.OutOfMemory, rig.remake().run(failing.allocator(), &rig.session));
+    try testing.expect(failing.has_induced_failure);
+    // 持ち主は、作り直せなかったセッションを片付けない(`Rig.deinit` が `live` を見る)。漏れは `testing.allocator` が見る。
+    try testing.expect(!rig.live);
 }
 
 test "exitStatus keeps the low 8 bits of the exit code" {
