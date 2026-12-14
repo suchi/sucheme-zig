@@ -67,6 +67,7 @@ pub const FilePane = struct {
             .line = line + 1,
             .col = view.column(text, start, cursor) + 1,
             .focused = self.focused,
+            .prompt = self.editor.promptView(),
         };
     }
 
@@ -114,15 +115,25 @@ pub const Status = struct {
     line: usize,
     col: usize,
     focused: bool,
+    /// The search or the go-to-line prompt in progress (12d). その間は、名前と位置の代わりに、これを出す。
+    prompt: ?editor_mod.PromptView = null,
 };
 
 /// Writes the status row at `row`, `cols` cells wide: the name, the mark of a change, the line and the column,
-/// and a line to the right edge. 収まらない部分は切る。名前の制御文字は `?` にする。
+/// and a line to the right edge. 問い合わせの間は、その見出しと打った文字を出す。収まらない部分は切る。
+/// 名前と問い合わせの制御文字は `?` にする。
 pub fn writeStatus(w: *std.Io.Writer, row: usize, cols: usize, s: Status) std.Io.Writer.Error!void {
     try w.print("\x1b[{d};1H", .{row});
     const fill: u8 = if (s.focused) '=' else '-';
     var used: usize = 0;
     try put(w, &.{ fill, fill, ' ' }, &used, cols);
+    if (s.prompt) |p| {
+        try put(w, p.label, &used, cols);
+        try put(w, p.query, &used, cols);
+        try put(w, " ", &used, cols);
+        try w.splatByteAll(fill, cols - used);
+        return;
+    }
     try put(w, s.name, &used, cols);
     if (s.modified) try put(w, " *", &used, cols);
     var buf: [64]u8 = undefined;
@@ -286,6 +297,31 @@ test "the status of a pane counts the line and the display column of the cursor 
     defer quiet.deinit();
     _ = try pane.draw(&quiet.writer, .{ .top = 1, .rows = 1, .status_row = 0 }, 20);
     try testing.expect(std.mem.indexOf(u8, quiet.written(), "a.scm") == null);
+}
+
+test "the status row shows the prompt in place of the name and the place, and cuts it at the edge" {
+    const s = try statusText(30, .{ .name = "a.scm", .modified = true, .line = 3, .col = 5, .focused = true, .prompt = .{ .label = "I-search: ", .query = "de" } });
+    defer testing.allocator.free(s);
+    try testing.expectEqualStrings("\x1b[5;1H== I-search: de ==============", s);
+    // 問い合わせの制御文字は `?` にし、収まらない部分は切る。
+    const cut = try statusText(16, .{ .name = "a.scm", .modified = false, .line = 1, .col = 1, .focused = false, .prompt = .{ .label = "Goto line: ", .query = "1\x1b23" } });
+    defer testing.allocator.free(cut);
+    try testing.expectEqualStrings("\x1b[5;1H-- Goto line: 1?", cut);
+}
+
+test "a pane in a search shows the prompt on its status row" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.scm", .data = "(a)" });
+    var pane = try FilePane.open(testing.allocator, testing.io, tmp.dir, "a.scm");
+    defer pane.deinit();
+    pane.editor.buf.cursor = 3;
+    _ = try pane.editor.handleKey(.{ .ctrl = 0x12 });
+    _ = try pane.editor.handleKey(.{ .insert = 'a' });
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try pane.draw(&out.writer, .{ .top = 1, .rows = 1, .status_row = 2 }, 40);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[2;1H== I-search backward: a ==") != null);
 }
 
 test "the matching parenthesis is shown only while the pane has the keys" {

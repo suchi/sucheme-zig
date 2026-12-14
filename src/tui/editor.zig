@@ -21,6 +21,8 @@
 //!   作り直してからテキストの全体。12e)。誤りの位置へ移る:
 //!   `` Ctrl-X ` ``(11e)。`Ctrl-X` は前置きで、続くキーがこれらでなければ、そのキーごと捨てる。
 //! - 括弧つきの貼り付け: 始まりと終わりの印の間を溜め、1つの記録として入れる(`CR` と `CR LF` は改行にする)。
+//! - 逐次検索: `Ctrl-S`(前方)と `Ctrl-R`(後方)。行の番号への移動: `Alt-G`(12d)。問い合わせの間のキーは
+//!   `handlePromptKey` の doc にある。問い合わせは、状態の行に出す(`prompt` と `file_pane.zig`)。
 //!
 //! 行編集との違い: `Enter` は確定せずに改行を入れ、`Tab` は補完せずにタブを入れ、`Ctrl-D` は空のテキストでも
 //! 終わりにしない。上下の移動は、先頭と末尾の行で止まる(履歴を呼び出さない)。桁は、タブ位置で数える
@@ -73,6 +75,29 @@ pub const Action = enum {
     jump_to_error,
 };
 
+/// The largest number of digits the go-to-line prompt takes.
+const max_line_digits: usize = 9;
+
+/// An incremental search or a go-to-line prompt in progress (12d).
+pub const Prompt = struct {
+    kind: Kind,
+    /// The cursor and the scroll when the prompt began. `Ctrl-G` goes back to them.
+    origin: usize,
+    origin_scroll: view.Scroll,
+    /// The last search found nothing (the cursor stays at the last match).
+    failed: bool = false,
+    /// The cursor is at a match. 一致がまだ無い間の後方の検索は、カーソルの位置から始まる一致を数えない。
+    at_match: bool = false,
+
+    pub const Kind = enum { search_forward, search_backward, goto_line };
+};
+
+/// What the status row shows for a prompt: a label and what has been typed.
+pub const PromptView = struct {
+    label: []const u8,
+    query: []const u8,
+};
+
 pub const SetTextError = error{
     OutOfMemory,
     InvalidUtf8,
@@ -105,6 +130,10 @@ pub const Editor = struct {
     paste_cr: bool = false,
     /// The paste grew past `limit`. The rest of it is dropped, and the end mark refuses it.
     paste_overflow: bool = false,
+    /// The incremental search or the go-to-line prompt in progress, or null.
+    prompt: ?Prompt = null,
+    /// What has been typed into the prompt: the search query, or the digits of the line number.
+    query: std.ArrayList(u8) = .empty,
     /// The text as it was last loaded or saved. `isModified` compares the text with it.
     ///
     /// Why: 変更の印を、編集の操作ごとに立てる形にすると、テキストを変える経路(打鍵、切り取り、貼り付け、
@@ -123,6 +152,7 @@ pub const Editor = struct {
     }
 
     pub fn deinit(self: *Editor) void {
+        self.query.deinit(self.gpa);
         self.saved.deinit(self.gpa);
         self.paste_text.deinit(self.gpa);
         self.kill.deinit();
@@ -173,6 +203,7 @@ pub const Editor = struct {
         self.scroll = .{};
         self.prefix = false;
         self.endPaste();
+        self.endPrompt();
     }
 
     /// Puts the cursor at byte `pos` of the text, or at its end when `pos` is past it. `pos` は文字の境界である。
@@ -208,6 +239,13 @@ pub const Editor = struct {
 
     pub fn handleKey(self: *Editor, key: Key) Allocator.Error!Action {
         if (self.pasting) return self.handlePasteKey(key);
+        if (self.prompt != null) {
+            if (try self.handlePromptKey(key)) |action| return action;
+            // 問い合わせを閉じたので、状態の行を描き直させる。キー自身が何も変えなくても(割り当ての無いキー、
+            // `Ctrl-X` の前置き)、古い問い合わせが状態の行に残らないようにする。
+            const action = try self.handleKey(key);
+            return if (action == .none) .redraw else action;
+        }
         // 貼り付けの始まりは、前置きを取り消して、貼り付けとして扱う(本文がキーとして解釈されないように)。
         if (self.prefix and key != .paste_begin) {
             self.prefix = false;
@@ -284,6 +322,8 @@ pub const Editor = struct {
                 if (!try self.newlineAndIndent()) return .none;
                 self.kill.breakChain();
             },
+            0x13 => self.beginPrompt(.search_forward), // Ctrl-S
+            0x12 => self.beginPrompt(.search_backward), // Ctrl-R
             0x0B => try check(self.kill.killToEnd(&self.buf, &self.undo)), // Ctrl-K
             0x0E => self.moveLines(.down, 1), // Ctrl-N
             0x10 => self.moveLines(.up, 1), // Ctrl-P
@@ -324,6 +364,7 @@ pub const Editor = struct {
             'v' => self.moveLines(.up, self.page()),
             '<' => self.move(Buffer.moveToStart),
             '>' => self.move(Buffer.moveToEnd),
+            'g' => self.beginPrompt(.goto_line),
             'd' => try check(self.kill.killForwardWord(&self.buf, &self.undo)),
             'y' => { // Alt-Y
                 const ring = &self.kill;
@@ -339,6 +380,145 @@ pub const Editor = struct {
             else => return .none,
         }
         return .redraw;
+    }
+
+    /// What the status row shows while a prompt is in progress, or null.
+    pub fn promptView(self: *const Editor) ?PromptView {
+        const p = self.prompt orelse return null;
+        const label: []const u8 = switch (p.kind) {
+            .search_forward => if (p.failed) "Failing I-search: " else "I-search: ",
+            .search_backward => if (p.failed) "Failing I-search backward: " else "I-search backward: ",
+            .goto_line => "Goto line: ",
+        };
+        return .{ .label = label, .query = self.query.items };
+    }
+
+    fn beginPrompt(self: *Editor, kind: Prompt.Kind) void {
+        self.query.clearRetainingCapacity();
+        self.prompt = .{ .kind = kind, .origin = self.buf.cursor, .origin_scroll = self.scroll };
+        self.breakChains();
+    }
+
+    fn endPrompt(self: *Editor) void {
+        self.prompt = null;
+        self.query.clearRetainingCapacity();
+    }
+
+    /// The keys while a prompt is in progress. Returns the action when the prompt takes the key, or null when the
+    /// prompt has ended and the key is to be handled as usual.
+    ///
+    /// 逐次検索の間(行編集の逐次検索と同じ形):
+    /// - 文字: 問い合わせに足し、カーソルの位置(いまの一致か、始めた位置)から、向きに合わせて探す。一致がまだ
+    ///   無い後方の検索は、カーソルの位置から始まる一致を数えない(カーソルより前を探す)。
+    /// - `Ctrl-S` と `Ctrl-R`: 向きをそれに変えて、次(前)の一致へ。回り込まない。問い合わせが空なら、向きだけ変える。
+    /// - `Backspace`: 問い合わせを1文字縮め、始めた位置から探し直す。
+    /// - `Enter`: いまの位置で終える。`Ctrl-G` と `Ctrl-C`: 始めた位置とスクロールに戻って終える。
+    /// - それ以外のキー(貼り付けの始まりを含む): いまの位置で終え、そのキーを通常の割り当てで処理する。キーが
+    ///   何も変えなくても、状態の行を描き直させる(`handleKey`)。
+    ///
+    /// 行の番号への移動の間:
+    /// - 数字: 足す(`max_line_digits` 桁まで)。`Backspace`: 1桁消す。
+    /// - `Enter`: その行の先頭へ移って終える。行の数より大きい番号は最後の行、0 は最初の行に寄せる。空なら動かない。
+    /// - `Ctrl-G` と `Ctrl-C`: 動かずに終える。貼り付けの始まり: 終えて、通常の割り当てで処理する。
+    /// - それ以外のキー: 捨てる。
+    fn handlePromptKey(self: *Editor, key: Key) Allocator.Error!?Action {
+        const p = &self.prompt.?;
+        switch (key) {
+            .ctrl => |c| switch (c) {
+                0x07, 0x03 => { // Ctrl-G, Ctrl-C
+                    if (p.kind != .goto_line) {
+                        self.buf.cursor = p.origin;
+                        self.scroll = p.origin_scroll;
+                    }
+                    self.endPrompt();
+                    return .redraw;
+                },
+                0x0A, 0x0D => { // Enter
+                    if (p.kind == .goto_line) self.gotoLine();
+                    self.endPrompt();
+                    return .redraw;
+                },
+                0x08, 0x7F => { // Backspace
+                    const q = self.query.items;
+                    if (q.len > 0) {
+                        var cut = q.len - 1;
+                        while (cut > 0 and q[cut] & 0xC0 == 0x80) cut -= 1;
+                        self.query.shrinkRetainingCapacity(cut);
+                    }
+                    if (p.kind != .goto_line) {
+                        // 始めた位置には一致が無いとみなして探し直す(後方なら、始めた位置から始まる一致を数えない)。
+                        p.at_match = false;
+                        self.searchFrom(p.origin, p.kind, p.kind == .search_backward);
+                    }
+                    return .redraw;
+                },
+                0x13, 0x12 => if (p.kind != .goto_line) { // Ctrl-S, Ctrl-R
+                    p.kind = if (c == 0x13) .search_forward else .search_backward;
+                    if (self.query.items.len > 0) self.searchFrom(self.buf.cursor, p.kind, true);
+                    return .redraw;
+                },
+                else => {},
+            },
+            .insert => |cp| {
+                if (p.kind == .goto_line) {
+                    if (cp < '0' or cp > '9' or self.query.items.len >= max_line_digits) return .none;
+                    try self.query.append(self.gpa, @intCast(cp));
+                    return .redraw;
+                }
+                var tmp: [4]u8 = undefined;
+                const len = std.unicode.utf8Encode(cp, &tmp) catch return .none;
+                try self.query.appendSlice(self.gpa, tmp[0..len]);
+                // いまの一致が伸びるかを見る。一致がまだ無い後方の検索は、カーソルの位置より前を探す(Emacs と同じ)。
+                self.searchFrom(self.buf.cursor, p.kind, p.kind == .search_backward and !p.at_match);
+                return .redraw;
+            },
+            else => {},
+        }
+        if (p.kind == .goto_line and key != .paste_begin) return .none;
+        self.endPrompt();
+        return null;
+    }
+
+    /// Looks for the query from `from` in the direction of `kind`, and puts the cursor at the start of the match.
+    ///
+    /// `next` が偽なら、`from` から始まる一致も数える(打つたびに、いまの一致が伸びるかを見る)。真なら、`from` の
+    /// 一致を飛ばして、次(前)の一致を探す。見つからなければ、カーソルを動かさずに `failed` を立てる。
+    /// 問い合わせが空なら、カーソルを `from` に置く。
+    fn searchFrom(self: *Editor, from: usize, kind: Prompt.Kind, next: bool) void {
+        const p = &self.prompt.?;
+        const t = self.buf.text();
+        const q = self.query.items;
+        if (q.len == 0) {
+            self.buf.cursor = from;
+            p.failed = false;
+            p.at_match = false;
+            return;
+        }
+        const found: ?usize = switch (kind) {
+            .search_forward => std.mem.indexOfPos(u8, t, if (next) from + 1 else from, q),
+            .search_backward => blk: {
+                // 始まりが `from` 以下(`next` なら `from` 未満)の一致のうち、最後のもの。
+                if (next and from == 0) break :blk null;
+                const last_start = if (next) from - 1 else from;
+                break :blk std.mem.lastIndexOf(u8, t[0..@min(last_start + q.len, t.len)], q);
+            },
+            .goto_line => unreachable,
+        };
+        if (found) |at| {
+            self.buf.cursor = at;
+            p.failed = false;
+            p.at_match = true;
+        } else p.failed = true;
+    }
+
+    /// Moves the cursor to the start of the line whose number is in the query.
+    fn gotoLine(self: *Editor) void {
+        const digits = self.query.items;
+        if (digits.len == 0) return;
+        const n = std.fmt.parseInt(usize, digits, 10) catch return;
+        const t = self.buf.text();
+        const line = @min(@max(n, 1), view.lineCount(t));
+        self.setCursor(view.lineStartAt(t, line - 1) orelse t.len);
     }
 
     /// 貼り付けの本文のキー。文字、改行、`Tab` は、そのまま溜める。`Ctrl-C` は、終わりの印が届かない端末から
@@ -740,15 +920,20 @@ test "Ctrl-X o asks for the other pane, and Ctrl-X with any other key drops that
     try expectMarked("|x", &e);
 }
 
-test "Ctrl-X Ctrl-S asks for a save, and Ctrl-S alone does nothing" {
+test "Ctrl-X Ctrl-S asks for a save, and Ctrl-S alone begins a search" {
     var e = try fromMarked("a|b");
     defer e.deinit();
-    try testing.expectEqual(Action.none, try feed(&e, "\x13"));
     try testing.expectEqual(Action.none, try feed(&e, "\x18"));
     try testing.expectEqual(Action.save, try feed(&e, "\x13"));
     try expectMarked("a|b", &e);
-    // 前置きは使われたので、続く `Ctrl-S` は保存にならない。
-    try testing.expectEqual(Action.none, try feed(&e, "\x13"));
+    try expectPrompt("", &e);
+    // 前置きは使われたので、続く `Ctrl-S` は保存にならず、検索を始める。
+    try testing.expectEqual(Action.redraw, try feed(&e, "\x13"));
+    try expectPrompt("I-search: ", &e);
+    // 検索の間の Ctrl-X は、検索を終えてから前置きになる。状態の行を描き直させる。
+    try testing.expectEqual(Action.redraw, try feed(&e, "\x18"));
+    try expectPrompt("", &e);
+    try testing.expectEqual(Action.save, try feed(&e, "\x13"));
 }
 
 test "Ctrl-X Ctrl-E, Ctrl-X Ctrl-B and Ctrl-X ` ask to evaluate the form, the file, and to go to the error" {
@@ -1181,4 +1366,227 @@ test "a setText that fails keeps the saved text and the mark" {
     try testing.expect(e.isModified());
     _ = try feed(&e, "\x1f");
     try testing.expect(!e.isModified());
+}
+
+/// 問い合わせの見出しと打った文字を、1つの文字列にして比べる。問い合わせが無ければ空。
+fn expectPrompt(expected: []const u8, e: *const Editor) !void {
+    const p = e.promptView() orelse return testing.expectEqualStrings(expected, "");
+    const got = try std.mem.concat(testing.allocator, u8, &.{ p.label, p.query });
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(expected, got);
+}
+
+test "Ctrl-S searches forward as the query grows, and Ctrl-S again finds the next match" {
+    var e = try fromMarked("|(define x 1)\n(display x)\n(define y x)");
+    defer e.deinit();
+    try testing.expectEqual(Action.redraw, try feed(&e, "\x13"));
+    try expectPrompt("I-search: ", &e);
+    _ = try feed(&e, "d");
+    try expectMarked("(|define x 1)\n(display x)\n(define y x)", &e);
+    // 問い合わせが伸びても、いまの一致が続けば動かない。
+    _ = try feed(&e, "e");
+    try expectMarked("(|define x 1)\n(display x)\n(define y x)", &e);
+    try expectPrompt("I-search: de", &e);
+    _ = try feed(&e, "\x13");
+    try expectMarked("(define x 1)\n(display x)\n(|define y x)", &e);
+    // 次の一致が無ければ、動かずに失敗を示す。回り込まない。
+    _ = try feed(&e, "\x13");
+    try expectMarked("(define x 1)\n(display x)\n(|define y x)", &e);
+    try expectPrompt("Failing I-search: de", &e);
+    // Enter で、その位置で終える。
+    _ = try feed(&e, "\r");
+    try expectMarked("(define x 1)\n(display x)\n(|define y x)", &e);
+    try expectPrompt("", &e);
+}
+
+test "a query that grows past the current match moves on, and fails when nothing has it" {
+    var e = try fromMarked("|ab ac ab");
+    defer e.deinit();
+    _ = try feed(&e, "\x13a");
+    try expectMarked("|ab ac ab", &e);
+    _ = try feed(&e, "c");
+    try expectMarked("ab |ac ab", &e);
+    _ = try feed(&e, "x");
+    try expectMarked("ab |ac ab", &e);
+    try expectPrompt("Failing I-search: acx", &e);
+    // Backspace は1文字縮め、始めた位置から探し直す。
+    _ = try feed(&e, "\x7f");
+    try expectMarked("ab |ac ab", &e);
+    try expectPrompt("I-search: ac", &e);
+    _ = try feed(&e, "\x7f");
+    try expectMarked("|ab ac ab", &e);
+    // 空になれば、始めた位置に戻る。
+    _ = try feed(&e, "\x7f\x7f");
+    try expectMarked("|ab ac ab", &e);
+    try expectPrompt("I-search: ", &e);
+}
+
+test "Ctrl-R searches backward from the cursor, and Ctrl-S and Ctrl-R turn the direction" {
+    var e = try fromMarked("ab ab ab|");
+    defer e.deinit();
+    _ = try feed(&e, "\x12a");
+    try expectMarked("ab ab |ab", &e);
+    try expectPrompt("I-search backward: a", &e);
+    _ = try feed(&e, "b\x12");
+    try expectMarked("ab |ab ab", &e);
+    _ = try feed(&e, "\x12");
+    try expectMarked("|ab ab ab", &e);
+    _ = try feed(&e, "\x12");
+    try expectMarked("|ab ab ab", &e);
+    try expectPrompt("Failing I-search backward: ab", &e);
+    _ = try feed(&e, "\x13");
+    try expectMarked("ab |ab ab", &e);
+    try expectPrompt("I-search: ab", &e);
+}
+
+test "Ctrl-G and Ctrl-C leave the search and go back to where it began, with the scroll" {
+    for ([_][]const u8{ "\x07", "\x03" }) |cancel| {
+        var e = try fromMarked("|" ++ ten_lines);
+        defer e.deinit();
+        _ = try drawAndDiscard(&e, 3, 20);
+        _ = try feed(&e, "\x139");
+        try testing.expectEqual(@as(usize, 18), e.buf.cursor);
+        _ = try drawAndDiscard(&e, 3, 20);
+        try testing.expectEqual(@as(usize, 7), e.scroll.top);
+        try testing.expectEqual(Action.redraw, try feed(&e, cancel));
+        try testing.expectEqual(@as(usize, 0), e.buf.cursor);
+        try testing.expectEqual(@as(usize, 0), e.scroll.top);
+        try expectPrompt("", &e);
+    }
+}
+
+test "another key ends the search at the match and acts as itself" {
+    var e = try fromMarked("|abc abc");
+    defer e.deinit();
+    _ = try feed(&e, "\x13bc\x13");
+    try expectMarked("abc a|bc", &e);
+    // Ctrl-F は、検索を終えてから、1文字進む。
+    _ = try feed(&e, "\x06");
+    try expectMarked("abc ab|c", &e);
+    try expectPrompt("", &e);
+    // 貼り付けも、検索を終えてから貼り付けとして入る。
+    _ = try feed(&e, "\x01\x13a\x1b[200~X\x1b[201~");
+    try expectMarked("X|abc abc", &e);
+    try expectPrompt("", &e);
+}
+
+test "the search finds a match made of multibyte characters, and Backspace removes a whole character" {
+    var e = try fromMarked("|xあいx");
+    defer e.deinit();
+    _ = try feed(&e, "\x13い");
+    try expectMarked("xあ|いx", &e);
+    _ = try feed(&e, "\x7f");
+    try expectPrompt("I-search: ", &e);
+    try expectMarked("|xあいx", &e);
+}
+
+test "Alt-G goes to the start of the line whose number is typed" {
+    var e = try fromMarked("|" ++ ten_lines);
+    defer e.deinit();
+    try testing.expectEqual(Action.redraw, try feed(&e, "\x1bg"));
+    try expectPrompt("Goto line: ", &e);
+    _ = try feed(&e, "7");
+    try expectPrompt("Goto line: 7", &e);
+    // 入力の間は、カーソルは動かない。
+    try testing.expectEqual(@as(usize, 0), e.buf.cursor);
+    _ = try feed(&e, "\r");
+    try testing.expectEqual(@as(usize, 12), e.buf.cursor); // 7 行目(番号 6)の先頭
+    try expectPrompt("", &e);
+}
+
+test "a line number out of range goes to the first or the last line, and an empty one does not move" {
+    const cases = [_]struct { keys: []const u8, cursor: usize }{
+        .{ .keys = "\x1bg11\r", .cursor = 18 }, // 10 行しかない
+        .{ .keys = "\x1bg999999999\r", .cursor = 18 },
+        .{ .keys = "\x1bg0\r", .cursor = 0 },
+        .{ .keys = "\x1bg\r", .cursor = 4 },
+        .{ .keys = "\x1bg10\r", .cursor = 18 },
+        .{ .keys = "\x1bg1\r", .cursor = 0 },
+    };
+    for (cases) |c| {
+        var e = try fromMarked("0\n1\n|2\n3\n4\n5\n6\n7\n8\n9");
+        defer e.deinit();
+        _ = try feed(&e, c.keys);
+        try testing.expectEqual(c.cursor, e.buf.cursor);
+        try expectPrompt("", &e);
+    }
+}
+
+test "the go-to-line prompt takes only digits, up to its limit, and Ctrl-G leaves it without moving" {
+    var e = try fromMarked("ab\n|cd");
+    defer e.deinit();
+    _ = try feed(&e, "\x1bg1x\x02\x1b[A2");
+    try expectPrompt("Goto line: 12", &e);
+    _ = try feed(&e, "\x7f");
+    try expectPrompt("Goto line: 1", &e);
+    _ = try feed(&e, "\x7f\x7f");
+    try expectPrompt("Goto line: ", &e);
+    _ = try feed(&e, "1234567890");
+    try expectPrompt("Goto line: 123456789", &e);
+    _ = try feed(&e, "\x07");
+    try expectMarked("ab\n|cd", &e);
+    try expectPrompt("", &e);
+    try testing.expectEqualStrings("ab\ncd", e.text());
+}
+
+test "a key that ends a prompt asks for a redraw even when it does nothing itself, so the old prompt is not left" {
+    // 割り当ての無いキー(PageUp、Ctrl-Q、Alt-x)と、Ctrl-X の前置き。
+    for ([_][]const u8{ "\x1b[5~", "\x11", "\x1bx", "\x18" }) |k| {
+        var e = try fromMarked("|abc");
+        defer e.deinit();
+        _ = try feed(&e, "\x13b");
+        try testing.expectEqual(Action.redraw, try feed(&e, k));
+        try expectPrompt("", &e);
+        try expectMarked("a|bc", &e);
+    }
+    // 行への移動の間の貼り付けは、問い合わせを閉じてから、貼り付けとして入る。
+    var g = try fromMarked("|ab");
+    defer g.deinit();
+    _ = try feed(&g, "\x1bg");
+    try testing.expectEqual(Action.none, try feed(&g, "\x1b[200~X"));
+    try expectPrompt("", &g);
+    try testing.expectEqual(Action.redraw, try feed(&g, "\x1b[201~"));
+    try expectMarked("X|ab", &g);
+}
+
+test "a backward search does not take the match at the cursor where it begins" {
+    var e = try fromMarked("あい|あい");
+    defer e.deinit();
+    _ = try feed(&e, "\x12あ");
+    try expectMarked("|あいあい", &e);
+    try expectPrompt("I-search backward: あ", &e);
+    // 一致のあとで伸ばすときは、いまの一致を数える。
+    _ = try feed(&e, "い");
+    try expectMarked("|あいあい", &e);
+    // Backspace で探し直すときも、始めた位置の一致は数えない。
+    _ = try feed(&e, "\x7f");
+    try expectMarked("|あいあい", &e);
+    // 前方の検索は、始めた位置の一致を数える。
+    var f = try fromMarked("あい|あい");
+    defer f.deinit();
+    _ = try feed(&f, "\x13あ");
+    try expectMarked("あい|あい", &f);
+}
+
+test "shrinking a failed query to nothing brings back the plain label" {
+    var e = try fromMarked("|abc");
+    defer e.deinit();
+    _ = try feed(&e, "\x13zz");
+    try expectPrompt("Failing I-search: zz", &e);
+    _ = try feed(&e, "\x7f\x7f");
+    try expectPrompt("I-search: ", &e);
+    var b = try fromMarked("abc|");
+    defer b.deinit();
+    _ = try feed(&b, "\x12zz\x7f\x7f");
+    try expectPrompt("I-search backward: ", &b);
+}
+
+test "setText ends a prompt, and the text is never changed by one" {
+    var e = try fromMarked("|abc");
+    defer e.deinit();
+    _ = try feed(&e, "\x13b");
+    try e.setText("new");
+    try expectPrompt("", &e);
+    _ = try feed(&e, "x");
+    try expectMarked("x|new", &e);
 }
