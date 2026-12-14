@@ -293,13 +293,16 @@ pub const PaneTerminal = struct {
                     .invalid => |k| self.dropKeyBytes(k),
                     .key => |d| {
                         self.dropKeyBytes(d.consumed);
-                        // 状態の行の案内(保存の結果など)は、次のキーで消す。
+                        // 状態の行の案内(保存の結果など)は、次のキーで消す。ただし、終わる前の案内は、案内が
+                        // 示すキー(`Ctrl-X o` で入力欄へ移る)の間は残す。
+                        const quit = f.quit_notice;
                         f.clearNotice();
                         // メモリが足りないときは、そのキーを捨てる(編集の部品は、何も変えていない)。
                         switch (f.editor.handleKey(d.key) catch editor_mod.Action.none) {
-                            .none => {},
+                            .none => if (quit and f.editor.prefix) f.setQuitNotice(),
                             .redraw => self.redrawFile(),
                             .other_pane => {
+                                if (quit) f.setQuitNotice();
                                 f.focused = false;
                                 self.key_len = 0;
                                 self.repaint();
@@ -2295,6 +2298,32 @@ test "the notice before quitting with unsaved changes is on the status row too" 
     try testing.expectEqualStrings(file_pane.quit_notice_editor, tf.pane.status().notice);
     tf.pane.focused = false;
     try testing.expectEqualStrings(file_pane.quit_notice_input, tf.pane.status().notice);
+}
+
+test "the notice before quitting stays through the Ctrl-X o it names, and goes at any other key of the editor pane" {
+    var tf: TestFile = undefined;
+    try tf.init("(a)\n");
+    defer tf.deinit();
+    var hist: history.History = .init(testing.allocator);
+    defer hist.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // Ctrl-X o で入力欄へ移る。案内は残り、入力欄の文言になる。
+    tf.pane.setQuitNotice();
+    var script: lr.Script = .{ .bytes = "\x18o", .height = 24, .cols = 80 };
+    var pane: PaneTerminal = .{ .inner = scripted(&script), .out = &out.writer, .history = &hist, .gpa = testing.allocator, .file = &tf.pane };
+    const term = pane.terminal();
+    try term.begin();
+    defer term.finish();
+    try testing.expectError(error.Resized, term.readByte());
+    try testing.expect(!tf.pane.focused);
+    try testing.expectEqualStrings(file_pane.quit_notice_input, tf.pane.status().notice);
+    // 編集の欄のほかのキー(ここでは x)は、案内を消す。
+    tf.pane.focused = true;
+    var other: lr.Script = .{ .bytes = "x", .height = 24, .cols = 80 };
+    pane.inner = scripted(&other);
+    try testing.expectEqual(@as(?u8, null), try term.readByte());
+    try testing.expectEqualStrings("", tf.pane.status().notice);
 }
 
 test "a line accepted or an evaluation takes the notice off the status row, and an empty line does not" {
