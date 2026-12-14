@@ -25,10 +25,11 @@
 //! - 評価の間の描き直し(12a): 評価の区切りごとに `Session` が呼ぶ口(`Session.setPause`)で、前に描いてから
 //!   `redraw_interval_ns` が過ぎていれば、それまでの出力を履歴に移して、画面を描き直す(`Redraw`)。
 //!
+//! - 評価中の入力(12b): 評価中のプログラムが標準の入力ポートから読むと、入力欄で1行を読み(プロンプト `< `)、
+//!   確定した行をプログラムに渡して、履歴の欄にも残す(`ConsoleInput`)。
+//!
 //! - 環境の作り直し(12e): `Ctrl-X Ctrl-R`(編集の欄があるとき)は、`Session` を同じ選択で同じ場所に作り直して
 //!   から、ファイルの全体を評価する(`Remake`)。
-//! - 評価中の入力(12b):評価中のプログラムが標準の入力ポートから読むと、入力欄で1行を読み(プロンプト `< `)、
-//!   確定した行をプログラムに渡して、履歴の欄にも残す(`ConsoleInput`)。
 //!
 //! この版の制約: 評価の間(読み取りの外)は、端末が元の設定(エコーあり)に戻るので、打鍵のエコーが画面に出うる
 //! (次の描き直しで消える)。
@@ -706,7 +707,8 @@ pub const EvalRequest = enum {
     /// `Ctrl-X Ctrl-B`: the whole text.
     file,
     /// `Ctrl-X Ctrl-R`: make the environment again, then the whole text (12e). 結果は `sucheme <file>` と同じ環境から
-    /// 評価したものになる。
+    /// 評価したものになる(`(command-line)` の値は、`.file` と同じく、`sucheme <file>` とは違う)。全体の評価の部分は
+    /// `.file` と同じである(`evalEditor`)。
     fresh,
 };
 
@@ -856,7 +858,7 @@ fn readEvalLoop(
                         try remake.run(gpa, session);
                         try showMessage(gpa, hist, .note, "the environment was made again", .{});
                     }
-                    const exited = try evalEditor(gpa, session, hist, rec, value, file, if (what == .fresh) .file else what, watch, hooks);
+                    const exited = try evalEditor(gpa, session, hist, rec, value, file, what, watch, hooks);
                     recordErrorPlace(session, file);
                     if (exited) |exit_status| {
                         if (guard.attempt(unsavedText(file), .exit, exit_status)) |status| return status;
@@ -2966,8 +2968,30 @@ test "without a way to make the session again, Ctrl-X Ctrl-R says so and keeps t
     var request: ?EvalRequest = .fresh;
     var out: std.Io.Writer.Discarding = .init(&.{});
     try testing.expectEqual(@as(u8, 0), try readEvalLoop(testing.allocator, &reader, &rig.session, &rig.hist, &rig.rec, &rig.sinks.value.writer, &scroll, &tf.pane, &request, &out.writer, false, .{}));
+    // 案内を出し、全体の評価もしない(作り直したことにならないため)。
+    var said = false;
+    for (rig.hist.live()) |entry| {
+        try testing.expect(!std.mem.eql(u8, entry.input, "; a.scm\n"));
+        for (entry.parts.items) |part| {
+            if (std.mem.eql(u8, part.text, "the environment cannot be made again here\n")) said = true;
+        }
+    }
+    try testing.expect(said);
     try testing.expectEqual(@as(?u8, null), try rig.eval("old"));
     try rig.expectLast("old\n", &.{.{ .value, "5\n" }});
+}
+
+test "when the session cannot be made again, it is left out of the cleanup, and nothing is freed twice or kept" {
+    var rig: Rig = .{};
+    try rig.start(roomy);
+    defer rig.deinit();
+    // 保留があれば、作り直しの前に写しを取る(1つ目の確保)。2つ目の確保(作り直しの中)で、メモリが尽きる。
+    try testing.expectEqual(Session.Feed.more, try rig.session.feed("(define (f a)"));
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 1 });
+    try testing.expectError(error.OutOfMemory, rig.remake().run(failing.allocator(), &rig.session));
+    try testing.expect(failing.has_induced_failure);
+    // 持ち主は、作り直せなかったセッションを片付けない(`Rig.deinit` が `live` を見る)。漏れは `testing.allocator` が見る。
+    try testing.expect(!rig.live);
 }
 
 test "exitStatus keeps the low 8 bits of the exit code" {
