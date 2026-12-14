@@ -68,9 +68,11 @@ pub const ReadError = std.Io.Reader.Error || std.Io.Writer.Error || Allocator.Er
 
 /// The most bytes one bracketed paste can bring into the line. 超えた貼り付けは、全体を捨てる。
 ///
-/// Why: REPL と TUI は、保留の入力を 64 KiB(`Session.max_input`、`src/main.zig` の `max_line`)までしか受けない。
-/// それより長い貼り付けは、入れても評価できないので、溜めない。
-pub const max_paste: usize = 64 * 1024;
+/// Why: REPL と TUI は、保留の入力を、確定の改行を含めて 64 KiB(`Session.max_input`、`src/main.zig` の
+/// `max_line`)までしか受けない。貼り付けだけの行が評価できるよう、改行の 1 バイトを引いた。それより長い
+/// 貼り付けは、入れても評価できないので、溜めない。行にほかの文字や続きの行があるときは、この上限に
+/// 収まっても、評価の上限を超えることがある(そのときは、REPL と TUI が上限の誤りを出す)。
+pub const max_paste: usize = 64 * 1024 - 1;
 
 /// The plain reader: writes the prompt and reads up to the newline.
 pub const Dumb = struct {
@@ -421,6 +423,11 @@ pub const Editor = struct {
                         switch (try self.handleKey(d.key)) {
                             .none => {},
                             .redraw => try self.draw(term, out, prompt, true),
+                            .ring => {
+                                try self.draw(term, out, prompt, true);
+                                try out.writeAll(bell);
+                                try out.flush();
+                            },
                             .list => try self.writeListing(term, out, prompt),
                             .accept => {
                                 self.buf.moveToEnd();
@@ -445,7 +452,11 @@ pub const Editor = struct {
         }
     }
 
-    const Action = enum { none, redraw, list, accept, end, interrupt };
+    /// `ring` は、描き直してから端末のベルを鳴らす(上限を超えて捨てた貼り付け)。
+    const Action = enum { none, redraw, ring, list, accept, end, interrupt };
+
+    /// The bell (BEL). 画面には何も描かず、端末が音か点滅で知らせる。
+    const bell = "\x07";
 
     fn dropListing(self: *Editor) void {
         if (self.listing) |l| self.gpa.free(l);
@@ -621,13 +632,14 @@ pub const Editor = struct {
             },
             .paste_end => {
                 self.pasting = false;
-                // 上限を超えた貼り付けは、溜めた本文を捨ててある(`gather`)ので、何も入らない。
+                // 上限を超えた貼り付けは、溜めた本文を捨ててある(`gather`)ので、何も入らない。捨てたことは、
+                // 行が変わらないだけでは分からないので、ベルで知らせる。
                 if (self.paste_text.items.len > 0) {
                     try check(self.undo.insertSlice(&self.buf, self.paste_text.items));
                     self.paste_text.clearRetainingCapacity();
                 }
                 self.kill.breakChain();
-                return .redraw;
+                return if (self.paste_overflow) .ring else .redraw;
             },
             else => {},
         }
@@ -1899,6 +1911,28 @@ test "a paste longer than its limit is dropped whole, and one that fits goes in"
     defer run.deinit();
     try testing.expectEqualStrings("x", run.results.items[0].line);
     try testing.expectEqualStrings("ab\nc", run.results.items[1].line);
+}
+
+test "a paste that goes on past its limit stays dropped, and rings the bell once at its end" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    editor.paste_limit = 4;
+    // 上限を超えたあとに続く "XY" も、入れない(超えた時点で溜めるのをやめる)。
+    var run = try runScript(&editor, paste_on ++ "abcdeXY" ++ paste_off ++ "\r", 1);
+    defer run.deinit();
+    try testing.expectEqualStrings("", run.results.items[0].line);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, run.out.written(), "\x07"));
+}
+
+test "a paste that fits rings no bell, and a second paste in the same line goes in after what was typed" {
+    var editor: Editor = .init(testing.allocator);
+    defer editor.deinit();
+    editor.paste_limit = 4;
+    // 1つ目は上限を超えて捨て、2つ目と3つ目は入る。上限は、1回の貼り付けごとに数える。
+    var run = try runScript(&editor, paste_on ++ "abcde" ++ paste_off ++ paste_on ++ "ab" ++ paste_off ++ "x" ++ paste_on ++ "cdef" ++ paste_off ++ "\r", 1);
+    defer run.deinit();
+    try testing.expectEqualStrings("abxcdef", run.results.items[0].line);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, run.out.written(), "\x07"));
 }
 
 test "a paste whose end marker never comes keeps no more than its limit" {
