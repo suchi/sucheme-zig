@@ -33,6 +33,14 @@ pub const FilePane = struct {
     focused: bool = true,
     /// Where in this file the last evaluation's error was raised, or null (11e). `` Ctrl-X ` `` moves there.
     error_place: ?Location = null,
+    /// A short notice the status row shows after the name (12f): the result of a save, the notice before quitting.
+    /// 低い画面では履歴の欄が見えないので、同じ結果を状態の行にも出す。編集の欄が次のキーを受けたとき、
+    /// 次の評価と、入力欄で行を確定したときに消す。
+    notice_buf: [notice_bytes]u8 = undefined,
+    notice_len: usize = 0,
+    /// Whether the notice is the one before quitting (`quit_notice_input` or `quit_notice_editor`).
+    /// 文言は、キーがどちらの欄にあるかで変わるので、描くときに選ぶ。
+    quit_notice: bool = false,
 
     /// Reads the file `path` in `dir`; a file that is not there opens as an empty text, and saving creates it.
     pub fn open(gpa: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) OpenError!FilePane {
@@ -55,6 +63,33 @@ pub const FilePane = struct {
         try self.editor.markSaved();
     }
 
+    /// Sets the notice of the status row. 置き場所に入らない分は、文字の境界で切る。
+    pub fn setNotice(self: *FilePane, text: []const u8) void {
+        var n = @min(text.len, notice_bytes);
+        // 切った所が文字の途中なら、その文字の始まりまで戻す(続きのバイトは 0b10xxxxxx)。
+        while (n < text.len and n > 0 and text[n] & 0xC0 == 0x80) n -= 1;
+        @memcpy(self.notice_buf[0..n], text[0..n]);
+        self.notice_len = n;
+        self.quit_notice = false;
+    }
+
+    /// Sets the notice before quitting with unsaved changes.
+    pub fn setQuitNotice(self: *FilePane) void {
+        self.notice_len = 0;
+        self.quit_notice = true;
+    }
+
+    pub fn clearNotice(self: *FilePane) void {
+        self.notice_len = 0;
+        self.quit_notice = false;
+    }
+
+    /// The notice the status row shows now, or "".
+    pub fn notice(self: *const FilePane) []const u8 {
+        if (self.quit_notice) return if (self.focused) quit_notice_editor else quit_notice_input;
+        return self.notice_buf[0..self.notice_len];
+    }
+
     /// What the status row shows now.
     pub fn status(self: *const FilePane) Status {
         const text = self.editor.text();
@@ -68,6 +103,7 @@ pub const FilePane = struct {
             .col = view.column(text, start, cursor) + 1,
             .focused = self.focused,
             .prompt = self.editor.promptView(),
+            .notice = self.notice(),
         };
     }
 
@@ -117,7 +153,21 @@ pub const Status = struct {
     focused: bool,
     /// The search or the go-to-line prompt in progress (12d). その間は、名前と位置の代わりに、これを出す。
     prompt: ?editor_mod.PromptView = null,
+    /// A short notice (12f). 空でなければ、位置の代わりに、名前のあとに出す。問い合わせの間は出さない。
+    notice: []const u8 = "",
 };
+
+/// The most bytes of a notice on the status row. 状態の行は1行なので、長い案内は切れる。
+pub const notice_bytes = 96;
+
+/// The notice before quitting with unsaved changes, while the keys go to the input pane (12f).
+pub const quit_notice_input = "unsaved: Ctrl-D again quits";
+
+/// The same notice while the keys go to the editor pane, where `Ctrl-D` deletes a character.
+/// Why: 編集の欄の `Ctrl-D` は1文字を消すので、入力欄の文言に従うと、テキストが変わり、確認もやり直しになる。
+/// 先に入力欄へ移るキーを示す。
+/// 40 桁の画面で、変更の印と並べても切れない長さにした。
+pub const quit_notice_editor = "unsaved: Ctrl-X o, Ctrl-D quits";
 
 /// Writes the status row at `row`, `cols` cells wide: the name, the mark of a change, the line and the column,
 /// and a line to the right edge. 問い合わせの間は、その見出しと打った文字を出す。収まらない部分は切る。
@@ -134,6 +184,18 @@ pub fn writeStatus(w: *std.Io.Writer, row: usize, cols: usize, s: Status) std.Io
         try w.splatByteAll(fill, cols - used);
         return;
     }
+    if (s.notice.len > 0) {
+        // 狭い行では、案内を先に収め、名前は残りの幅に入る分だけを出す(案内の要点が切れないように)。
+        const tail = @as(usize, if (s.modified) 2 else 0) + 1 + cells(s.notice) + 1;
+        const name_limit = used + (if (cols > used + tail) cols - used - tail else 0);
+        try put(w, s.name, &used, name_limit);
+        if (s.modified) try put(w, " *", &used, cols);
+        try put(w, " ", &used, cols);
+        try put(w, s.notice, &used, cols);
+        try put(w, " ", &used, cols);
+        try w.splatByteAll(fill, cols - used);
+        return;
+    }
     try put(w, s.name, &used, cols);
     if (s.modified) try put(w, " *", &used, cols);
     var buf: [64]u8 = undefined;
@@ -146,16 +208,34 @@ pub fn writeStatus(w: *std.Io.Writer, row: usize, cols: usize, s: Status) std.Io
 fn put(w: *std.Io.Writer, text: []const u8, used: *usize, cols: usize) std.Io.Writer.Error!void {
     var i: usize = 0;
     while (i < text.len) {
-        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        const end = @min(i + len, text.len);
-        const cp = std.unicode.utf8Decode(text[i..end]) catch 0xFFFD;
-        const control = cp < 0x20 or (cp >= 0x7F and cp <= 0x9F);
-        const n: usize = if (control) 1 else width.width(cp);
-        if (used.* + n > cols) return;
-        if (control) try w.writeByte('?') else try w.writeAll(text[i..end]);
-        used.* += n;
-        i = end;
+        const c = charAt(text, i);
+        if (used.* + c.cells > cols) return;
+        if (c.control) try w.writeByte('?') else try w.writeAll(text[i..c.end]);
+        used.* += c.cells;
+        i = c.end;
     }
+}
+
+/// The cells `put` takes for the whole of `text`.
+fn cells(text: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const c = charAt(text, i);
+        n += c.cells;
+        i = c.end;
+    }
+    return n;
+}
+
+/// The character of `text` at byte `i`: where it ends, how many cells it takes, and whether it is a control.
+/// 制御文字は `?` の1桁で描く。
+fn charAt(text: []const u8, i: usize) struct { end: usize, cells: usize, control: bool } {
+    const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+    const end = @min(i + len, text.len);
+    const cp = std.unicode.utf8Decode(text[i..end]) catch 0xFFFD;
+    const control = cp < 0x20 or (cp >= 0x7F and cp <= 0x9F);
+    return .{ .end = end, .cells = if (control) 1 else width.width(cp), .control = control };
 }
 
 /// What the error of `FilePane.open` says, after `cannot read <file>: `.
@@ -297,6 +377,69 @@ test "the status of a pane counts the line and the display column of the cursor 
     defer quiet.deinit();
     _ = try pane.draw(&quiet.writer, .{ .top = 1, .rows = 1, .status_row = 0 }, 20);
     try testing.expect(std.mem.indexOf(u8, quiet.written(), "a.scm") == null);
+}
+
+test "the status row shows a notice after the name in place of the place, and a prompt wins over it" {
+    const s = try statusText(30, .{ .name = "a.scm", .modified = true, .line = 3, .col = 5, .focused = true, .notice = "saved" });
+    defer testing.allocator.free(s);
+    try testing.expectEqualStrings("\x1b[5;1H== a.scm * saved =============", s);
+    const p = try statusText(30, .{ .name = "a.scm", .modified = false, .line = 1, .col = 1, .focused = true, .notice = "saved", .prompt = .{ .label = "I-search: ", .query = "x" } });
+    defer testing.allocator.free(p);
+    try testing.expect(std.mem.indexOf(u8, p, "saved") == null);
+}
+
+test "on a narrow status row, the notice comes whole and the name takes what is left" {
+    // 名前が長くても、案内の要点(末尾の quits)は切れない。名前は、残りの幅に入る分だけ出る。
+    const s = try statusText(40, .{ .name = "a-long-file-name.scm", .modified = true, .line = 1, .col = 1, .focused = true, .notice = quit_notice_editor });
+    defer testing.allocator.free(s);
+    try testing.expectEqualStrings("\x1b[5;1H== a- * " ++ quit_notice_editor ++ " ", s);
+    // 名前の入る余地が無ければ、名前を出さない。
+    const none = try statusText(32, .{ .name = "a.scm", .modified = false, .line = 1, .col = 1, .focused = false, .notice = quit_notice_input });
+    defer testing.allocator.free(none);
+    try testing.expectEqualStrings("\x1b[5;1H--  " ++ quit_notice_input ++ " ", none);
+    // 幅に余裕があれば、名前は切らない。
+    const roomy = try statusText(80, .{ .name = "a-long-file-name.scm", .modified = false, .line = 1, .col = 1, .focused = true, .notice = "saved" });
+    defer testing.allocator.free(roomy);
+    try testing.expect(std.mem.indexOf(u8, roomy, "== a-long-file-name.scm saved ==") != null);
+}
+
+test "the notice before quitting names the keys for the pane that has them" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pane: FilePane = try .open(testing.allocator, testing.io, tmp.dir, "q.scm");
+    defer pane.deinit();
+    pane.setQuitNotice();
+    try testing.expectEqualStrings(quit_notice_editor, pane.status().notice);
+    pane.focused = false;
+    try testing.expectEqualStrings(quit_notice_input, pane.status().notice);
+    // ほかの案内に替えると、終わる前の案内ではなくなる。
+    pane.setNotice("saved");
+    pane.focused = true;
+    try testing.expectEqualStrings("saved", pane.status().notice);
+    pane.setQuitNotice();
+    pane.clearNotice();
+    try testing.expectEqualStrings("", pane.status().notice);
+}
+
+test "a notice of the pane is kept until it is cleared, and a long one is cut at a character" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pane: FilePane = try .open(testing.allocator, testing.io, tmp.dir, "n.scm");
+    defer pane.deinit();
+    try testing.expectEqualStrings("", pane.status().notice);
+    pane.setNotice("saved");
+    try testing.expectEqualStrings("saved", pane.status().notice);
+    pane.clearNotice();
+    try testing.expectEqualStrings("", pane.status().notice);
+    // 置き場所より長い案内は、文字の境界で切る。「あ」は3バイトなので、1バイトずらすと、上限が文字の途中に来る。
+    var long: [298]u8 = undefined;
+    long[0] = 'a';
+    for (0..99) |k| @memcpy(long[1 + k * 3 ..][0..3], "あ");
+    pane.setNotice(&long);
+    const kept = pane.status().notice;
+    try testing.expect(kept.len <= notice_bytes);
+    try testing.expect(kept.len > notice_bytes - 3);
+    try testing.expect(std.unicode.utf8ValidateSlice(kept));
 }
 
 test "the status row shows the prompt in place of the name and the place, and cuts it at the edge" {
