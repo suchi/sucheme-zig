@@ -80,6 +80,13 @@ error: unbound variable: hidden
 (define-syntax def-box (syntax-rules () ((_ inc get) (begin (define n 0) (define (inc) (set! n (+ n 1))) (define-syntax get (syntax-rules () ((_) n))))))) (define n 'user) (def-box inc! get) (inc!) (inc!) (list (get) n)
 (2 user)
 
+# マクロを定義するマクロの、内側のテンプレートが作る定義(別名が2層)も、使用ごとに別の束縛である。
+(define-syntax mk (syntax-rules () ((_ name) (define-syntax name (syntax-rules () ((_ g) (begin (define hidden 0) (define (g) (set! hidden (+ hidden 1)) hidden)))))))) (define hidden 'user) (mk m) (m g1) (m g2) (g1) (g1) (g2) hidden
+1
+2
+1
+user
+
 # 同じ綴りの別名が2つ束縛されたあとでも、古い方の参照は、古い方の束縛を見る。
 (define-syntax def-box (syntax-rules () ((_ inc get) (begin (define n 0) (define (inc) (set! n (+ n 1))) (define-syntax get (syntax-rules () ((_) n))))))) (def-box inc1 get1) (def-box inc2 get2) (inc1) (list (get1) (get2))
 (1 0)
