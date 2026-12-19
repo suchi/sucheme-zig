@@ -138,10 +138,14 @@ pub const Global = struct {
     /// 出ない。照合は `bound-identifier=?` の意味で、展開器が行う(src/syntax/env.zig の
     /// `lookupIntroduced`)。同じ別名を束縛し直すと、新しい項目が古い項目を隠す。
     introduced: std.ArrayList(Introduced) = .empty,
-    /// The newest entry of `introduced` for each innermost symbol.
-    /// 項目は、同じシンボルの1つ前の項目を `previous` で指す。探索は、この鎖を新しい方から
+    /// The newest entry of `introduced` for each chain (`IntroducedChain`).
+    /// 項目は、同じ鎖の1つ前の項目を `previous` で指す。探索は、この鎖を新しい方から
     /// たどる。
-    introduced_heads: std.AutoHashMapUnmanaged(SymbolId, u32) = .empty,
+    /// Why: 鎖を、最も内側のシンボルだけでなく、いちばん外側の別名の印と環境でも分ける。
+    /// シンボルだけで分けると、同じマクロを使うたびに同じ綴りの項目が1つの鎖に溜まり、
+    /// 探索が使った回数に比例して長くなる(敵対的レビューの計測で、使用の回数の2乗で遅く
+    /// なった)。印は展開ごとに違うので、鎖はほぼ1項目になる。
+    introduced_heads: std.AutoHashMapUnmanaged(IntroducedChain, u32) = .empty,
     /// How many entries of `introduced` the expansions that succeeded have kept.
     /// これより後ろの項目は、展開中の形式が足したもので、失敗したら `undoShadows` が外す。
     introduced_kept: usize = 0,
@@ -163,16 +167,29 @@ pub const Global = struct {
     /// table had none.
     const Replaced = struct { id: SymbolId, previous: ?Binding };
 
+    /// Which chain of `introduced` an alias is in: its innermost symbol, and its
+    /// own mark and environment.
+    /// `bound-identifier=?` の意味で一致する2つの別名は、同じ鎖に入る(いちばん外側の印と
+    /// 環境が一致し、内側が一致すれば最も内側のシンボルも一致する)。同じ鎖でも、識別子が
+    /// 一致するとは限らないので、探索は鎖の項目を照合する。
+    pub const IntroducedChain = struct { symbol: SymbolId, mark: u64, env: usize };
+
+    /// The chain of the alias `id`, whose innermost symbol is `symbol`.
+    pub fn chainOf(id: Value, symbol: SymbolId) IntroducedChain {
+        const alias = id.asAlias().?;
+        return .{ .symbol = symbol, .mark = alias.mark, .env = @intFromPtr(alias.env) };
+    }
+
     /// A binding of an identifier that a macro introduced (`introduced`).
     pub const Introduced = struct {
         /// The identifier: an alias.
         id: Value,
-        /// The innermost symbol of `id`, which the entry is chained under.
+        /// The innermost symbol of `id`.
         symbol: SymbolId,
         /// A macro, or a cell of the top level's own.
         /// インポートしたものになることは無い。
         denotation: Denotation,
-        /// The entry chained before this one under the same symbol.
+        /// The entry before this one in the same chain.
         previous: ?u32,
     };
 
@@ -195,7 +212,7 @@ pub const Global = struct {
         std.debug.assert(id.kind() == .alias);
         if (self.introduced.items.len >= std.math.maxInt(u32)) return error.OutOfMemory;
         try self.introduced.ensureUnusedCapacity(alloc, 1);
-        const head = try self.introduced_heads.getOrPut(alloc, symbol);
+        const head = try self.introduced_heads.getOrPut(alloc, chainOf(id, symbol));
         const previous: ?u32 = if (head.found_existing) head.value_ptr.* else null;
         head.value_ptr.* = @intCast(self.introduced.items.len);
         self.introduced.appendAssumeCapacity(.{ .id = id, .symbol = symbol, .denotation = denotation, .previous = previous });
@@ -210,11 +227,11 @@ pub const Global = struct {
         return cell;
     }
 
-    /// The index of the newest binding of an introduced identifier whose innermost
-    /// symbol is `symbol`, or null when there is none.
+    /// The index of the newest binding in the chain of the alias `id`, whose
+    /// innermost symbol is `symbol`, or null when the chain is empty.
     /// 古い項目は、項目の `previous` でたどる。
-    pub fn introducedHead(self: *const Global, symbol: SymbolId) ?u32 {
-        return self.introduced_heads.get(symbol);
+    pub fn introducedHead(self: *const Global, id: Value, symbol: SymbolId) ?u32 {
+        return self.introduced_heads.get(chainOf(id, symbol));
     }
 
     /// Gives back the bindings that the expansion that failed replaced.
@@ -236,10 +253,11 @@ pub const Global = struct {
         // マクロが導入した識別子の束縛も、展開中の形式が足した分を、新しい順に外す。
         while (self.introduced.items.len > self.introduced_kept) {
             const entry = self.introduced.pop().?;
+            const chain = chainOf(entry.id, entry.symbol);
             if (entry.previous) |p| {
-                self.introduced_heads.getPtr(entry.symbol).?.* = p;
+                self.introduced_heads.getPtr(chain).?.* = p;
             } else {
-                _ = self.introduced_heads.remove(entry.symbol);
+                _ = self.introduced_heads.remove(chain);
             }
         }
     }
@@ -404,8 +422,8 @@ pub const Global = struct {
         }
         // Why: マクロが導入した識別子の束縛は、名前の索引に無いので、未束縛でも弱く持たない。
         // 別名を後の行のマクロのテンプレートが持ち続けうる(マクロを定義するマクロ)ので、
-        // 項目を外すと、その参照が別のセルに解決される。鍵のシンボルは別名がたどれるが、
-        // 鎖の鍵として持つので、ここでも挙げる。
+        // 項目を外すと、その参照が別のセルに解決される。最も内側のシンボルは別名がたどれるが、
+        // 鎖を分けるのに項目が持つので、ここでも挙げる。
         for (self.introduced.items) |entry| {
             marker.value(entry.id);
             marker.symbol(entry.symbol);
@@ -783,8 +801,9 @@ test "an introduced binding is kept out of the names, undone with a failed expan
     _ = try f.global.introduceCell(a, &f.heap, other, y);
     f.global.undoShadows();
     try std.testing.expectEqual(1, f.global.introduced.items.len);
-    try std.testing.expectEqual(@as(?u32, 0), f.global.introducedHead(x));
-    try std.testing.expectEqual(@as(?u32, null), f.global.introducedHead(y));
+    try std.testing.expectEqual(@as(?u32, 0), f.global.introducedHead(kept, x));
+    try std.testing.expectEqual(@as(?u32, null), f.global.introducedHead(later, x));
+    try std.testing.expectEqual(@as(?u32, null), f.global.introducedHead(other, y));
     // 未束縛のセルも、名前の索引の外なので、弱く持たない。別名も残る。
     cell.value = .uninitialized_value;
     f.heap.collect(Roots{ .global = &f.global, .core = &f.core });

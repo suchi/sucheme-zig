@@ -152,7 +152,7 @@ pub fn resolveAt(ctx: *Context, env: ?*const SyntacticEnv, id: Value) Error!Reso
 /// ときは、新しい束縛を返す。何も作らない。
 pub fn lookupIntroduced(table: *const env_mod.Global, id: Value) ?Denotation {
     if (id.kind() != .alias) return null;
-    var next = table.introducedHead(baseSymbol(id));
+    var next = table.introducedHead(id, baseSymbol(id));
     while (next) |index| {
         const entry = table.introduced.items[index];
         if (boundIdentifierEq(entry.id, id)) return entry.denotation;

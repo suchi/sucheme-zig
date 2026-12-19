@@ -42,6 +42,18 @@ user
 (define-syntax def-even (syntax-rules () ((_ ev) (cond-expand (r7rs (define (ev n) (if (= n 0) #t (od (- n 1)))) (define (od n) (if (= n 0) #f (ev (- n 1))))))))) (define (od n) 'user) (def-even my-even?) (list (my-even? 10) (my-even? 7) (od 3))
 (#t #f user)
 
+# `begin` の中の `cond-expand` の定義への前方参照も同じである。
+(define (g) 'user) (define-syntax m (syntax-rules () ((_ f) (begin (define (f) (g)) (cond-expand (else (define (g) 'inner))))))) (m f1) (list (f1) (g))
+(inner user)
+
+# 特殊形式の名前を定義する前の形式は、特殊形式を使う。前方参照のための束縛で隠れない。
+(define-syntax m-if (syntax-rules () ((_) (begin (define r (if #t 'special 'no)) (define if 3) (list r if))))) (m-if)
+(special 3)
+
+# インポートした名前を定義し直す前の形式は、インポートした束縛を使う。利用側の名前は変わらない。
+(import (scheme base)) (define-syntax def-list (syntax-rules () ((_ get) (begin (define orig list) (define (list . xs) (cons 'wrapped xs)) (define (get) (list (orig 1))))))) (def-list g) (list (g) (list 2))
+((wrapped (1)) (2))
+
 # 先に束縛した別名は、入れ子の `begin` の前方参照のための束縛で隠れない。定義より前の
 # マクロの使用は、そのマクロを使う。
 (define-syntax m (syntax-rules () ((_ get) (begin (define-syntax h (syntax-rules () ((_) 'macro))) (begin (define first (h)) (define h 5)) (define (get) (list first h)))))) (m get) (get)
@@ -94,4 +106,9 @@ error: 1:1: unbound identifier in library (t m): count
 
 # マクロが作った定義は、インポートした束縛の再定義に当たらない。
 (define-library (t m) (export get) (import (scheme base)) (begin (define-syntax def-car (syntax-rules () ((_ g) (begin (define car 1) (define (g) car))))) (def-car get))) (import (t m)) (get)
+1
+
+# 入れ子の `begin` の、前方参照のための走査は、入れ子の全体で1回である(深さ 300)。規模の版は
+# tests/scheme-slow/0026-toplevel-begin-depth-scale.txt にある。
+(define-syntax nop (syntax-rules () ((_) 1))) (begin (nop) (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (define x 1)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) x
 1

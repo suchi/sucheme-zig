@@ -195,6 +195,10 @@ const Expander = struct {
     /// The file of the table of positions that `spotOf` named last, and its number in
     /// `Context.source_names` (null when that has no number for it).
     last_file: ?struct { table: u32, context: ?u16 } = null,
+    /// The `begin` and `cond-expand` forms at the top level whose definitions
+    /// `declareIntroduced` has already looked through, by the address of the form.
+    /// 展開の間は GC が走らない(ADR-0031)ので、形式の番地は展開の間変わらない。
+    declared: std.AutoHashMapUnmanaged(usize, void) = .empty,
 
     /// A new node in the heap, for a task to fill.
     /// 子が決まる前に作るので、無害な値(未規定値の定数)で始める。展開が失敗して、作りかけの
@@ -525,7 +529,8 @@ const Expander = struct {
             return self.ctx.raise("bad begin: expected (begin expression ...)", .{});
         }
         const pos: Position = if (task.pos == .top) .top else .expression;
-        if (pos == .top) try self.declareIntroduced(items[1..], task.env);
+        if (pos == .top and !self.declared.contains(@intFromPtr(task.form.asPair().?)))
+            try self.declareIntroduced(items[1..], task.env);
         try self.sequence(task.dest, items[1..], task.env, pos, 0);
     }
 
@@ -544,7 +549,8 @@ const Expander = struct {
             return self.ctx.raise("bad cond-expand: the clause that applies has no expression", .{});
         }
         const pos: Position = if (task.pos == .top) .top else .expression;
-        if (pos == .top) try self.declareIntroduced(body, task.env);
+        if (pos == .top and !self.declared.contains(@intFromPtr(task.form.asPair().?)))
+            try self.declareIntroduced(body, task.env);
         try self.sequence(task.dest, body, task.env, pos, 0);
     }
 
@@ -799,18 +805,23 @@ const Expander = struct {
     /// 後の定義が名前で引いて使う。別名は名前で引かないので、先に束縛しておかないと、参照は
     /// 別名を剥がして元の綴りの名前に解決される。マクロが作る相互再帰の手続きの対が、利用側の
     /// 同じ綴りの名前を指すことになる。
-    /// 調べるのは、`forms` の要素と、その中の `begin` の要素の、`define` だけである。マクロの
-    /// 使用は展開しない(展開すると、前の形式の `define-syntax` より先に、後ろの形式を展開する
-    /// ことになる)。そのため、マクロの使用が作る定義は、ここでは束縛しない(ADR-0065 の制約)。
-    /// ここで束縛した定義は、展開が成功すれば、必ず展開されて値を与えられる。
+    /// 調べるのは、`forms` の要素と、その中の `begin` の要素と、`cond-expand` の選ばれる節の
+    /// 要素の、`define` だけである。マクロの使用は展開しない(展開すると、前の形式の
+    /// `define-syntax` より先に、後ろの形式を展開することになる)。そのため、マクロの使用が作る
+    /// 定義は、ここでは束縛しない(ADR-0065 の制約)。
+    /// 別名を剥がしたときの意味が、その最上位の変数でない名前(特殊形式、マクロ、補助構文、
+    /// インポートした束縛)も、ここでは束縛しない。先に束縛すると、定義より前の形式の、同じ
+    /// 別名の参照が、元の意味でなく未束縛のセルを指す(`(begin (define r (if ...)) (define if 3))`
+    /// の `if`)。それらの名前への前方参照は、元の意味を見る(ADR-0065 の制約)。
+    /// 中の `begin` と `cond-expand` は、ここで1回だけ調べ、印を付ける(`declared`)。展開が
+    /// それらに着いたときは、もう調べない。調べ直すと、入れ子の深さの2乗の時間がかかる。
+    /// ここで束縛した定義は、そのあとの展開で、同じ `begin` の前の形式が `define` の意味を
+    /// 変えない限り、展開されて値を与えられる。
     fn declareIntroduced(self: *Expander, forms: []const Value, env: ?*SyntacticEnv) Error!void {
         if (self.top.frozen) return;
         var pending: std.ArrayList(Value) = .empty;
-        var i = forms.len;
-        while (i > 0) {
-            i -= 1;
-            try pending.append(self.scratch, forms[i]);
-        }
+        // 束縛の順は結果に効かないので、積む順は問わない。
+        try pending.appendSlice(self.scratch, forms);
         var visited: std.AutoHashMapUnmanaged(usize, void) = .empty;
         while (pending.pop()) |form| {
             const p = form.asPair() orelse continue;
@@ -820,18 +831,18 @@ const Expander = struct {
                 else => continue,
             };
             switch (special) {
-                .begin => {
-                    // 形の誤りは、ここでは報告せず、その `begin` を展開するときに報告する。
-                    var parts: std.ArrayList(Value) = .empty;
-                    var rest = p.cdr;
+                .begin, .@"cond-expand" => {
+                    if ((try self.declared.getOrPut(self.scratch, @intFromPtr(p))).found_existing) continue;
+                    const body = if (special == .begin) p.cdr else blk: {
+                        // 節の選び方の誤りは、ここで報告する。同じ形式の展開でも、同じ誤りになる。
+                        const clauses = try self.itemsOf(form);
+                        break :blk try cond_expand.select(self.ctx, self.scratch, clauses[1..]) orelse continue;
+                    };
+                    // 形の誤りは、ここでは報告せず、その形式を展開するときに報告する。
+                    var rest = body;
                     while (rest.asPair()) |q| : (rest = q.cdr) {
                         if ((try visited.getOrPut(self.scratch, @intFromPtr(q))).found_existing) break;
-                        try parts.append(self.scratch, q.car);
-                    }
-                    var j = parts.items.len;
-                    while (j > 0) {
-                        j -= 1;
-                        try pending.append(self.scratch, parts.items[j]);
+                        try pending.append(self.scratch, q.car);
                     }
                 },
                 .define => {
@@ -841,11 +852,27 @@ const Expander = struct {
                     // 既に束縛のある別名は、ここでは変えない。マクロの束縛を先に隠すと、
                     // 定義より前の形式の、そのマクロの使用の意味が変わる。
                     if (syntax_env.lookupIntroduced(self.top, target) != null) continue;
+                    if (!try self.meansOwnVariable(env, target)) continue;
                     _ = try self.introducedCell(target);
                 },
                 else => {},
             }
         }
+    }
+
+    /// Whether the identifier `id` means, in `env`, a variable of a top level's
+    /// own: not a special form, a macro, an auxiliary syntax or an imported binding.
+    /// 表に無い名前は、ここで未束縛の自分のセルになる(`resolveAt`)ので、真である。
+    fn meansOwnVariable(self: *Expander, env: ?*SyntacticEnv, id: Value) Error!bool {
+        const resolution = try syntax_env.resolveAt(self.ctx, env, id);
+        switch (resolution.denotation) {
+            .global => {},
+            .special, .macro, .auxiliary, .local => return false,
+        }
+        if (resolution.introduced) return true;
+        const table = resolution.table orelse return false;
+        const b = table.lookup(resolution.symbol) orelse return true;
+        return !b.imported;
     }
 
     /// The node of the value a `define` gives its name.
