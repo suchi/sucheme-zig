@@ -258,7 +258,7 @@ pub fn diagnostic(self: *const Session) []const u8 {
 }
 
 /// Where in the input of the last evaluation its error was raised, or null when that is not known (an unbound
-/// variable, a syntax error of the reader) or is in a file that has a name.
+/// variable outside any list, a syntax error of the reader) or is in a file that has a name.
 ///
 /// 行と桁は 1 から数え、桁は文字(コードポイント)で数える。入力は、`eval` に渡した文字列である(`evalPending`
 /// では `pendingText` だった文字列)。`diagnostic` の前置きと同じ位置を、文字列に頼らず値で返す。名前を空にした

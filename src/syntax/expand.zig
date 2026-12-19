@@ -502,7 +502,7 @@ const Expander = struct {
                 .{self.ctx.heap.symbols.nameOf(id)},
             ),
             .local => |local| .{ .local_ref = .{ .address = try self.address(task.env, local), .name = id } },
-            // 位置は、仕事が引き継いだ、参照を含む最も内側の、位置を記録したリストのものである
+            // 位置は、仕事が引き継いだ、参照を含む最も内側の、位置を記録した形式のものである
             // (ADR-0066)。呼び出しの節点(`spotOf`)と違い、マクロの出力の中の参照も、マクロを
             // 使った形式の位置を持つ。
             .global => |cell| .{ .global_ref = .{ .cell = cell, .at = try self.spotAt(task.site) } },

@@ -1074,11 +1074,12 @@ pub const LocalAssign = struct {
 /// A global variable read: the cell, and where the read was written.
 pub const GlobalRef = struct {
     cell: *Cell,
-    /// The place of the innermost list around the read that the reader recorded, for
+    /// The place of the innermost form around the read that the reader recorded, for
     /// the message when the variable is unbound (ADR-0066).
     /// 名前そのものの位置ではない。リーダはリストの始まりにだけ位置を記録する。位置は、
-    /// 展開の誤りと同じく、外側の形式から引き継ぐ(マクロの出力の参照は、マクロを使った形式の
-    /// 位置になる)。大きさは `Call` より小さく、`Node` の大きさは変わらない。
+    /// 展開の誤りと同じく、展開器が形式として展開した外側のものから引き継ぐ。束縛の並びや節は
+    /// 形式でないので数えず、マクロの出力の参照は、マクロを使った形式の位置になる。大きさは
+    /// `Call` より小さく、`Node` の大きさは変わらない。
     at: Spot = .none,
 };
 

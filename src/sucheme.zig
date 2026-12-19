@@ -2725,13 +2725,14 @@ test "a reader error, and an error of a node that is not a call, say no place" {
     try std.testing.expect(std.mem.indexOf(u8, interp.diagnostic(), ":") == null);
 }
 
-test "an unbound variable says the place of the innermost list around it, which the read was written in" {
+test "an unbound variable says the place of the innermost form around it, which the read was written in" {
     for ([_]bool{ false, true }) |stress| {
         var interp: Interpreter = undefined;
         try interp.initCore(std.testing.allocator, .{ .stress = stress });
         defer interp.deinit();
         interp.file_name = "prog.scm";
-        // 参照を含む最も内側の、位置を記録したリストの位置である。桁は名前でなく、リストの始まり。
+        // 参照を含む最も内側の、展開器が形式として展開したものの位置である(ADR-0066 の決定2)。
+        // 桁は名前でなく、形式の始まり。
         try expectLineFails(&interp, "(define x 1)\n(list 1\n  nope)", "prog.scm:2:1: unbound variable: nope");
         try expectLineFails(&interp, "(list 1\n  (vector 2\n    nope))", "prog.scm:2:3: unbound variable: nope");
         // `set!` の対象の誤りは、`set!` の形式の位置。
