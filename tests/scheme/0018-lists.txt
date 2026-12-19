@@ -162,7 +162,7 @@ error: 1:1: wrong number of arguments to list? () ()
 error: 1:9: wrong type of argument to car ()
 
 (list? (foo))
-error: unbound variable: foo
+error: 1:8: unbound variable: foo
 
 # The procedures are values.
 length

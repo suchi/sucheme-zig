@@ -236,7 +236,7 @@ error: 1:1: wrong number of arguments to null? () ()
 error: 1:9: wrong type of argument to car 1
 
 (cons 1 (foo))
-error: unbound variable: foo
+error: 1:9: unbound variable: foo
 
 # Programs of these procedures and define, lambda and if. Each case is one line.
 (define (append2 a b) (if (null? a) b (cons (car a) (append2 (cdr a) b)))) (append2 (list 1 2) (list 3 4))

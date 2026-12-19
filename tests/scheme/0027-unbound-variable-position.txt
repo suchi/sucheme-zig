@@ -1,0 +1,77 @@
+# スライス 13c: 未束縛の変数の誤りの位置(計画書 0035 の L3 と決定4、ADR-0066)。参照の節点は、
+# その参照を含む式のうち、展開器が1つの形式として展開した最も内側のもの(手続きの呼び出し、
+# 特殊形式、マクロの使用)の位置を持つ。桁は、名前ではなく、その式の始まりを指す。束縛の並びや
+# 節のように、式でないリストは数えない。
+# 1ケースは1行で、エラーはその行の残りを打ち切る。
+
+# マクロの使用(派生構文を含む)の束縛や節の中の参照は、そのリストでなく、マクロを使った形式の位置。
+(let ((x 1) (y nope)) y)
+error: 1:1: unbound variable: nope
+
+(list (cond (#f 1) (#t nope)))
+error: 1:7: unbound variable: nope
+
+# 本体の最初の式より前の `begin` は、本体の走査が開くので数えず、本体を持つ形式の位置。最初の式より
+# 後ろの `begin` は、それ自身の位置。
+(let () (begin nope))
+error: 1:1: unbound variable: nope
+
+(define (f) 1 (begin nope)) (f)
+error: 1:15: unbound variable: nope
+
+# 束縛の値が式(呼び出し)なら、その式の位置。
+(let ((y (vector nope))) y)
+error: 1:10: unbound variable: nope
+
+# マクロの出力の中の `set!` も、マクロを使った形式の位置。
+(define-syntax s (syntax-rules () ((_) (set! missing 1)))) (s)
+error: 1:60: unbound variable: missing
+
+# 呼び出しの引数の参照は、その呼び出しの位置。
+(+ 1 undefined-name)
+error: 1:1: unbound variable: undefined-name
+
+# 手続きの本体の中の参照は、本体の中の、参照を含むリストの位置。呼び出した側の位置ではない。
+(define (g x) (+ x undefined-name)) (g 1)
+error: 1:15: unbound variable: undefined-name
+
+# 演算子の位置の参照も、それを含むリスト(呼び出し)の位置。
+(nope 1 2)
+error: 1:1: unbound variable: nope
+
+# 入れ子のときは、最も内側のリスト。
+(list 1 (if #t (vector 2 nope) 3))
+error: 1:16: unbound variable: nope
+
+# `define` の値の式の参照は、`define` の形式の位置。
+(define x nope)
+error: 1:1: unbound variable: nope
+
+# 未束縛の変数への `set!` も、`set!` の形式の位置。
+(set! nope 1)
+error: 1:1: unbound variable: nope
+
+# `eval` に渡したデータのうち、同じ形式の中でリーダが読んだリストは、その位置を持つ。
+(import (scheme eval)) (eval '(+ 1 nope) (environment '(scheme base)))
+error: 1:31: unbound variable: nope
+
+# 実行時に組み立てたデータは、リーダが読んでいないので、位置を持たない。
+(import (scheme eval)) (eval (list '+ 1 'nope) (environment '(scheme base)))
+error: unbound variable: nope
+
+# どのリストにも含まれない参照は、位置を持たない。
+nope
+error: unbound variable: nope
+
+# マクロの出力の参照は、テンプレートでなく、マクロを使った形式の位置(展開の誤りと同じ引き継ぎ)。
+(define-syntax m (syntax-rules () ((_) (+ 1 missing)))) (m)
+error: 1:57: unbound variable: missing
+
+# 本体の中で、マクロの出力が識別子だけのときは、マクロを使った形式の位置が残らないので、それを含む
+# 形式(内側の `let`)の位置になる。テンプレートを書いた形式の位置にはならない。
+(define-syntax get-x (syntax-rules () ((_) x))) (let ((x 1)) (let ((x 2)) (get-x)))
+error: 1:62: unbound variable: x
+
+# マクロの引数として渡した参照は、読んだリストのままなので、その位置。
+(define-syntax twice (syntax-rules () ((_ e) (list e e)))) (twice (+ 1 missing))
+error: 1:67: unbound variable: missing

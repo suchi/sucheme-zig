@@ -95,7 +95,7 @@ error: 1:1: wrong type of argument to + 1 a
 error: 1:1: wrong type of argument to + #t 1
 
 (a)
-error: unbound variable: a
+error: 1:1: unbound variable: a
 
 (define x 'a) (x)
 error: 1:15: not a procedure

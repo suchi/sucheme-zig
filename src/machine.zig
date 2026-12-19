@@ -341,9 +341,9 @@ pub const Machine = struct {
                         if (slot.kind() == .uninitialized) return self.uninitialized(r.name);
                         value = slot.*;
                     },
-                    .global_ref => |cell| {
-                        if (cell.value.kind() == .uninitialized) return self.unbound(cell.name);
-                        value = cell.value;
+                    .global_ref => |r| {
+                        if (r.cell.value.kind() == .uninitialized) return self.unbound(r.cell.name, r.at);
+                        value = r.cell.value;
                     },
                     .lambda => |lambda| {
                         value = .fromClosure(try ctx.create(Closure, .{ .lambda = lambda, .env = env }));
@@ -434,7 +434,7 @@ pub const Machine = struct {
                     .global_set => |n| {
                         const a = &n.global_set;
                         // `set!` は変数を作らない。未束縛の変数への代入はエラーである。
-                        if (a.cell.value.kind() == .uninitialized) return self.unbound(a.cell.name);
+                        if (a.cell.value.kind() == .uninitialized) return self.unbound(a.cell.name, a.at);
                         a.cell.value = value;
                         value = .unspecified_value;
                     },
@@ -1591,8 +1591,13 @@ pub const Machine = struct {
         return self.ctx.raise("variable used before its definition: {s}", .{self.ctx.heap.symbols.nameOf(name)});
     }
 
-    fn unbound(self: *Machine, name: SymbolId) Error {
-        return self.ctx.raise("unbound variable: {s}", .{self.ctx.heap.symbols.nameOf(name)});
+    /// Raises the error of reading or assigning the unbound variable `name`, at the
+    /// place `at` of the node (`GlobalRef.at`, ADR-0066).
+    /// 位置は、呼び出しの誤りと同じ置き場に残す(`noteRaisedCall`)。位置の無い節点では、何も残さない。
+    fn unbound(self: *Machine, name: SymbolId, at: value_mod.Spot) Error {
+        const e = self.ctx.raise("unbound variable: {s}", .{self.ctx.heap.symbols.nameOf(name)});
+        if (e == error.Raised) self.ctx.noteRaisedCall(at);
+        return e;
     }
 };
 

@@ -13,7 +13,7 @@
 
 # 本体の定義はライブラリの中のもので、エクスポートしなければ外から見えない。
 (define-library (t a) (export f) (import (scheme base)) (begin (define secret 41) (define (f) (+ secret 1)))) (import (t a)) (list (f) secret)
-error: unbound variable: secret
+error: 1:126: unbound variable: secret
 
 (define-library (t a) (export f) (import (scheme base)) (begin (define secret 41) (define (f) (+ secret 1)))) (import (t a)) (f)
 42
@@ -90,7 +90,7 @@ a
 
 # 本体は、インポートしたものだけを見る。
 (define-library (t a) (export f) (begin (define (f) 1)))
-error: 1:1: unbound variable: define
+error: 1:41: unbound variable: define
 
 # 本体が参照して、最後まで束縛されない名前は、名前を挙げて報告される。1つなら単数形で、
 # 複数なら名前の順に並べて報告する。

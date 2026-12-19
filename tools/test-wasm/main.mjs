@@ -188,7 +188,7 @@ test("a Scheme error returns -1 with one error line, and evaluation continues", 
   const h = instantiate().init();
   const [status, text] = h.run("(foo)");
   assert.equal(status, SCHEME_ERROR);
-  assert.equal(text, "error: unbound variable: foo\n");
+  assert.equal(text, "error: 1:1: unbound variable: foo\n");
   assert.deepEqual(h.run("(+ 1 2)"), [OK, "3\n"]);
 });
 
@@ -639,7 +639,7 @@ test("reset forgets definitions", () => {
   assert.equal(h.x.sucheme_output_len(), 0);
   const [status, text] = h.run("(fact 5)");
   assert.equal(status, SCHEME_ERROR);
-  assert.equal(text, "error: unbound variable: fact\n");
+  assert.equal(text, "error: 1:1: unbound variable: fact\n");
   // リセットのあとも評価できる。
   assert.deepEqual(h.run("(+ 1 2)"), [OK, "3\n"]);
 });
@@ -1901,8 +1901,10 @@ test("describeResult keeps the output before an error and explains each status c
 test("an error says the line and the column of the call that raised it, with no file name", () => {
   const h = instantiate().init();
   assert.deepEqual(h.run("(define (f x)\n  (car x))\n(f 5)"), [SCHEME_ERROR, "error: 2:3: wrong type of argument to car 5\n"]);
-  // 呼び出しでない節点の誤り(未束縛の変数)と、標準ライブラリの手続きの中の誤りには、位置が付かない。
-  assert.deepEqual(h.run("(list 1\n  nope)"), [SCHEME_ERROR, "error: unbound variable: nope\n"]);
+  // 未束縛の変数は、その参照を含む最も内側のリストの位置である(ADR-0066)。どのリストにも含まれない参照と、
+  // 標準ライブラリの手続きの中の誤りには、位置が付かない。
+  assert.deepEqual(h.run("(list 1\n  (vector nope))"), [SCHEME_ERROR, "error: 2:3: unbound variable: nope\n"]);
+  assert.deepEqual(h.run("\n  nope"), [SCHEME_ERROR, "error: unbound variable: nope\n"]);
   assert.deepEqual(h.run("(list-ref '(a b) 5)"), [SCHEME_ERROR, "error: argument out of range in list-ref (a b) 5\n"]);
   // 前の誤りの位置は、次の誤りに残らない。
   assert.deepEqual(h.run("\n\n (vector-ref (vector 1) 3)"), [SCHEME_ERROR, "error: 3:2: argument out of range in vector-ref #(1) 3\n"]);
@@ -1991,8 +1993,14 @@ test("a real error's position, in Japanese and emoji input, points at the call i
     const range = spotRange(input, error.spot);
     assert.equal(input.slice(range.start, range.end), expected[n], text);
   });
+  // 未束縛の変数の位置も、入力の中の、参照を含むリストに当たる(ADR-0066)。
+  const unbound = "(display \"あ\")\n(list 1 (vector nope))";
+  const [ustatus, utext] = h.run(unbound);
+  const ufound = describeResult(ustatus, utext).error;
+  const urange = spotRange(unbound, ufound.spot);
+  assert.equal(unbound.slice(urange.start, urange.end), "(vector nope)", utext);
   // 位置の無い誤りは、spot が null で、説明はそのまま出る。
-  const [status, text] = h.run("(list 1\n  nope)");
+  const [status, text] = h.run("nope");
   assert.deepEqual(describeResult(status, text).error, {
     title: "Error",
     message: "unbound variable: nope",

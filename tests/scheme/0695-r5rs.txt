@@ -16,11 +16,11 @@
 yes
 
 (import (scheme r5rs)) (eval '(car '(1)) (null-environment 5))
-error: unbound variable: car
+error: 1:31: unbound variable: car
 
 # `scheme-report-environment` は R7RS にしかない名前を持たない。
 (import (scheme r5rs)) (eval '(exact 1.0) (scheme-report-environment 5))
-error: unbound variable: exact
+error: 1:31: unbound variable: exact
 
 # どちらの環境も変更できない。
 (import (scheme r5rs)) (eval '(define x 1) (scheme-report-environment 5))

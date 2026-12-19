@@ -65,7 +65,7 @@ user
 
 # 定義より前に値を読むと、未束縛の誤りになる。名前は、テンプレートに書いた綴りで出る。
 (define hidden 'user) (define-syntax m (syntax-rules () ((_) (begin (+ hidden 1) (define hidden 1))))) (m)
-error: unbound variable: hidden
+error: 1:104: unbound variable: hidden
 
 # 受け入れた制約: 後ろの定義が、`begin` の中の別のマクロの使用から作られるときは、前方参照は
 # 展開の束縛を見ず、同じ綴りの最上位の名前を見る。定義より後の参照は、展開の束縛を見る。

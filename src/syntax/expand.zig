@@ -240,7 +240,15 @@ const Expander = struct {
     /// Why: 計画書 0030 の決定5。マクロの展開で失われる位置は、位置なしで動く。
     fn spotOf(self: *Expander, form: Value) Error!value_mod.Spot {
         const table = self.ctx.positions orelse return .none;
-        const at = table.of(form) orelse return .none;
+        return self.spotAt(table.of(form));
+    }
+
+    /// The place `site`, packed for a node, or none when there is no place to give.
+    /// `spotOf` は形式そのものの位置を、参照の節点は仕事が引き継いだ位置(`Task.site`)を渡す
+    /// (ADR-0066)。
+    fn spotAt(self: *Expander, site: ?positions.Position) Error!value_mod.Spot {
+        const table = self.ctx.positions orelse return .none;
+        const at = site orelse return .none;
         // 実行ファイルに埋め込んだ標準ライブラリの中の呼び出しは、位置を持たない。標準ライブラリの
         // 手続きの中で起きた誤りに、利用者が書いていない `<embedded>/...` の位置を出さない。
         if (self.ctx.sources.getLastOrNull()) |reading| {
@@ -494,7 +502,10 @@ const Expander = struct {
                 .{self.ctx.heap.symbols.nameOf(id)},
             ),
             .local => |local| .{ .local_ref = .{ .address = try self.address(task.env, local), .name = id } },
-            .global => |cell| .{ .global_ref = cell },
+            // 位置は、仕事が引き継いだ、参照を含む最も内側の、位置を記録した形式のものである
+            // (ADR-0066)。呼び出しの節点(`spotOf`)と違い、マクロの出力の中の参照も、マクロを
+            // 使った形式の位置を持つ。
+            .global => |cell| .{ .global_ref = .{ .cell = cell, .at = try self.spotAt(task.site) } },
         };
     }
 
@@ -719,7 +730,7 @@ const Expander = struct {
                     break :blk resolved;
                 };
                 const value = try self.child(items[2], task.env, .expression);
-                task.dest.* = .{ .global_set = .{ .cell = cell, .value = value } };
+                task.dest.* = .{ .global_set = .{ .cell = cell, .value = value, .at = try self.spotAt(task.site) } };
             },
         }
     }
@@ -1899,24 +1910,24 @@ test "the cell a global names is chosen when the form is expanded" {
     const a = f.arena.allocator();
     // 先に参照された名前の定義と、REPL 自身の変数の再定義と `set!` は、同じセルを使う。
     const use = try expand(&f.ctx, a, try f.read("(lambda () (g))"));
-    const cell = use.lambda.body.call.operator.global_ref;
+    const cell = use.lambda.body.call.operator.global_ref.cell;
     try std.testing.expectEqual(cell, (try expand(&f.ctx, a, try f.read("(define g 1)"))).global_define.cell);
     try std.testing.expectEqual(cell, (try expand(&f.ctx, a, try f.read("(define (g) 2)"))).global_define.cell);
     try std.testing.expectEqual(cell, (try expand(&f.ctx, a, try f.read("(set! g 3)"))).global_set.cell);
     // インポートした変数への定義と `set!` は、新しいセルで遮蔽する。前に展開した
     // コードは元のセルを指したままである。
     const car_use = try expand(&f.ctx, a, try f.read("(lambda () car)"));
-    const imported = car_use.lambda.body.global_ref;
+    const imported = car_use.lambda.body.global_ref.cell;
     const shadow = (try expand(&f.ctx, a, try f.read("(define car 5)"))).global_define.cell;
     try std.testing.expect(shadow != imported);
-    try std.testing.expectEqual(shadow, (try expand(&f.ctx, a, try f.read("car"))).global_ref);
+    try std.testing.expectEqual(shadow, (try expand(&f.ctx, a, try f.read("car"))).global_ref.cell);
     const cdr_use = try expand(&f.ctx, a, try f.read("(lambda () cdr)"));
     const assigned = (try expand(&f.ctx, a, try f.read("(set! cdr 5)"))).global_set.cell;
-    try std.testing.expect(assigned != cdr_use.lambda.body.global_ref);
-    try std.testing.expectEqual(assigned, (try expand(&f.ctx, a, try f.read("cdr"))).global_ref);
+    try std.testing.expect(assigned != cdr_use.lambda.body.global_ref.cell);
+    try std.testing.expectEqual(assigned, (try expand(&f.ctx, a, try f.read("cdr"))).global_ref.cell);
     // 値の式の中の同じ名前は、定義される変数を指す。
     const recursive = try expand(&f.ctx, a, try f.read("(define (cons x) (cons x))"));
-    try std.testing.expectEqual(recursive.global_define.cell, recursive.global_define.value.lambda.body.call.operator.global_ref);
+    try std.testing.expectEqual(recursive.global_define.cell, recursive.global_define.value.lambda.body.call.operator.global_ref.cell);
 }
 
 test "a form that is not a proper list is refused" {
@@ -2161,7 +2172,7 @@ test "a name a macro defines at the top level is bound for each use of the macro
     const defined = node.sequence[1].global_define.cell;
     try std.testing.expectEqual(defined, node.sequence[0].global_set.cell);
     // 利用者が書いた綴りの名前は、別のセルである。
-    try std.testing.expect(defined != (try expand(&f.ctx, f.arena.allocator(), try f.read("counter"))).global_ref);
+    try std.testing.expect(defined != (try expand(&f.ctx, f.arena.allocator(), try f.read("counter"))).global_ref.cell);
     // 同じマクロの次の使用は、また別のセルを束縛する。
     const again = try expand(&f.ctx, f.arena.allocator(), try f.read("(def-counter)"));
     try std.testing.expect(defined != again.sequence[1].global_define.cell);
