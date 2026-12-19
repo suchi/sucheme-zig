@@ -619,10 +619,12 @@ pub fn build(b: *std.Build) void {
     // 1 MiB を超える入力は、リポジトリに置かず、設定のときに作る。
     const too_large_program = b.allocator.alloc(u8, 1024 * 1024 + 1) catch @panic("OOM");
     @memset(too_large_program, ' ');
+    // `addCliRun` が作った run の数。設定のときに、test_step にある数と比べる(`checkStepHasCliRuns`)。
+    var cli_runs: usize = 0;
     const cli_inputs = b.addWriteFiles();
     const too_large_path = cli_inputs.add("too-large.scm", too_large_program);
     // 引数、読み終えた標準入力の `read`、`exit` の値。
-    addCliRun(b, test_step, exe, .{
+    addCliRun(b, test_step, exe, &cli_runs, .{
         .args = &.{ "-", "a", "-x" },
         .stdin = .{ .lazy_path = b.path("tests/cli/stdin-program.scm") },
         .exit_code = 7,
@@ -630,7 +632,7 @@ pub fn build(b: *std.Build) void {
         .stderr = "",
     });
     // 実行時エラーの位置の名前と、終了コード 1。
-    addCliRun(b, test_step, exe, .{
+    addCliRun(b, test_step, exe, &cli_runs, .{
         .args = &.{"-"},
         .stdin = .{ .lazy_path = b.path("tests/cli/stdin-error.scm") },
         .exit_code = 1,
@@ -638,7 +640,7 @@ pub fn build(b: *std.Build) void {
         .stderr = "error: <stdin>:3:3: wrong type of argument to car 1\n",
     });
     // 1 MiB を超える入力は 66。
-    addCliRun(b, test_step, exe, .{
+    addCliRun(b, test_step, exe, &cli_runs, .{
         .args = &.{"-"},
         .stdin = .{ .lazy_path = too_large_path },
         .exit_code = 66,
@@ -646,7 +648,7 @@ pub fn build(b: *std.Build) void {
         .stderr = "error: cannot read <stdin>: the input is larger than 1 MiB\n",
     });
     // `--tui -` は、端末の検査より前に 64 で断る(ここの標準入力は端末でない)。
-    addCliRun(b, test_step, exe, .{
+    addCliRun(b, test_step, exe, &cli_runs, .{
         .args = &.{ "--tui", "-" },
         .stdin = .{ .bytes = "" },
         .exit_code = 64,
@@ -743,10 +745,15 @@ pub fn build(b: *std.Build) void {
             std.debug.print("[sucheme] the run of {s} with a large input takes {d} argument(s), not 1\n", .{ exe.name, scale.argv.items.len });
             std.process.exit(1);
         }
+        // 標準入力を外すと、`zig build` の標準入力を継ぐ、引数なしの REPL として走り、空の入力で 0 になる。
+        if (scale.stdin != .lazy_path) {
+            std.debug.print("[sucheme] the run of {s} with a large input has no input file on stdin\n", .{exe.name});
+            std.process.exit(1);
+        }
     }
     // 標準入力のプログラムの run(`addCliRun`)。その中の `dependOn` の1行を消すと、どれも走らないまま
-    // `zig build test` が緑になる。
-    checkStepHasCliRuns(test_step, exe);
+    // `zig build test` が緑になり、1件の呼び出しのつなぐ先を替えると、その1件が外れる。
+    checkStepHasCliRuns(test_step, exe, cli_runs);
 }
 
 /// The targets `zig build dist` builds, spelled as `-Dtarget` spells them.
@@ -907,13 +914,13 @@ const CliCase = struct {
     stderr: []const u8,
 };
 
-/// Fails the configure step unless `step` has a run of `exe` that `addCliRun` made: one that checks its exit code
-/// and is not skipped as foreign.
+/// Fails the configure step unless `step` has as many runs of `exe` that check their output as `addCliRun` made
+/// (`made`, at least one), each checking its exit code and not skipped as foreign.
 ///
-/// 1件の有無だけを見る。件数を書くと、`addCliRun` の呼び出しと2か所に同じ数を書くことになる。呼び出しを
+/// 数は `addCliRun` が数える。文に件数を書かないので、同じ数を2か所に書くことにはならない。呼び出しを
 /// 消すのは、試験の定義が消える、目に見える変更である。
-fn checkStepHasCliRuns(step: *std.Build.Step, exe: *std.Build.Step.Compile) void {
-    var found = false;
+fn checkStepHasCliRuns(step: *std.Build.Step, exe: *std.Build.Step.Compile, made: usize) void {
+    var found: usize = 0;
     for (step.dependencies.items) |dep| {
         const run = dep.cast(std.Build.Step.Run) orelse continue;
         if (run.producer != exe or run.stdio != .check) continue;
@@ -925,10 +932,10 @@ fn checkStepHasCliRuns(step: *std.Build.Step, exe: *std.Build.Step.Compile) void
             std.debug.print("[sucheme] a run of {s} in the {s} step may be skipped as foreign, which would pass without running\n", .{ exe.name, step.name });
             std.process.exit(1);
         }
-        found = true;
+        found += 1;
     }
-    if (found) return;
-    std.debug.print("[sucheme] the {s} step runs no program on stdin through {s}\n", .{ step.name, exe.name });
+    if (made != 0 and found == made) return;
+    std.debug.print("[sucheme] the {s} step has {d} run(s) of a program on stdin through {s}, but {d} were made\n", .{ step.name, found, exe.name, made });
     std.process.exit(1);
 }
 
@@ -936,7 +943,9 @@ fn checkStepHasCliRuns(step: *std.Build.Step, exe: *std.Build.Step.Compile) void
 ///
 /// `.check` の形は、終了コードの検査が無ければ、終了コードを聞かない(`expectStdErrEqual` だけでは、
 /// 終了コードの検査は足されない)ので、終了コードの検査を必ず足す。
-fn addCliRun(b: *std.Build, step: *std.Build.Step, exe: *std.Build.Step.Compile, case: CliCase) void {
+/// `made` は、作った run の数で、`checkStepHasCliRuns` が test_step の数と比べる。
+fn addCliRun(b: *std.Build, step: *std.Build.Step, exe: *std.Build.Step.Compile, made: *usize, case: CliCase) void {
+    made.* += 1;
     const run = b.addRunArtifact(exe);
     run.addArgs(case.args);
     run.setStdIn(case.stdin);
