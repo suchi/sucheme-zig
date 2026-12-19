@@ -11,6 +11,14 @@ error: 1:1: unbound variable: nope
 (list (cond (#f 1) (#t nope)))
 error: 1:7: unbound variable: nope
 
+# 本体の最初の式より前の `begin` は、本体の走査が開くので数えず、本体を持つ形式の位置。最初の式より
+# 後ろの `begin` は、それ自身の位置。
+(let () (begin nope))
+error: 1:1: unbound variable: nope
+
+(define (f) 1 (begin nope)) (f)
+error: 1:15: unbound variable: nope
+
 # 束縛の値が式(呼び出し)なら、その式の位置。
 (let ((y (vector nope))) y)
 error: 1:10: unbound variable: nope
