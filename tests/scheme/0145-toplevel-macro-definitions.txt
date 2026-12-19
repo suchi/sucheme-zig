@@ -38,6 +38,15 @@ user
 (define (od n) 'user) (define-syntax def-even (syntax-rules () ((_ ev) (begin (define (ev n) (if (= n 0) #t (od (- n 1)))) (define (od n) (if (= n 0) #f (ev (- n 1)))))))) (def-even my-even?) (list (my-even? 10) (my-even? 7) (od 3))
 (#t #f user)
 
+# 最上位の `cond-expand` の中の定義への前方参照も同じである。
+(define-syntax def-even (syntax-rules () ((_ ev) (cond-expand (r7rs (define (ev n) (if (= n 0) #t (od (- n 1)))) (define (od n) (if (= n 0) #f (ev (- n 1))))))))) (define (od n) 'user) (def-even my-even?) (list (my-even? 10) (my-even? 7) (od 3))
+(#t #f user)
+
+# 先に束縛した別名は、入れ子の `begin` の前方参照のための束縛で隠れない。定義より前の
+# マクロの使用は、そのマクロを使う。
+(define-syntax m (syntax-rules () ((_ get) (begin (define-syntax h (syntax-rules () ((_) 'macro))) (begin (define first (h)) (define h 5)) (define (get) (list first h)))))) (m get) (get)
+(macro 5)
+
 # 入れ子の `begin` の中の定義への前方参照も同じである。
 (define-syntax def-two (syntax-rules () ((_ get) (begin (define (get) (helper)) (begin (define (helper) 'inner)))))) (define (helper) 'user) (def-two g) (list (g) (helper))
 (inner user)
@@ -58,6 +67,10 @@ error: unbound variable: hidden
 # マクロが作ったマクロのテンプレートの中の参照は、後の行の展開でも、その束縛を見る。
 (define-syntax def-box (syntax-rules () ((_ inc get) (begin (define n 0) (define (inc) (set! n (+ n 1))) (define-syntax get (syntax-rules () ((_) n))))))) (define n 'user) (def-box inc! get) (inc!) (inc!) (list (get) n)
 (2 user)
+
+# 同じ綴りの別名が2つ束縛されたあとでも、古い方の参照は、古い方の束縛を見る。
+(define-syntax def-box (syntax-rules () ((_ inc get) (begin (define n 0) (define (inc) (set! n (+ n 1))) (define-syntax get (syntax-rules () ((_) n))))))) (def-box inc1 get1) (def-box inc2 get2) (inc1) (list (get1) (get2))
+(1 0)
 
 # `set!` も、展開の束縛に代入する。
 (define-syntax def-reset (syntax-rules () ((_ name) (begin (define x 1) (set! x 2) (define (name) x))))) (define x 'user) (def-reset r) (list (r) x)
