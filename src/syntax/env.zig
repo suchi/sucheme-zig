@@ -10,7 +10,8 @@
 //! 仮引数や本体の定義が同じ綴りを束縛すれば、その内側では特殊形式が隠れる。
 //!
 //! 識別子は、シンボルか、マクロのテンプレートが導入した別名(`Alias`)である。別名が
-//! 環境に束縛されていなければ、内側の識別子を、マクロを定義した環境で解決し直す
+//! 環境に束縛されていなければ、最上位の表の、マクロが導入した識別子の束縛(ADR-0065)を
+//! 引き、そこにも無ければ、内側の識別子を、マクロを定義した環境で解決し直す
 //! (docs/design/frontend.md の解決規則)。
 
 const std = @import("std");
@@ -87,7 +88,8 @@ pub fn lookupRib(env: *const SyntacticEnv, id: Value) ?*SyntacticBinding {
 
 /// What `id` means in `env` (docs/design/frontend.md, the rules of
 /// resolution).
-/// `id` は識別子でなければならない。構文環境に束縛が無く、`id` が別名なら、別名を
+/// `id` は識別子でなければならない。構文環境に束縛が無く、`id` が別名なら、その最上位で
+/// マクロが定義した別名の束縛を引く(`lookupIntroduced`)。それも無ければ、別名を
 /// 1段剥がした内側の識別子を、別名の環境(マクロを定義した環境)で解決し直す。別名
 /// 自身でなく内側を渡すので、剥がすたびに別名の層が1つ減り、必ず止まる。最後は、
 /// シンボルの名前で、その環境の最上位の束縛を引く(`topTable`)。最上位の表に無い名前には、
@@ -105,6 +107,10 @@ pub const Resolution = struct {
     table: ?*env_mod.Global,
     /// The name looked up in `table`: the innermost symbol of the identifier.
     symbol: SymbolId,
+    /// Whether the identifier was found among the identifiers that a macro
+    /// introduced into a definition of `table`'s top level (ADR-0065).
+    /// そのときの意味は、`table` の名前の索引には無い。`symbol` で表を引き直さない。
+    introduced: bool = false,
 };
 
 /// What `id` means in `env`, and the top level it was resolved in, if it was
@@ -122,8 +128,8 @@ pub fn resolveAt(ctx: *Context, env: ?*const SyntacticEnv, id: Value) Error!Reso
             if (lookupRib(s, ident)) |binding| return .{ .denotation = binding.denotation, .table = null, .symbol = baseSymbol(ident) };
             root = s;
         }
+        const table = topTable(ctx, root);
         const alias = ident.asAlias() orelse {
-            const table = topTable(ctx, root);
             const symbol = ident.asSymbol().?;
             return .{
                 .denotation = table.resolve(ctx.resident(), &ctx.heap, symbol) catch |err| return ctx.heapFailure(err),
@@ -131,9 +137,28 @@ pub fn resolveAt(ctx: *Context, env: ?*const SyntacticEnv, id: Value) Error!Reso
                 .symbol = symbol,
             };
         };
+        // マクロが最上位の定義で束縛した別名は、その最上位の、名前の索引の前に引く。最上位を
+        // 1つの rib のように扱い、剥がす前に、別名そのものを照合する(ADR-0065)。
+        if (lookupIntroduced(table, ident)) |denotation|
+            return .{ .denotation = denotation, .table = table, .symbol = baseSymbol(ident), .introduced = true };
         ident = alias.inner;
         e = alias.env;
     }
+}
+
+/// What the alias `id` was bound to by a definition at the top level of
+/// `table`, or null when no such definition bound it.
+/// 照合は `bound-identifier=?` の意味である(`boundIdentifierEq`)。同じ別名を束縛し直した
+/// ときは、新しい束縛を返す。何も作らない。
+pub fn lookupIntroduced(table: *const env_mod.Global, id: Value) ?Denotation {
+    if (id.kind() != .alias) return null;
+    var next = table.introducedHead(id, baseSymbol(id));
+    while (next) |index| {
+        const entry = table.introduced.items[index];
+        if (boundIdentifierEq(entry.id, id)) return entry.denotation;
+        next = entry.previous;
+    }
+    return null;
 }
 
 /// The table of the top level that the environment with the root `root` is in:

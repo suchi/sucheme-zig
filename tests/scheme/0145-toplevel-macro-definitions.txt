@@ -1,0 +1,121 @@
+# スライス 13b: マクロのテンプレートが導入した名前の、最上位の `define` と `define-syntax`
+# (docs/adr/0065-hygienic-top-level-definitions-from-macros.md、R7RS 4.3)。束縛は別名ごとに
+# 作り、元の綴りの名前は束縛しない。利用側の同じ綴りの変数を書き換えず、同じマクロの使用ごとに
+# 別の束縛になる。
+# 1ケースは1行で、エラーはその行の残りを打ち切る。
+
+# テンプレートが導入した `tmp` の定義は、利用側の `tmp` を書き換えない。
+(define tmp 'user) (define-syntax def-tmp (syntax-rules () ((_ v) (define tmp v)))) (def-tmp 'macro) tmp
+user
+
+# 同じマクロの2回の使用は、別々の `count` を作る。
+(define-syntax def-counter (syntax-rules () ((_ name) (begin (define count 0) (define (name) (set! count (+ count 1)) count))))) (def-counter a) (def-counter b) (a) (a) (b)
+1
+2
+1
+
+# マクロが作った `count` は、利用側の綴りからは見えない。
+(define-syntax def-counter (syntax-rules () ((_ name) (begin (define count 0) (define (name) (set! count (+ count 1)) count))))) (def-counter a) (a) count
+1
+error: unbound variable: count
+
+# 利用側の `count` は、マクロの `count` と別の変数のままである。
+(define count 'user) (define-syntax def-counter (syntax-rules () ((_ name) (begin (define count 0) (define (name) (set! count (+ count 1)) count))))) (def-counter a) (a) (a) count
+1
+2
+user
+
+# 同じ展開の中の参照は、その展開が定義した束縛を見る。
+(define-syntax def-it (syntax-rules () ((_ v) (begin (define it v) it)))) (define it 99) (def-it 5) it
+5
+99
+
+# 同じ `begin` の後ろの定義への前方参照も、その展開の束縛を見る(相互再帰)。
+(define-syntax def-even (syntax-rules () ((_ ev) (begin (define (ev n) (if (= n 0) #t (od (- n 1)))) (define (od n) (if (= n 0) #f (ev (- n 1)))))))) (def-even my-even?) (list (my-even? 10) (my-even? 7))
+(#t #f)
+
+# 前方参照の先と同じ綴りの、利用側の変数があっても、展開の束縛を見る。利用側の変数は変わらない。
+(define (od n) 'user) (define-syntax def-even (syntax-rules () ((_ ev) (begin (define (ev n) (if (= n 0) #t (od (- n 1)))) (define (od n) (if (= n 0) #f (ev (- n 1)))))))) (def-even my-even?) (list (my-even? 10) (my-even? 7) (od 3))
+(#t #f user)
+
+# 最上位の `cond-expand` の中の定義への前方参照も同じである。
+(define-syntax def-even (syntax-rules () ((_ ev) (cond-expand (r7rs (define (ev n) (if (= n 0) #t (od (- n 1)))) (define (od n) (if (= n 0) #f (ev (- n 1))))))))) (define (od n) 'user) (def-even my-even?) (list (my-even? 10) (my-even? 7) (od 3))
+(#t #f user)
+
+# `begin` の中の `cond-expand` の定義への前方参照も同じである。
+(define (g) 'user) (define-syntax m (syntax-rules () ((_ f) (begin (define (f) (g)) (cond-expand (else (define (g) 'inner))))))) (m f1) (list (f1) (g))
+(inner user)
+
+# 特殊形式の名前を定義する前の形式は、特殊形式を使う。前方参照のための束縛で隠れない。
+(define-syntax m-if (syntax-rules () ((_) (begin (define r (if #t 'special 'no)) (define if 3) (list r if))))) (m-if)
+(special 3)
+
+# インポートした名前を定義し直す前の形式は、インポートした束縛を使う。利用側の名前は変わらない。
+(import (scheme base)) (define-syntax def-list (syntax-rules () ((_ get) (begin (define orig list) (define (list . xs) (cons 'wrapped xs)) (define (get) (list (orig 1))))))) (def-list g) (list (g) (list 2))
+((wrapped (1)) (2))
+
+# 先に束縛した別名は、入れ子の `begin` の前方参照のための束縛で隠れない。定義より前の
+# マクロの使用は、そのマクロを使う。
+(define-syntax m (syntax-rules () ((_ get) (begin (define-syntax h (syntax-rules () ((_) 'macro))) (begin (define first (h)) (define h 5)) (define (get) (list first h)))))) (m get) (get)
+(macro 5)
+
+# 入れ子の `begin` の中の定義への前方参照も同じである。
+(define-syntax def-two (syntax-rules () ((_ get) (begin (define (get) (helper)) (begin (define (helper) 'inner)))))) (define (helper) 'user) (def-two g) (list (g) (helper))
+(inner user)
+
+# 定義より前に値を読むと、未束縛の誤りになる。名前は、テンプレートに書いた綴りで出る。
+(define hidden 'user) (define-syntax m (syntax-rules () ((_) (begin (+ hidden 1) (define hidden 1))))) (m)
+error: unbound variable: hidden
+
+# 受け入れた制約: 後ろの定義が、`begin` の中の別のマクロの使用から作られるときは、前方参照は
+# 展開の束縛を見ず、同じ綴りの最上位の名前を見る。定義より後の参照は、展開の束縛を見る。
+(define-syntax def-proc (syntax-rules () ((_ n v) (define (n) v)))) (define-syntax m (syntax-rules () ((_ f h) (begin (define (f) (g)) (def-proc g 'macro) (define (h) (g)))))) (define (g) 'user) (m f1 h1) (list (f1) (h1) (g))
+(user macro user)
+
+# マクロが作った `define-syntax` も、利用側の同じ綴りの変数を隠さない。
+(define-syntax def-helper (syntax-rules () ((_ name) (begin (define-syntax helper (syntax-rules () ((_) 'macro))) (define (name) (helper)))))) (define (helper) 'user) (def-helper get) (list (get) (helper))
+(macro user)
+
+# マクロが作ったマクロのテンプレートの中の参照は、後の行の展開でも、その束縛を見る。
+(define-syntax def-box (syntax-rules () ((_ inc get) (begin (define n 0) (define (inc) (set! n (+ n 1))) (define-syntax get (syntax-rules () ((_) n))))))) (define n 'user) (def-box inc! get) (inc!) (inc!) (list (get) n)
+(2 user)
+
+# マクロを定義するマクロの、内側のテンプレートが作る定義(別名が2層)も、使用ごとに別の束縛である。
+(define-syntax mk (syntax-rules () ((_ name) (define-syntax name (syntax-rules () ((_ g) (begin (define hidden 0) (define (g) (set! hidden (+ hidden 1)) hidden)))))))) (define hidden 'user) (mk m) (m g1) (m g2) (g1) (g1) (g2) hidden
+1
+2
+1
+user
+
+# 同じ綴りの別名が2つ束縛されたあとでも、古い方の参照は、古い方の束縛を見る。
+(define-syntax def-box (syntax-rules () ((_ inc get) (begin (define n 0) (define (inc) (set! n (+ n 1))) (define-syntax get (syntax-rules () ((_) n))))))) (def-box inc1 get1) (def-box inc2 get2) (inc1) (list (get1) (get2))
+(1 0)
+
+# `set!` も、展開の束縛に代入する。
+(define-syntax def-reset (syntax-rules () ((_ name) (begin (define x 1) (set! x 2) (define (name) x))))) (define x 'user) (def-reset r) (list (r) x)
+(2 user)
+
+# `quote` は、別名を元のシンボルに戻す。
+(define-syntax def-name (syntax-rules () ((_ get) (begin (define x 'x) (define (get) x))))) (def-name g) (g)
+x
+
+# 変数が0個の `define-values` は、内部の名前を利用者の表に定義しない。
+(import (scheme base)) (define-values () (values)) %define-values-dummy
+error: unbound variable: %define-values-dummy
+
+# ライブラリの本体でも、マクロが作った定義は、その展開の中だけの束縛である。
+(define-library (t m) (export get) (import (scheme base)) (begin (define-syntax def-get (syntax-rules () ((_ g) (begin (define secret 42) (define (g) secret))))) (def-get get) (define secret 'library))) (import (t m)) (get)
+42
+
+# マクロが作った名前は、元の綴りでは輸出できない。輸出の指定は、利用者が書いた綴りの名前を引く。
+(define-library (t m) (export count) (import (scheme base)) (begin (define-syntax def-count (syntax-rules () ((_) (define count 0)))) (def-count)))
+error: 1:1: unbound identifier in library (t m): count
+
+# マクロが作った定義は、インポートした束縛の再定義に当たらない。
+(define-library (t m) (export get) (import (scheme base)) (begin (define-syntax def-car (syntax-rules () ((_ g) (begin (define car 1) (define (g) car))))) (def-car get))) (import (t m)) (get)
+1
+
+# 入れ子の `begin` の、前方参照のための走査は、入れ子の全体で1回である(深さ 300)。規模の版は
+# tests/scheme-slow/0026-toplevel-begin-depth-scale.txt にある。
+(define-syntax nop (syntax-rules () ((_) 1))) (begin (nop) (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (begin (define x 1)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) x
+1

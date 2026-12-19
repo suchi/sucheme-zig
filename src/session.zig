@@ -931,6 +931,23 @@ test "boundNames lists the names the session has bound, sorted, including the de
     try std.testing.expectEqual(@as(usize, 0), none.len);
 }
 
+test "boundNames leaves out the names that a macro introduced into a top-level definition" {
+    // TUI の束縛名の欄と補完は、この一覧を出す(ADR-0065)。
+    var session: Session = undefined;
+    try session.init(std.testing.allocator, .{});
+    defer session.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectEqual(.finished, try session.eval(
+        "(define-syntax def-zzz (syntax-rules () ((_ get) (begin (define zzz-hidden 1) (define-syntax zzz-macro (syntax-rules () ((_) zzz-hidden))) (define (get) (zzz-macro)))))) (def-zzz zzz-get)",
+        &out.writer,
+    ));
+    const names = try session.boundNames(std.testing.allocator, "zzz-");
+    defer std.testing.allocator.free(names);
+    try std.testing.expectEqual(@as(usize, 1), names.len);
+    try std.testing.expectEqualStrings("zzz-get", names[0]);
+}
+
 test "the options reach the program: the command line, the error port and what read reads" {
     var in: std.Io.Reader = .fixed("(a b)\n");
     var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
