@@ -218,7 +218,7 @@ Hello, world!
 ```
 
 ```output
-error: unbound variable: char-numeric?
+error: 1:15: unbound variable: char-numeric?
 ```
 
 `(scheme char)` を `import` したあとに、トップレベルで `(char-numeric? #\5)` を直接呼べば動きます。手続きの定義と `import` の順序で結果が変わるので、プログラムの先頭にまとめて `import` を書いてください。

@@ -1,6 +1,6 @@
 # 誤りの文面
 
-実行時の誤りは、`error: ` に続けて説明が出ます。誤りを起こした呼び出しの場所が分かるときは、説明の前に `行:桁:`(ファイルの実行では `ファイル名:行:桁:`)が付きます。マクロが作った呼び出しや、標準ライブラリの手続きの中で起きた誤りには、付きません。以下の例では、文面の部分を見ます。REPL は標準出力に、ファイルの実行は標準エラーに出します。ファイルの実行では、その誤りでプログラムが止まり、終了コードは 1 です([ユーザーズガイド 2 コマンドライン](../guide/02-command-line.md))。
+実行時の誤りは、`error: ` に続けて説明が出ます。誤りを起こした呼び出しの場所が分かるときは、説明の前に `行:桁:`(ファイルの実行では `ファイル名:行:桁:`)が付きます。マクロが作った呼び出しや、標準ライブラリの手続きの中で起きた誤りには、付きません。未束縛の変数の誤りの `行:桁:` は、その名前を含む最も内側の括弧の始まりです(下の「変数と呼び出し」)。以下の例では、文面の部分を見ます。REPL は標準出力に、ファイルの実行は標準エラーに出します。ファイルの実行では、その誤りでプログラムが止まり、終了コードは 1 です([ユーザーズガイド 2 コマンドライン](../guide/02-command-line.md))。
 
 R7RS は、誤りの文面を定めていません(1.3.2 節。誤りの状況の多くは「誤りである」とだけ書かれています)。ここに書くのは sucheme の文面で、版によって変わりえます。文面が変わったら、変えた変更が、この文書の例を直します([ADR-0048](../../adr/0048-run-the-examples-of-the-user-documentation.md))。プログラムが文面に頼るのは勧めません。`guard` で受けて、`error-object-message` と `error-object-irritants` を使ってください(R7RS 6.11 節)。
 
@@ -72,7 +72,17 @@ error: 1:1: division by zero in / 1 0
 
 ## 変数と呼び出し
 
-束縛の無い変数は `unbound variable:` です。
+束縛の無い変数は `unbound variable:` です。位置は、名前そのものでなく、名前を含む最も内側の括弧の始まりです。どの括弧にも含まれないときは、位置が付きません。
+
+```scheme fresh
+(define (f x)
+  (+ x undefined-name))
+(f 1)
+```
+
+```output
+error: 2:3: unbound variable: undefined-name
+```
 
 ```scheme fresh
 undefined-name
@@ -189,7 +199,7 @@ error: handler returned from non-continuable raise x
 ```
 
 ```output
-error: unbound variable: assert
+error: 1:1: unbound variable: assert
 ```
 
 ```scheme fresh
@@ -197,5 +207,5 @@ error: unbound variable: assert
 ```
 
 ```output
-error: unbound variable: exact->inexact
+error: 1:1: unbound variable: exact->inexact
 ```

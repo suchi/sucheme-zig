@@ -39,7 +39,7 @@ error: 1:1: argument out of range in vector-ref #(1 2) 5
 ```
 
 ```output
-error: unbound variable: undefined-variable
+error: 1:1: unbound variable: undefined-variable
 ```
 
 ## raise でエラーでない値を投げる
