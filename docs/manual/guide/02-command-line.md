@@ -9,6 +9,7 @@
 | `sucheme` | 標準入力から式を読み、値を出す([3 REPL](03-repl.md)) |
 | `sucheme <file>` | ファイルのプログラムを実行する([4 ファイルの実行](04-running-files.md)) |
 | `sucheme <file> <args>...` | 同じ。`<args>` はプログラムへの引数になる |
+| `sucheme -` と `sucheme - <args>...` | 標準入力のプログラムを実行する(下の「標準入力のプログラム」) |
 | `sucheme -I <dir>` と `sucheme -I <dir> <file>` | ライブラリを探すディレクトリを足す(繰り返せる。[5 ライブラリ](05-libraries.md)) |
 | `sucheme --tui` | 端末の画面を履歴の欄と入力欄に分けた、全画面の REPL を走らせる(`-I <dir>` と併用できる。[3 REPL](03-repl.md) の「全画面の画面」) |
 | `sucheme --tui <file>` | 同じ画面の上に、ファイルを編集する欄を置く([3 REPL](03-repl.md) の「ファイルの編集」) |
@@ -25,6 +26,32 @@ Run with --help for the options available now.
 ```
 
 `--version` と `--help` の出力は、版が上がるたびに変わるので、この文書では例にしていません。
+
+## 標準入力のプログラム
+
+ファイルの名前の代わりに `-` を書くと、プログラムを標準入力から受け取ります。シェルのパイプやリダイレクトで渡します。
+
+```text
+$ printf '(import (scheme base) (scheme write))\n(display (+ 1 2))\n(newline)\n' | sucheme -
+3
+```
+
+標準入力を入力の終わりまで全部読んでから、ファイルのプログラムと同じ規則で実行します([4 ファイルの実行](04-running-files.md))。式の値は出さず、最初のエラーで止まり、終了コードも同じです。大きさの上限も、ファイルと同じ 1 MiB です。
+
+- `-` の後ろの引数は、プログラムへの引数です。`(command-line)` の先頭は `"-"` で、`sucheme - a b` なら `("-" "a" "b")` になります。
+- エラーの場所のファイル名は `<stdin>` です(`error: <stdin>:3:1: ...`)。
+- プログラムの `read` や `read-char` も標準入力から読みますが、プログラムを読み終えたあとなので、すぐにファイルの終わりを返します。プログラムに読ませるデータは、ファイルで渡します。
+
+`sucheme < prog.scm` は、これと違い、REPL に式を流し込みます([3 REPL](03-repl.md))。式の値を出し、エラーのあとも続きを読み、終了コードは 0 のままです。
+
+`--tui` は標準入力の端末を使うので、`--tui -` は 64 で断ります。
+
+```console
+$ sucheme --tui -
+sucheme: option --tui needs the terminal on standard input, so it cannot read a program from there
+Run with --help for the options available now.
+[exit 64]
+```
 
 ## 終了コード
 
@@ -70,14 +97,7 @@ error: cannot read nothing.scm: FileNotFound
 [exit 66]
 ```
 
-69 は、まだ実装していない要求です。標準入力のプログラム(`-` だけの引数)がこれに当たります。
-
-```console
-$ sucheme -
-sucheme: reading a program from stdin is not implemented yet.
-Run with --help for the options available now.
-[exit 69]
-```
+標準入力のプログラム(`sucheme -`)で、標準入力を読めないときと、1 MiB を超えるときも 66 です。説明は `error: cannot read <stdin>: ` に続けて出ます。
 
 `--tui` は、標準入力と標準出力の両方が端末のときだけ動きます。どちらかがパイプやファイルのときは、`error: --tui needs a terminal on standard input and output` を標準エラーに出して、69 で終わります。普通の REPL には切り替わりません。ファイルを付けたときも、この検査が先です。
 
