@@ -2714,9 +2714,8 @@ test "a reader error, and an error of a node that is not a call, say no place" {
     try interp.initCore(std.testing.allocator, .{});
     defer interp.deinit();
     interp.file_name = "prog.scm";
-    // 変数の参照は呼び出しの節点ではないので、位置を持たない(ADR-0054)。外側の呼び出しの位置も使わない。
-    try expectLineFailsUnplaced(&interp, "(define x 1)\n(list 1\n  nope)", "unbound variable: nope");
-    try expectLineFailsUnplaced(&interp, "(set! nope 1)", "unbound variable: nope");
+    // どのリストにも含まれない変数の参照は、位置を持たない(ADR-0066)。
+    try expectLineFailsUnplaced(&interp, "(define x 1)\n  nope", "unbound variable: nope");
     // 入力そのものの読み取りの誤りは、位置を持たない。
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -2724,6 +2723,27 @@ test "a reader error, and an error of a node that is not a call, say no place" {
     var w: std.Io.Writer = .fixed(&buf);
     try std.testing.expectError(error.UnexpectedCloseParen, interp.evalPrint(arena.allocator(), "(define x 1)\n)", &w));
     try std.testing.expect(std.mem.indexOf(u8, interp.diagnostic(), ":") == null);
+}
+
+test "an unbound variable says the place of the innermost list around it, which the read was written in" {
+    for ([_]bool{ false, true }) |stress| {
+        var interp: Interpreter = undefined;
+        try interp.initCore(std.testing.allocator, .{ .stress = stress });
+        defer interp.deinit();
+        interp.file_name = "prog.scm";
+        // 参照を含む最も内側の、位置を記録したリストの位置である。桁は名前でなく、リストの始まり。
+        try expectLineFails(&interp, "(define x 1)\n(list 1\n  nope)", "prog.scm:2:1: unbound variable: nope");
+        try expectLineFails(&interp, "(list 1\n  (vector 2\n    nope))", "prog.scm:2:3: unbound variable: nope");
+        // `set!` の対象の誤りは、`set!` の形式の位置。
+        try expectLineFails(&interp, "\n (set! nope 1)", "prog.scm:2:2: unbound variable: nope");
+        // 手続きの本体の参照は、本体の中の位置で、呼び出した側の位置ではない。
+        try expectLineFails(&interp, "(define (g y)\n  (+ y undefined-name))\n(g 1)", "prog.scm:2:3: unbound variable: undefined-name");
+        // マクロの出力の参照は、テンプレートでなく、マクロを使った形式の位置(展開の誤りと同じ引き継ぎ)。
+        // テンプレートの1行目の位置は出さない。
+        try expectLineFails(&interp, "(define-syntax m (syntax-rules () ((_) (+ 1 missing))))\n  (m)", "prog.scm:2:3: unbound variable: missing");
+        // マクロの引数として渡した参照は、読んだリストのままなので、その位置。
+        try expectLineFails(&interp, "(define-syntax n (syntax-rules () ((_ e) (list e))))\n(n\n (+ 1 missing))", "prog.scm:3:2: unbound variable: missing");
+    }
 }
 
 test "an error a call raises says the place of the call, in a named file or in an input with no file" {

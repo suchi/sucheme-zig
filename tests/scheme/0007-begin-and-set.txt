@@ -68,13 +68,13 @@
 6
 
 (set! x 1)
-error: unbound variable: x
+error: 1:1: unbound variable: x
 
 (define x 1) (set! x (foo)) x
-error: unbound variable: foo
+error: 1:22: unbound variable: foo
 
 (set! nope (foo))
-error: unbound variable: foo
+error: 1:12: unbound variable: foo
 
 (define x 1) (set! x)
 error: 1:14: bad set!: expected (set! name expression)
@@ -97,7 +97,7 @@ error: 1:1: bad set!: if is a syntactic keyword and cannot be assigned
 error: 1:6: bad begin: expected (begin expression ...)
 
 (begin (foo) 1)
-error: unbound variable: foo
+error: 1:8: unbound variable: foo
 
 (if #t (begin (define z 1)))
 error: 1:15: bad define: a definition is only allowed at the top level or at the start of a body

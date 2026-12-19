@@ -20,7 +20,7 @@
 
 # 本体のマクロは、その本体の外から見えない。
 (define (f) (define-syntax m (syntax-rules () ((_) 1))) (m)) (list (f) m)
-error: unbound variable: m
+error: 1:62: unbound variable: m
 
 # 最上位では、後の define-syntax は、それより前に展開したコードの参照を変えない(R7RS 5.4)。
 (define (g) (h 1)) (define (h x) x) (define-syntax h (syntax-rules () ((_ x) 'macro))) (list (g) (h 2))

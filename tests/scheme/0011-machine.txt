@@ -34,7 +34,7 @@ ok
 # An error deep in the recursion is reported as it was before, and the
 # interpreter goes on to the next line.
 (define (boom n) (if (= n 0) (nope) (+ 1 (boom (- n 1))))) (boom 1000)
-error: unbound variable: nope
+error: 1:30: unbound variable: nope
 
 # A deep recursion that returns, then a value from the line after it.
 (define (count n) (if (= n 0) 0 (+ 1 (count (- n 1))))) (count 5000) (count 3)

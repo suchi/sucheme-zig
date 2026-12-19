@@ -83,7 +83,7 @@ error: 1:45: bad define: x is already defined earlier in this body
 (1 5)
 
 (begin (let-syntax () (define only-inside 1) only-inside) only-inside)
-error: unbound variable: only-inside
+error: 1:1: unbound variable: only-inside
 
 # 外側の局所変数は、本体の中から見える。
 ((lambda (y) (let-syntax () (define x 1) (+ x y))) 10)

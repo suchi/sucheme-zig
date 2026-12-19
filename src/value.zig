@@ -1020,7 +1020,7 @@ pub const Node = union(enum) {
     constant: Value,
     local_ref: LocalRef,
     /// A global variable: the cell the expander resolved its name to.
-    global_ref: *Cell,
+    global_ref: GlobalRef,
     /// `set!` of a local variable.
     /// 変数は値を持っていなければならない。
     local_set: LocalAssign,
@@ -1071,11 +1071,25 @@ pub const LocalAssign = struct {
     value: *const Node,
 };
 
+/// A global variable read: the cell, and where the read was written.
+pub const GlobalRef = struct {
+    cell: *Cell,
+    /// The place of the innermost list around the read that the reader recorded, for
+    /// the message when the variable is unbound (ADR-0066).
+    /// 名前そのものの位置ではない。リーダはリストの始まりにだけ位置を記録する。位置は、
+    /// 展開の誤りと同じく、外側の形式から引き継ぐ(マクロの出力の参照は、マクロを使った形式の
+    /// 位置になる)。大きさは `Call` より小さく、`Node` の大きさは変わらない。
+    at: Spot = .none,
+};
+
 /// `set!` or the definition of a global variable: the cell to give the value.
 /// 展開器が、REPL の束縛の表の規則でセルを選んである(src/env.zig)。
 pub const GlobalAssign = struct {
     cell: *Cell,
     value: *const Node,
+    /// For `set!`: where the form was written, for the message when the variable is
+    /// unbound (`GlobalRef.at`). `define` は未束縛の誤りを起こさないので、持たない。
+    at: Spot = .none,
 };
 
 pub const If = struct {

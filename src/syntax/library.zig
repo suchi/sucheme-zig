@@ -968,10 +968,10 @@ test "a macro of a library refers to the library's own variable, where the REPL 
     try f.ctx.globals.defineSyntax(f.ctx.resident(), f.ctx.heap.symbols.lookup("use-helper").?, macro);
     f.ctx.globals.commitShadows();
     const node = try expand.expand(&f.ctx, f.arena.allocator(), try f.read("(use-helper)"));
-    try std.testing.expectEqual(own, node.global_ref);
+    try std.testing.expectEqual(own, node.global_ref.cell);
     // REPL の同じ名前は、REPL 自身のセルである。
     const direct = try expand.expand(&f.ctx, f.arena.allocator(), try f.read("helper"));
-    try std.testing.expectEqual(repl, direct.global_ref);
+    try std.testing.expectEqual(repl, direct.global_ref.cell);
 }
 
 test "set! through a macro of another library assigns that library's variable and never shadows" {
