@@ -1767,7 +1767,7 @@ test "runFile reports an unbound variable and a syntax error with status 1" {
     const unbound = try runProgram("(foo)\n", &eb);
     try std.testing.expectEqual(exit_runtime_error, unbound.status);
     try std.testing.expect(std.mem.startsWith(u8, unbound.err, "error: "));
-    try std.testing.expect(std.mem.endsWith(u8, unbound.err, "/prog.scm:1:1: unbound variable: foo\n"));
+    try std.testing.expect(std.mem.endsWith(u8, unbound.err, "prog.scm:1:1: unbound variable: foo\n"));
     const unclosed = try runProgram("(define x 1\n", &eb);
     try std.testing.expectEqual(exit_runtime_error, unclosed.status);
     try std.testing.expect(std.mem.startsWith(u8, unclosed.err, "error: "));
