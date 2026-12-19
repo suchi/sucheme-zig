@@ -21,15 +21,18 @@
 //! | 同上で、ファイルを開けない・読めない・大きすぎる | stderr に `cannot read <file>: ` と理由を出す | 66 |
 //! | 同上で、プログラムが `exit` か `emergency-exit` を呼んだ | プログラムの出力を書き出して、そこで止める(`exit` は `dynamic-wind` の `after` を呼んでから) | `exit` の引数から決まる値(docs/design/platform-and-web.md の表)の下位8ビット |
 //! | `<file>` の後ろに引数が続く | 引数を、`-` で始まるものも含めて、プログラムへの引数として `(command-line)` に渡し、ファイルのプログラムを実行する | 上の行と同じ |
+//! | `-`(`-I <dir>` が前にあってもよい) | 標準入力の全体を入力の終わりまで読んでから、それをプログラムとして、`<file>` と同じ規則で最後まで実行する。実行時エラー、標準出力に書けないこと、`exit` は、上の `<file>` の各行と同じである | 上の `<file>` の各行と同じ |
+//! | 同上で、標準入力を読めない・1 MiB を超える | stderr に `error: cannot read <stdin>: ` と理由を出す | 66 |
+//! | `-` の後ろに引数が続く | `<file>` の後ろと同じく、`-` で始まるものも含めて、プログラムへの引数として `(command-line)` に渡す | 上の `-` の行と同じ |
 //! | `<file>` かプログラムへの引数、または `--tui <file>` のファイルの名前が UTF-8 でない | stderr に、何番目の引数かを出す | 64 |
-//! | `-` だけ | オプションでなく名前として扱う。標準入力のプログラムは未実装と伝える | 69 |
+//! | `--tui` のあとの最初の名前が `-` | stderr に、`--tui` が標準入力の端末を使うので、そこからプログラムを読めないことを出す | 64 |
 //!
 //! 要求を決める最初の引数が優先される。このため `--version --bogus` はバージョンを
 //! 出し、`--bogus --version` は未知のオプションとしてその名前を出す。未知の
 //! オプションも要求を決める。それ以降の引数は調べない。`--tui` だけは要求を決めず、REPL の画面を
 //! 全画面にする指定である。前後の引数は、`--tui` が無いときと同じ規則で調べる(`--tui --version` は
 //! バージョンを出し、`--tui --bogus` は未知のオプションとして、`--tui -I` はディレクトリのない
-//! `-I` として、どちらも 64 で断る)。`--tui` のあとの最初の名前は、編集の欄に開くファイルで、
+//! `-I` として、どちらも 64 で断る)。`--tui` のあとの最初の名前は、`-` でなければ、編集の欄に開くファイルで、
 //! プログラムへの引数を取らないので、その後ろの引数は、どんなものでも断る。`--tui` より前に名前が
 //! あれば、これまでどおりファイルの実行で、`--tui` はプログラムへの引数になる。
 //!
@@ -53,6 +56,13 @@
 //! 探索ルートから読まれる(作業ディレクトリが先頭で、プログラムのファイルのあるディレクトリは
 //! 足されない)。ファイルの大きさの上限は 1 MiB(`max_program_bytes`)で、
 //! UTF-8 でなければ実行時エラーである。
+//!
+//! 標準入力のプログラム(`-`。スライス 13a)は、入力の終わりまで全体を読んでから、ファイルの
+//! プログラムと同じ道(`runFile` の、読み取りのあとの部分)で実行する。大きさの上限、終了ステータス、
+//! `exit` の扱いは、ファイルと同じである。誤りの位置のファイル名は `<stdin>`(`stdin_name`)で、
+//! `(command-line)` は `-` から始まる(`sucheme - a b` なら `("-" "a" "b")`)。プログラムの `read` や
+//! `read-char` も標準入力から読むが、読み終えたあとなので、すぐに入力の終わりを返す。プログラムの
+//! 後ろにデータを続けて、プログラムから読ませることはできない。
 //!
 //! 診断は stderr に出し、この段階で応えられない要求は非ゼロで終了する。
 //! `sucheme prog.scm && echo ok` が、プログラムを実行しないまま ok を出すことを
@@ -176,8 +186,11 @@ pub const Request = union(enum) {
     /// Run the program in the file named by the argument at this index; the
     /// arguments after it are the program's.
     run_file: usize,
-    /// A valid request this stage cannot serve yet.
-    not_implemented,
+    /// Run the program read from stdin; the argument at this index is the `-` that asks for it, and the
+    /// arguments after it are the program's.
+    run_stdin: usize,
+    /// `--tui -`. The full-screen REPL needs the terminal on stdin, so it cannot read a program there.
+    tui_stdin,
     /// An option this program does not know.
     ///
     /// 診断がその名前を出せるように運ぶ。「未実装」と「打ち間違い」は別の
@@ -217,14 +230,15 @@ pub fn main(init: std.process.Init) !void {
     // `args[1..]` は境界違反のパニックになり、上の契約が「なし」に約束する
     // 終了にならない。
     const rest = if (args.len > 1) args[1..] else &[_][]const u8{};
-    switch (classify(rest)) {
+    const request = classify(rest);
+    switch (request) {
         .version => {
             try out.print("{s} {s}\n", .{ sucheme.name, sucheme.version });
             try out.flush();
         },
         .help => {
             try out.print(
-                "{s} {s}\n\nUsage: {s} [--version] [--help|-h] [--tui] [-I <dir>]... [<file>]\n\n" ++
+                "{s} {s}\n\nUsage: {s} [--version] [--help|-h] [--tui] [-I <dir>]... [<file>|-]\n\n" ++
                     "With no argument, reads expressions from stdin and prints their values.\n" ++
                     "--tui runs the REPL on a full screen (it needs a terminal). With a file after it,\n" ++
                     "the file is opened for editing above the REPL; Ctrl-X o moves between them,\n" ++
@@ -232,6 +246,7 @@ pub fn main(init: std.process.Init) !void {
                     "Ctrl-X Ctrl-B the whole file, and Ctrl-X ` goes to the place of the last error.\n" ++
                     "With a file, runs the program in it; what the program writes goes to stdout,\n" ++
                     "and the values of its expressions are not printed.\n" ++
+                    "With -, reads the whole program from stdin first, then runs it as it runs a file.\n" ++
                     "-I <dir> adds a directory to search for the files of libraries; the working\n" ++
                     "directory is searched first.\n" ++
                     "Only the core of the language is bound for now; see docs/roadmap.md.\n",
@@ -291,7 +306,7 @@ pub fn main(init: std.process.Init) !void {
             const status = try replLines(std.heap.smp_allocator, .{ .io = io, .roots = roots }, .{ .variables = init.environ_map }, &reader, &stdin.interface, repl_out, repl_err);
             if (status != 0) std.process.exit(status);
         },
-        .run_file => |index| {
+        .run_file, .run_stdin => |index| {
             const command_line = programCommandLine(rest, index);
             if (firstInvalidArgument(command_line)) |i| {
                 // 番号は、プログラムの名前を 0 とする引数の位置である(`rest` は argv[1..])。
@@ -300,17 +315,20 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(exit_usage);
             }
             const roots = try searchRoots(init.arena.allocator(), rest[0..index]);
-            const status = try runFile(std.heap.smp_allocator, .{ .io = io, .roots = roots }, rest[index], .{ .command_line = command_line, .variables = init.environ_map }, out, err);
+            const files: sucheme.resolve.Files = .{ .io = io, .roots = roots };
+            const process: Process = .{ .command_line = command_line, .variables = init.environ_map };
+            const status = if (request == .run_stdin) status: {
+                var in_buf: [max_line]u8 = undefined;
+                var stdin = std.Io.File.Reader.initStreaming(.stdin(), io, &in_buf);
+                break :status try runStdin(std.heap.smp_allocator, files, process, &stdin, out, err);
+            } else try runFile(std.heap.smp_allocator, files, rest[index], process, out, err);
             if (status != 0) std.process.exit(status);
         },
-        .not_implemented => {
-            try err.print(
-                "{s}: reading a program from stdin is not implemented yet.\n" ++
-                    "Run with --help for the options available now.\n",
-                .{sucheme.name},
-            );
+        .tui_stdin => {
+            try err.print("{s}: option {s} needs the terminal on standard input, so it cannot read a program from there\n", .{ sucheme.name, tui_option });
+            try err.print("Run with --help for the options available now.\n", .{});
             try err.flush();
-            std.process.exit(exit_not_implemented);
+            std.process.exit(exit_usage);
         },
         .missing_argument => |opt| {
             try err.print("{s}: option {s} needs a directory\n", .{ sucheme.name, opt });
@@ -393,9 +411,6 @@ fn runTui(init: std.process.Init, options: []const []const u8, file: ?TuiFile, o
     if (status != 0) std.process.exit(status);
 }
 
-/// Exit status for a request this stage cannot serve.
-pub const exit_not_implemented: u8 = 69;
-
 /// Exit status for a program that stopped with an error.
 pub const exit_runtime_error: u8 = 1;
 
@@ -462,6 +477,12 @@ pub const include_option = "-I";
 /// The option that runs the full-screen REPL.
 pub const tui_option = "--tui";
 
+/// The argument that, in the place of a file, asks for the program on stdin.
+pub const stdin_argument = "-";
+
+/// The name the program on stdin goes by in the places of its errors.
+pub const stdin_name = "<stdin>";
+
 /// Classifies the arguments after the program name.
 pub fn classify(args: []const []const u8) Request {
     // `--tui` は、要求を決めずに、REPL の画面を全画面にする指定である。続く引数は、ほかのオプションと同じに
@@ -484,8 +505,12 @@ pub fn classify(args: []const []const u8) Request {
         }
         // 先頭が `-` で一致しないものは、ファイル名でなく打ち間違いである。
         if (arg.len > 1 and arg[0] == '-') return .{ .unknown_option = arg };
-        // `-` だけは、慣習では標準入力のプログラムを指す。まだ応えられない。
-        if (std.mem.eql(u8, arg, "-")) return .not_implemented;
+        // `-` だけは、慣習どおり、標準入力のプログラムを指す。全画面の REPL は、標準入力の端末を使うので、
+        // そこからプログラムもファイルも読めない。
+        if (std.mem.eql(u8, arg, stdin_argument)) {
+            if (tui_mode) return .tui_stdin;
+            return .{ .run_stdin = i };
+        }
         // 全画面の REPL では、最初の名前は、編集の欄に開くファイルで、その後ろには何も取らない。
         if (tui_mode) {
             if (i + 1 < args.len) return .{ .tui_extra_argument = args[i + 1] };
@@ -706,21 +731,48 @@ pub fn runFile(gpa: std.mem.Allocator, files: sucheme.resolve.Files, path: []con
         return exit_no_input;
     };
     defer gpa.free(source);
+    // プログラムの `read` と `read-char` は、標準入力から読む(suchi/sucheme-zig#230)。
+    var in_buf: [max_line]u8 = undefined;
+    var stdin = std.Io.File.Reader.initStreaming(.stdin(), files.io, &in_buf);
+    return runSource(gpa, files, path, source, process, &stdin.interface, out, err);
+}
+
+/// Runs the program read from `in`, the standard input, to its end, and returns the exit status.
+///
+/// 入力の終わりまで全体を読んでから、`runFile` と同じ道で走らせる(計画書 0035 の決定2)。誤りの位置の
+/// ファイル名は `stdin_name` である。プログラムの `read` と `read-char` も `in` から読むので、読み終えた
+/// あとの入力の終わりを返す。読めない入力と、`max_program_bytes` を超える入力は、66 で断る。
+pub fn runStdin(gpa: std.mem.Allocator, files: sucheme.resolve.Files, process: Process, in: *std.Io.File.Reader, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const source = in.interface.allocRemaining(gpa, .limited(max_program_bytes)) catch |e| {
+        const why = switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => "the input is larger than 1 MiB",
+            // 包みの `ReadFailed` でなく、読み取りの誤りそのものの名前を出す(`readProgram` と同じ)。
+            error.ReadFailed => if (in.err) |read_err| @errorName(read_err) else @errorName(e),
+        };
+        try err.print("error: cannot read {s}: {s}\n", .{ stdin_name, why });
+        try err.flush();
+        return exit_no_input;
+    };
+    defer gpa.free(source);
+    return runSource(gpa, files, stdin_name, source, process, &in.interface, out, err);
+}
+
+/// Runs the program `source`, named `name` in the places of its errors, with `in` as the port its `read`
+/// reads; returns the exit status.
+fn runSource(gpa: std.mem.Allocator, files: sucheme.resolve.Files, name: []const u8, source: []const u8, process: Process, in: *std.Io.Reader, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var interp: sucheme.Interpreter = undefined;
     try interp.initWithFiles(gpa, .{}, files);
     defer interp.deinit();
     // 展開時のエラーには、ファイルの中の位置を前置する(docs/design/frontend.md の位置情報)。
-    interp.file_name = path;
+    interp.file_name = name;
     // 式の値は捨て、プログラムの出力だけを `out` に書く(スライス 5i)。
     interp.console_out = out;
     // `current-error-port` への書き込みは、stderr に出す(スライス 5t)。
     interp.console_err = err;
-    // プログラムの `read` と `read-char` は、標準入力から読む(suchi/sucheme-zig#230)。
-    var in_buf: [max_line]u8 = undefined;
-    var stdin = std.Io.File.Reader.initStreaming(.stdin(), files.io, &in_buf);
-    interp.console_in = &stdin.interface;
+    interp.console_in = in;
     process.give(&interp);
     var discard: std.Io.Writer.Discarding = .init(&.{});
     interp.evalPrint(arena.allocator(), source, &discard.writer) catch |e| switch (e) {
@@ -774,9 +826,22 @@ test "classify runs the REPL with no argument and the file for a name" {
     try std.testing.expectEqual(@as(usize, 0), classify(&.{"foo.scm"}).run_file);
 }
 
-test "classify treats a bare dash as a name that is not served yet, not an unknown option" {
-    try std.testing.expect(classify(&.{"-"}) == .not_implemented);
-    try std.testing.expect(classify(&.{ "-", "x" }) == .not_implemented);
+test "classify takes a bare dash as the program on stdin, not as an unknown option" {
+    try std.testing.expectEqual(@as(usize, 0), classify(&.{"-"}).run_stdin);
+    // 後ろは、ファイルの名前の後ろと同じく、プログラムへの引数である。オプションとしては読まない。
+    try std.testing.expectEqual(@as(usize, 0), classify(&.{ "-", "x" }).run_stdin);
+    try std.testing.expectEqual(@as(usize, 0), classify(&.{ "-", "--version", "--tui" }).run_stdin);
+    try std.testing.expectEqual(@as(usize, 0), classify(&.{ "-", "-" }).run_stdin);
+    // `-I <dir>` は前に置ける。位置が、検索ルートの終わりである。
+    try std.testing.expectEqual(@as(usize, 2), classify(&.{ "-I", "lib", "-", "a" }).run_stdin);
+    // `-I` の次の `-` は、ディレクトリの名前である。
+    try std.testing.expect(classify(&.{ "-I", "-" }) == .repl);
+    try std.testing.expectEqual(@as(usize, 2), classify(&.{ "-I", "-", "prog.scm" }).run_file);
+    // ファイルの名前の後ろの `-` は、プログラムへの引数である。
+    try std.testing.expectEqual(@as(usize, 0), classify(&.{ "prog.scm", "-" }).run_file);
+    // 要求を決める最初の引数が優先される。
+    try std.testing.expect(classify(&.{ "--version", "-" }) == .version);
+    try std.testing.expectEqualStrings("--bogus", classify(&.{ "--bogus", "-" }).unknown_option);
     // 1文字増えると、またオプションになる。
     try std.testing.expect(classify(&.{"-x"}) == .unknown_option);
 }
@@ -829,8 +894,16 @@ test "classify checks the arguments after --tui as it does without it" {
     try std.testing.expectEqualStrings("-I", classify(&.{ "-I", "--tui", "-I" }).missing_argument);
     // `-I` の次の引数が `--tui` のときは、ディレクトリの名前で、`--tui` の指定ではない。
     try std.testing.expect(classify(&.{ "-I", "--tui" }) == .repl);
-    // `-` だけは、名前として、まだ応えられない要求になる(`--tui` でも同じ)。ファイルとは数えない。
-    try std.testing.expect(classify(&.{ "--tui", "-" }) == .not_implemented);
+    // `--tui` のあとの `-` は、編集の欄に開くファイルでも、標準入力のプログラムでもなく、断る要求である
+    // (TUI は標準入力の端末を要る)。後ろに引数があっても同じで、`-I` が前後にあっても同じである。
+    try std.testing.expect(classify(&.{ "--tui", "-" }) == .tui_stdin);
+    try std.testing.expect(classify(&.{ "--tui", "-", "x" }) == .tui_stdin);
+    try std.testing.expect(classify(&.{ "-I", "lib", "--tui", "-" }) == .tui_stdin);
+    try std.testing.expect(classify(&.{ "--tui", "-I", "lib", "-" }) == .tui_stdin);
+    // `--tui` の次の `-I` の後ろの `-` は、ディレクトリである。
+    try std.testing.expectEqual(@as(usize, 3), classify(&.{ "--tui", "-I", "-", "prog.scm" }).tui_file);
+    // `-` が先なら、後ろの `--tui` は、プログラムへの引数である。
+    try std.testing.expectEqual(@as(usize, 0), classify(&.{ "-", "--tui" }).run_stdin);
     // 情報を出す要求は、`--tui` の前後を問わず、先に出る。
     try std.testing.expect(classify(&.{ "--tui", "--version" }) == .version);
     try std.testing.expect(classify(&.{ "--tui", "-h" }) == .help);
@@ -1851,6 +1924,99 @@ test "runFile returns 66 for a file larger than the limit, and runs one at the l
         var out: std.Io.Writer.Discarding = .init(&.{});
         try std.testing.expectEqual(c.want, try runFile(std.testing.allocator, files, path, .{}, &out.writer, &err));
     }
+}
+
+/// Runs `text` as the program on stdin, read from a file the way `sucheme - < file` reads it, and returns the status.
+fn runStdinText(text: []const u8, process: Process, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in.scm", .data = text });
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+    const file = try tmp.dir.openFile(std.testing.io, "in.scm", .{});
+    defer file.close(std.testing.io);
+    // パイプと同じく、位置を指定せずに先頭から順に読む。
+    var buffer: [64]u8 = undefined;
+    var in: std.Io.File.Reader = .initStreaming(file, std.testing.io, &buffer);
+    return runStdin(std.testing.allocator, .{ .io = std.testing.io, .roots = &.{dir} }, process, &in, out, err);
+}
+
+test "runStdin runs the program on stdin with the arguments after the dash, and its read sees the end" {
+    var ob: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&ob);
+    var eb: [256]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&eb);
+    const command_line = [_][]const u8{ "-", "a", "--tui" };
+    // プログラムの `read` と `read-char` は、読み終えた標準入力から読むので、ファイルの終わりを返す。
+    const status = try runStdinText(
+        \\(import (scheme base) (scheme write) (scheme read) (scheme process-context))
+        \\(write (command-line))
+        \\(write (eof-object? (read)))
+        \\(write (eof-object? (read-char)))
+        \\(exit 7)
+        \\(display "never")
+    , .{ .command_line = &command_line }, &out, &err);
+    try std.testing.expectEqual(@as(u8, 7), status);
+    try std.testing.expectEqualStrings("(\"-\" \"a\" \"--tui\")#t#t", out.buffered());
+    try std.testing.expectEqualStrings("", err.buffered());
+}
+
+test "runStdin names the place of an error <stdin>, and stops there with 1" {
+    var ob: [256]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&ob);
+    var eb: [256]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&eb);
+    const status = try runStdinText("(import (scheme base) (scheme write))\n(display \"before\")\n  (car 1)\n(display \"after\")\n", .{}, &out, &err);
+    try std.testing.expectEqual(exit_runtime_error, status);
+    try std.testing.expectEqualStrings("before", out.buffered());
+    try std.testing.expectEqualStrings("error: <stdin>:3:3: wrong type of argument to car 1\n", err.buffered());
+}
+
+test "runStdin returns 0 for an empty program" {
+    var out: std.Io.Writer.Discarding = .init(&.{});
+    var eb: [64]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&eb);
+    try std.testing.expectEqual(@as(u8, 0), try runStdinText("", .{}, &out.writer, &err));
+    try std.testing.expectEqualStrings("", err.buffered());
+}
+
+test "runStdin returns 66 for input larger than the limit, and runs input at the limit" {
+    const filler = try std.testing.allocator.alloc(u8, max_program_bytes + 1);
+    defer std.testing.allocator.free(filler);
+    @memset(filler, ' ');
+    var out: std.Io.Writer.Discarding = .init(&.{});
+    var eb: [256]u8 = undefined;
+    var over_err: std.Io.Writer = .fixed(&eb);
+    try std.testing.expectEqual(exit_no_input, try runStdinText(filler, .{}, &out.writer, &over_err));
+    try std.testing.expectEqualStrings("error: cannot read <stdin>: the input is larger than 1 MiB\n", over_err.buffered());
+    var fits_err: std.Io.Writer = .fixed(&eb);
+    try std.testing.expectEqual(@as(u8, 0), try runStdinText(filler[0..max_program_bytes], .{}, &out.writer, &fits_err));
+    try std.testing.expectEqualStrings("", fits_err.buffered());
+}
+
+test "runStdin returns 66 for stdin that cannot be read" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "d", .default_dir);
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+    // ディレクトリは開けるが、読めない(`sucheme - < dir` の形)。
+    // Why: Windows は、ディレクトリを読み取りのファイルとして開けないので、シェルもこの形の標準入力を作れない。
+    const file = tmp.dir.openFile(std.testing.io, "d", .{}) catch |e| {
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
+        return e;
+    };
+    defer file.close(std.testing.io);
+    var buffer: [64]u8 = undefined;
+    var in: std.Io.File.Reader = .initStreaming(file, std.testing.io, &buffer);
+    var out: std.Io.Writer.Discarding = .init(&.{});
+    var eb: [256]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&eb);
+    const status = try runStdin(std.testing.allocator, .{ .io = std.testing.io, .roots = &.{dir} }, .{}, &in, &out.writer, &err);
+    try std.testing.expectEqual(exit_no_input, status);
+    try std.testing.expect(std.mem.startsWith(u8, err.buffered(), "error: cannot read <stdin>: "));
+    // 理由は、読み取りの誤りの名前である(`ReadFailed` のような包みの名前ではない)。
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "ReadFailed") == null);
 }
 
 /// 編集できる読み手で、台本の打鍵を REPL に通す。返すのは、REPL の出力(再描画の列を含む)と診断と、
