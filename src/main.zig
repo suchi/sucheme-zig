@@ -25,7 +25,7 @@
 //! | 同上で、標準入力を読めない・1 MiB を超える | stderr に `error: cannot read <stdin>: ` と理由を出す | 66 |
 //! | `-` の後ろに引数が続く | `<file>` の後ろと同じく、`-` で始まるものも含めて、プログラムへの引数として `(command-line)` に渡す | 上の `-` の行と同じ |
 //! | `<file>` かプログラムへの引数、または `--tui <file>` のファイルの名前が UTF-8 でない | stderr に、何番目の引数かを出す | 64 |
-//! | `--tui` のあとの最初の名前が `-` | stderr に、`--tui` が標準入力の端末を使うので、そこからプログラムを読めないことを出す | 64 |
+//! | `--tui` のあとの最初の名前が `-` | stderr に、`--tui` が標準入力の端末を使うので、そこからプログラムを読めないことを出す。端末の検査(上の 69 の行)より先に断る | 64 |
 //!
 //! 要求を決める最初の引数が優先される。このため `--version --bogus` はバージョンを
 //! 出し、`--bogus --version` は未知のオプションとしてその名前を出す。未知の
@@ -61,8 +61,8 @@
 //! プログラムと同じ道(`runFile` の、読み取りのあとの部分)で実行する。大きさの上限、終了ステータス、
 //! `exit` の扱いは、ファイルと同じである。誤りの位置のファイル名は `<stdin>`(`stdin_name`)で、
 //! `(command-line)` は `-` から始まる(`sucheme - a b` なら `("-" "a" "b")`)。プログラムの `read` や
-//! `read-char` も標準入力から読むが、読み終えたあとなので、すぐに入力の終わりを返す。プログラムの
-//! 後ろにデータを続けて、プログラムから読ませることはできない。
+//! `read-char` は、すぐに入力の終わりを返す。標準入力が端末で、入力の終わり(`Ctrl-D`)のあとに打ったものも
+//! 渡さない。プログラムの後ろにデータを続けて、プログラムから読ませることはできない。
 //!
 //! 診断は stderr に出し、この段階で応えられない要求は非ゼロで終了する。
 //! `sucheme prog.scm && echo ok` が、プログラムを実行しないまま ok を出すことを
@@ -526,7 +526,7 @@ pub fn classify(args: []const []const u8) Request {
 /// The directories the files of libraries are searched in: the working directory,
 /// then each `-I` of `args`, in order.
 /// `args` は、`classify` が REPL と判定したもの、またはファイルの実行か `--tui <file>` と判定したときのファイル名の
-/// 前までである。
+/// 前までか、標準入力のプログラムと判定したときの `-` の前までである。
 pub fn searchRoots(arena: std.mem.Allocator, args: []const []const u8) error{OutOfMemory}![]const []const u8 {
     var roots: std.ArrayList([]const u8) = .empty;
     try roots.append(arena, ".");
@@ -740,22 +740,38 @@ pub fn runFile(gpa: std.mem.Allocator, files: sucheme.resolve.Files, path: []con
 /// Runs the program read from `in`, the standard input, to its end, and returns the exit status.
 ///
 /// 入力の終わりまで全体を読んでから、`runFile` と同じ道で走らせる(計画書 0035 の決定2)。誤りの位置の
-/// ファイル名は `stdin_name` である。プログラムの `read` と `read-char` も `in` から読むので、読み終えた
-/// あとの入力の終わりを返す。読めない入力と、`max_program_bytes` を超える入力は、66 で断る。
+/// ファイル名は `stdin_name` である。読めない入力と、`max_program_bytes` を超える入力は、66 で断る。
 pub fn runStdin(gpa: std.mem.Allocator, files: sucheme.resolve.Files, process: Process, in: *std.Io.File.Reader, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    const source = in.interface.allocRemaining(gpa, .limited(max_program_bytes)) catch |e| {
+    return runInput(gpa, files, process, &in.interface, &in.err, out, err);
+}
+
+/// The size of the buffer of the ended input the program on stdin reads.
+/// 中身は常に空なので、先読みの検査を通る大きさがあればよい。
+const ended_buffer_size = 4096;
+
+/// Runs the program read from `in` to its end, as `runStdin` does; `cause` is where the reader under `in`
+/// keeps why a read failed.
+fn runInput(gpa: std.mem.Allocator, files: sucheme.resolve.Files, process: Process, in: *std.Io.Reader, cause: *const ?std.Io.File.Reader.Error, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    const source = in.allocRemaining(gpa, .limited(max_program_bytes)) catch |e| {
         const why = switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => "the input is larger than 1 MiB",
             // 包みの `ReadFailed` でなく、読み取りの誤りそのものの名前を出す(`readProgram` と同じ)。
-            error.ReadFailed => if (in.err) |read_err| @errorName(read_err) else @errorName(e),
+            error.ReadFailed => if (cause.*) |read_err| @errorName(read_err) else @errorName(e),
         };
         try err.print("error: cannot read {s}: {s}\n", .{ stdin_name, why });
         try err.flush();
         return exit_no_input;
     };
     defer gpa.free(source);
-    return runSource(gpa, files, stdin_name, source, process, &in.interface, out, err);
+    // プログラムの `read` と `read-char` には、終わりを覚えた空の入力を渡す。読み終えた `in` を渡すと、
+    // 端末では、入力の終わり(行頭の `Ctrl-D`)のあとに打ったものを読んでしまう。`std.Io.File.Reader` は
+    // 入力の終わりを覚えず、読むたびに読み直すからである。
+    // Why: `std.Io.Reader.ending` はバッファの大きさが 0 で、プログラムの `read` は、コンソールの読み手の
+    // バッファで先読みするので、「datum longer than the input buffer」になった。空のバッファを持たせる。
+    var ended_buffer: [ended_buffer_size]u8 = undefined;
+    var ended: std.Io.Reader = .{ .vtable = std.Io.Reader.ending_instance.vtable, .buffer = &ended_buffer, .seek = 0, .end = 0 };
+    return runSource(gpa, files, stdin_name, source, process, &ended, out, err);
 }
 
 /// Runs the program `source`, named `name` in the places of its errors, with `in` as the port its `read`
@@ -1961,6 +1977,57 @@ test "runStdin runs the program on stdin with the arguments after the dash, and 
     try std.testing.expectEqualStrings("", err.buffered());
 }
 
+/// A reader that, like a terminal, ends once and then gives more: `Ctrl-D` at the start of a line ends one read only.
+const EndsOnce = struct {
+    interface: std.Io.Reader,
+    ended: bool = false,
+
+    const more = "42\n";
+
+    fn init(buffer: []u8) EndsOnce {
+        return .{ .interface = .{ .vtable = &.{ .stream = stream }, .buffer = buffer, .seek = 0, .end = 0 } };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        _ = .{ w, limit };
+        const self: *EndsOnce = @fieldParentPtr("interface", r);
+        if (!self.ended) {
+            self.ended = true;
+            return error.EndOfStream;
+        }
+        @memcpy(r.buffer[0..more.len], more);
+        r.seek = 0;
+        r.end = more.len;
+        return 0;
+    }
+};
+
+test "the program on stdin reads the end, even from stdin that gives more after its end" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+    // 入力の終わりまでがプログラムで、その後ろに続く `42` は、プログラムの `read` に渡らない。
+    var buffer: [128]u8 = undefined;
+    var in: EndsOnce = .init(&buffer);
+    const program = "(import (scheme base) (scheme write) (scheme read))\n(write (read))\n(write (read-char))\n";
+    @memcpy(buffer[0..program.len], program);
+    in.interface.end = program.len;
+    const no_cause: ?std.Io.File.Reader.Error = null;
+    var ob: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&ob);
+    var eb: [64]u8 = undefined;
+    var err: std.Io.Writer = .fixed(&eb);
+    const status = try runInput(std.testing.allocator, .{ .io = std.testing.io, .roots = &.{dir} }, .{}, &in.interface, &no_cause, &out, &err);
+    try std.testing.expectEqual(@as(u8, 0), status);
+    try std.testing.expectEqualStrings("#<eof>#<eof>", out.buffered());
+    try std.testing.expectEqualStrings("", err.buffered());
+    // 対照: 読み手そのものは、終わりのあとに `42` を返す(試験の読み手が端末の形をしていること)。
+    var after: [8]u8 = undefined;
+    try std.testing.expectEqual(after.len, try in.interface.readSliceShort(&after));
+    try std.testing.expectEqualStrings("42\n", after[0..3]);
+}
+
 test "runStdin names the place of an error <stdin>, and stops there with 1" {
     var ob: [256]u8 = undefined;
     var out: std.Io.Writer = .fixed(&ob);
@@ -2017,6 +2084,8 @@ test "runStdin returns 66 for stdin that cannot be read" {
     try std.testing.expect(std.mem.startsWith(u8, err.buffered(), "error: cannot read <stdin>: "));
     // 理由は、読み取りの誤りの名前である(`ReadFailed` のような包みの名前ではない)。
     try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "ReadFailed") == null);
+    // Why: 名前は OS が返す誤りで決まる。Linux で確かめた形だけを、行の全体で固定する。
+    if (builtin.os.tag == .linux) try std.testing.expectEqualStrings("error: cannot read <stdin>: IsDir\n", err.buffered());
 }
 
 /// 編集できる読み手で、台本の打鍵を REPL に通す。返すのは、REPL の出力(再描画の列を含む)と診断と、

@@ -42,7 +42,13 @@ $ printf '(import (scheme base) (scheme write))\n(display (+ 1 2))\n(newline)\n'
 - エラーの場所のファイル名は `<stdin>` です(`error: <stdin>:3:1: ...`)。
 - プログラムの `read` や `read-char` も標準入力から読みますが、プログラムを読み終えたあとなので、すぐにファイルの終わりを返します。プログラムに読ませるデータは、ファイルで渡します。
 
-`sucheme < prog.scm` は、これと違い、REPL に式を流し込みます([3 REPL](03-repl.md))。式の値を出し、エラーのあとも続きを読み、終了コードは 0 のままです。
+標準入力が空なら、空のプログラムとして何もせずに 0 で終わります。
+
+```console
+$ sucheme - a b
+```
+
+`sucheme < prog.scm` は、これと違い、REPL に式を流し込みます([3 REPL](03-repl.md))。式の値を出し、エラーのあとも続きを読み、エラーがあっても終了コードは 0 のままです。
 
 `--tui` は標準入力の端末を使うので、`--tui -` は 64 で断ります。
 
@@ -99,7 +105,7 @@ error: cannot read nothing.scm: FileNotFound
 
 標準入力のプログラム(`sucheme -`)で、標準入力を読めないときと、1 MiB を超えるときも 66 です。説明は `error: cannot read <stdin>: ` に続けて出ます。
 
-`--tui` は、標準入力と標準出力の両方が端末のときだけ動きます。どちらかがパイプやファイルのときは、`error: --tui needs a terminal on standard input and output` を標準エラーに出して、69 で終わります。普通の REPL には切り替わりません。ファイルを付けたときも、この検査が先です。
+`--tui` は、標準入力と標準出力の両方が端末のときだけ動きます。どちらかがパイプやファイルのときは、`error: --tui needs a terminal on standard input and output` を標準エラーに出して、69 で終わります。普通の REPL には切り替わりません。ファイルを付けたときも、この検査が先です。`--tui -` だけは、この検査より前に、64 で断ります。
 
 `--tui <file>` のファイルを開けないときは、画面を出さずに、`error: cannot read <file>: ` に続けて理由を標準エラーに出し、66 で終わります。1 MiB を超えるファイル、UTF-8 でないファイル、行の終わりに LF と CR LF が混ざるファイル、LF の続かない CR があるファイルも、開きません。ファイルが無いときは、断らずに空の欄で開き、保存したときに作ります。
 
