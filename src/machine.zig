@@ -241,6 +241,10 @@ pub const Machine = struct {
                 continue;
             };
             if (handled) return;
+            // ハンドラが無いので、値は最外へ出る。呼び出しの位置が無ければ、送出した時点の継続の、
+            // 最も内側の印の位置を残す(ADR-0066 の決定7)。脱出の前にたどる。脱出は継続を外す。
+            // たどるのは最外へ出る誤りごとに1回で、ハンドラに捕まる誤りでは、たどらない。
+            ctx.noteRaisedMark(raised, innermostMark(regs.kont));
             regs.control = null;
             regs.env = null;
             regs.value = try self.invoke(&regs.kont, &regs.dyn, null, raised);
@@ -257,7 +261,7 @@ pub const Machine = struct {
         regs.control = null;
         regs.env = null;
         regs.value = .unspecified_value;
-        switch (try self.apply(&regs.kont, &regs.dyn, call, 1, .raise_reserve)) {
+        switch (try self.apply(&regs.kont, &regs.dyn, call, 1, .raise_reserve, .none)) {
             .value => |v| regs.value = v,
             .body => |entry| {
                 regs.env = entry.env;
@@ -455,7 +459,9 @@ pub const Machine = struct {
                             // 適用が送出したら、この呼び出しの位置を、診断のために残す(ADR-0054)。
                             // 手続きの本体の誤りは、本体の中の呼び出しが、後のステップで残す。
                             const call_at = call.at;
-                            const applied = self.apply(&kont, &dyn, args, received - 1, .limit) catch |e| {
+                            // 位置を持たない手続きに入るなら、`apply` が継続にこの呼び出しの位置の印を
+                            // 積む(ADR-0066 の決定7)。
+                            const applied = self.apply(&kont, &dyn, args, received - 1, .limit, call_at) catch |e| {
                                 if (e == error.Raised) ctx.noteRaisedCall(call_at);
                                 return e;
                             };
@@ -464,6 +470,8 @@ pub const Machine = struct {
                     },
                     // 値は、そのまま次のフレームに渡る。
                     .dynamic_exit => |saved| dyn = saved,
+                    // 呼び出しの位置の印は、値をそのまま通す(ADR-0066 の決定7)。
+                    .spot_mark => {},
                     .handler_return => |h| {
                         if (!h.continuable) return self.handlerReturned(h.raised);
                         // `raise-continuable` のハンドラが戻った。積んだ切り替えの点を外し、
@@ -476,7 +484,7 @@ pub const Machine = struct {
                         const call = try ctx.create(Args, .{ .value = w.thunk, .next = null });
                         kont = try self.push(kont, null, .{ .wind_body = w.point });
                         dyn = w.point;
-                        take(try self.apply(&kont, &dyn, call, 0, .limit), &env, &control, &value);
+                        take(try self.apply(&kont, &dyn, call, 0, .limit, .none), &env, &control, &value);
                     },
                     // `thunk` が戻った。点を外してから `after` を呼び、`thunk` の値を残す
                     // (R7RS 6.10)。確保を済ませてから列を書き換えるので、確保が失敗して送出した
@@ -486,7 +494,7 @@ pub const Machine = struct {
                         const call = try ctx.create(Args, .{ .value = point.kind.wind.after, .next = null });
                         kont = try self.push(kont, null, .{ .wind_after = value });
                         dyn = point.parent;
-                        take(try self.apply(&kont, &dyn, call, 0, .limit), &env, &control, &value);
+                        take(try self.apply(&kont, &dyn, call, 0, .limit, .none), &env, &control, &value);
                     },
                     // `after` が戻った。その値は捨て、`thunk` の値を渡す。
                     .wind_after => |v| value = v,
@@ -507,7 +515,7 @@ pub const Machine = struct {
                         const procedure = try ctx.create(Args, .{ .value = converter, .next = null });
                         const call = try ctx.create(Args, .{ .value = value, .next = procedure });
                         kont = try self.push(kont, env, .{ .parameterize_convert = b });
-                        take(try self.apply(&kont, &dyn, call, 1, .limit), &env, &control, &value);
+                        take(try self.apply(&kont, &dyn, call, 1, .limit, .none), &env, &control, &value);
                     } else {
                         const next = try self.bindParameter(&kont, &dyn, env, b, value);
                         env = next.env;
@@ -533,7 +541,7 @@ pub const Machine = struct {
                         mergePromise(promise, returned);
                         switch (try self.forceNext(&kont, promise)) {
                             .value => |v| value = v,
-                            .call => |call| take(try self.apply(&kont, &dyn, call, 0, .limit), &env, &control, &value),
+                            .call => |call| take(try self.apply(&kont, &dyn, call, 0, .limit, .none), &env, &control, &value),
                         }
                     },
                     // 引数の並べ直しの続きである。1ステップで並べるのは、一定の個数までにする。
@@ -542,7 +550,7 @@ pub const Machine = struct {
                         const lined = try self.lineUp(s);
                         if (lined.isDone()) {
                             self.retrying = lined.retry;
-                            take(try self.apply(&kont, &dyn, lined.chain, lined.count, .limit), &env, &control, &value);
+                            take(try self.apply(&kont, &dyn, lined.chain, lined.count, .limit, .none), &env, &control, &value);
                         } else {
                             kont = try self.push(kont, null, .{ .spread = lined });
                             value = .unspecified_value;
@@ -722,7 +730,7 @@ pub const Machine = struct {
     fn callWinder(self: *Machine, kont: *?*const Kont, dyn: *?*const DynPoint, state: *const value_mod.Rewind, entered: ?*const value_mod.WindPath, winder: Value) Error!Applied {
         const call = try self.ctx.createIn(.raise_reserve, Args, .{ .value = winder, .next = null });
         kont.* = try self.pushIn(.raise_reserve, kont.*, null, .{ .rewind = .{ .state = state, .entered = entered, .at = dyn.* } });
-        return self.apply(kont, dyn, call, 0, .raise_reserve);
+        return self.apply(kont, dyn, call, 0, .raise_reserve, .none);
     }
 
     /// The wind points from `ancestor` in to `to`, outermost first.
@@ -746,11 +754,16 @@ pub const Machine = struct {
     /// 呼び出しに置き換わる。置き換わった呼び出しは、ここでもう一度適用する。クロージャの
     /// フレームと余りの引数のリストは `budget` から確保する。ハンドラの呼び出しは送出の
     /// ための予約から確保する(docs/design/runtime.md の送出のための予約領域)。
-    fn apply(self: *Machine, kont: *?*const Kont, dyn: *?*const DynPoint, initial_args: *const Args, initial_count: usize, initial_budget: heap_mod.Budget) Error!Applied {
+    /// `at` は、位置を持つ呼び出しの節点が適用するときの、その呼び出しの位置である(それ以外は
+    /// 位置なし)。演算子が位置を持たない手続きなら、継続にその位置の印を積む(`markCall`)。
+    fn apply(self: *Machine, kont: *?*const Kont, dyn: *?*const DynPoint, initial_args: *const Args, initial_count: usize, initial_budget: heap_mod.Budget, at: value_mod.Spot) Error!Applied {
         const ctx = self.ctx;
         var args = initial_args;
         var count = initial_count;
         var budget = initial_budget;
+        // 印は、呼び出しが書いた演算子にだけ積む。機械操作プリミティブが置き換えた呼び出し
+        // (周回の2回目から)は、位置を持たない呼び出しである。
+        var marking = !at.isNone();
         // Why: 機械操作プリミティブが置き換えた呼び出しを、Zig の再帰でなく周回で適用する。
         // 他の機械操作プリミティブは、手続きの引数の個数が決まっているので、データから好きなだけ
         // 深い入れ子は作れない。作れるのは `apply` で、`apply` は並べ直しを継続のフレームに
@@ -759,6 +772,10 @@ pub const Machine = struct {
             var operator_node = args;
             while (operator_node.next) |n| operator_node = n;
             const operator = operator_node.value;
+            if (marking) {
+                marking = false;
+                if (spotless(operator)) try self.markCall(kont, at);
+            }
             const prim = operator.asPrimitive() orelse break operator;
             // 表の範囲の検査はここにしかない。プリミティブの本体は、`args` が表の範囲に
             // 収まることを前提にしてよい。個数がほかの引数で決まるもの(`%make-record`)は、
@@ -940,6 +957,19 @@ pub const Machine = struct {
         }
         fill(frame.values[0..lambda.arity], required);
         return .{ .body = .{ .env = frame, .body = lambda.body } };
+    }
+
+    /// Puts on `kont` the mark of the call at `at`, which enters a procedure without
+    /// places of its own, in place of a mark at the top of `kont` (ADR-0066 の決定7)。
+    /// Why: 先頭がすでに印なら、その印の呼び出しは、もう継続に戻る先を持たない(末尾呼び出しで
+    /// 置き換わった)。重ねずに置き換えるので、標準ライブラリの手続きを末尾で呼び続ける
+    /// ループでも、継続は伸びない。
+    fn markCall(self: *Machine, kont: *?*const Kont, at: value_mod.Spot) Error!void {
+        const below = if (kont.*) |top| switch (top.step) {
+            .spot_mark => top.next,
+            else => top,
+        } else null;
+        kont.* = try self.push(below, null, .{ .spot_mark = at });
     }
 
     /// The operands a call lines up in a buffer on the Zig stack.
@@ -1426,7 +1456,7 @@ pub const Machine = struct {
         const chain: *const Args = try ctx.create(Args, .{ .value = consumer, .next = null });
         if (received.asMultipleValues() == null) {
             const args = try ctx.create(Args, .{ .value = received, .next = chain });
-            return self.apply(kont, dyn, args, 1, .limit);
+            return self.apply(kont, dyn, args, 1, .limit, .none);
         }
         kont.* = try self.push(kont.*, null, .{ .spread = .{ .chain = chain, .count = 0, .rest = received, .index = 0 } });
         return .{ .value = .unspecified_value };
@@ -1600,6 +1630,34 @@ pub const Machine = struct {
         return e;
     }
 };
+
+/// The place of the innermost mark on `kont` (`Kont.Step.spot_mark`), or none when it
+/// has no mark.
+fn innermostMark(kont: ?*const Kont) value_mod.Spot {
+    var k = kont;
+    while (k) |frame| : (k = frame.next) switch (frame.step) {
+        .spot_mark => |at| return at,
+        else => {},
+    };
+    return .none;
+}
+
+/// Whether `v` is a procedure without places of its own, which a call with a place
+/// leaves its mark for (ADR-0066 の決定7): one expanded from the embedded standard
+/// library, or a machine operation that calls a procedure.
+/// Why: 手続きを呼ばない機械操作(送出、`values`、`exit` など)は、自分の誤りを呼び出しの位置で
+/// 出すので、印は要らない。印を積むと、それらの呼び出しのたびに継続のフレームが1つ増える。
+fn spotless(v: Value) bool {
+    if (v.asClosure()) |c| return c.lambda.spotless;
+    const prim = v.asPrimitive() orelse return false;
+    return switch (prim.body) {
+        .pure => false,
+        .machine => |op| switch (op) {
+            .apply, .with_exception_handler, .call_cc, .dynamic_wind, .make_parameter, .call_with_values, .force, .eval, .environment, .load => true,
+            .raise, .raise_continuable, .@"error", .values, .features, .exit, .emergency_exit => false,
+        },
+    };
+}
 
 /// Whether `v` can be applied.
 fn isProcedure(v: Value) bool {

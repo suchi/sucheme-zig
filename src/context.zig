@@ -350,6 +350,16 @@ pub const Context = struct {
         self.raised_call = .{ .value = v, .spot = spot };
     }
 
+    /// Keeps `spot`, the place of the innermost mark on the continuation, as the place of
+    /// `v`, which leaves the run without a handler, when no call has kept a place for `v`
+    /// (ADR-0066 の決定7)。
+    /// 呼び出しの位置が先にあれば、そちらを残す(誤りを起こした最も内側の呼び出しのほうが近い)。
+    pub fn noteRaisedMark(self: *Context, v: Value, spot: value_mod.Spot) void {
+        if (spot.isNone()) return;
+        if (self.raised_call) |at| if (at.value.isEq(v)) return;
+        self.raised_call = .{ .value = v, .spot = spot };
+    }
+
     /// The place of the call that raised the value raised, when it has one.
     pub fn raisedCallSpot(self: *const Context) ?value_mod.Spot {
         const at = self.raised_call orelse return null;

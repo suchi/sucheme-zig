@@ -1,0 +1,48 @@
+# スライス 13d: 位置を持たない手続き(埋め込みの標準ライブラリの手続きと、手続きを呼ぶ機械操作の
+# プリミティブ)の中で起きた誤りの位置(計画書 0035 の L4 と決定5、ADR-0066)。位置を持つ呼び出しが
+# それらに入るとき、継続に呼び出しの位置の印を残し、位置の無い誤りでは、最も内側の印の位置を出す。
+# 1ケースは1行で、エラーはその行の残りを打ち切る。
+
+# 標準ライブラリの手続き(`for-each`)が呼んだプリミティブの誤りは、利用者が書いた `for-each` の呼び出しの位置。
+(define (f xs) (for-each car xs)) (f (list 1 2))
+error: 1:16: wrong type of argument to car 1
+
+# `apply` が並べ直して呼んだプリミティブの誤りは、`apply` の呼び出しの位置。
+(apply car (list 5))
+error: 1:1: wrong type of argument to car 5
+
+# 標準ライブラリの手続きが自分で送出した誤りも、利用者の呼び出しの位置。
+(list 1 (list-ref '(a b) 5))
+error: 1:9: argument out of range in list-ref (a b) 5
+
+# 呼び戻した利用者の手続きの中の、位置を持つ呼び出しの誤りは、その呼び出しの位置(印より優先)。
+(map (lambda (x) (car x)) '(1))
+error: 1:18: wrong type of argument to car 1
+
+# 入れ子のときは、最も内側の印。
+(define (g) (apply car (list 5))) (map (lambda (x) (g)) '(1))
+error: 1:13: wrong type of argument to car 5
+
+# 呼び戻した手続きの中の、位置を持たない呼び出し(引数の位置のマクロの出力)の誤りは、生きている
+# 最も内側の印(`for-each` の呼び出し)の位置。
+(define-syntax bad (syntax-rules () ((_ x) (car x)))) (for-each (lambda (x) (list (bad x))) '(1))
+error: 1:55: wrong type of argument to car 1
+
+# 本体の先頭のマクロの使用の出力は、使用の位置を持つ(ADR-0054)ので、その位置。
+(define-syntax bad (syntax-rules () ((_ x) (car x)))) (for-each (lambda (x) (bad x)) '(1))
+error: 1:77: wrong type of argument to car 1
+
+# 標準ライブラリを通らないマクロの出力の誤りは、これまでどおり位置を持たない。
+(define-syntax m (syntax-rules () ((_) (car 1)))) (m)
+error: wrong type of argument to car 1
+
+# 機械操作のプリミティブが呼んだ手続きの誤り。
+(call-with-values (lambda () 5) car)
+error: 1:1: wrong type of argument to car 5
+
+(dynamic-wind (lambda () 1) car (lambda () 2))
+error: 1:1: wrong number of arguments to car
+
+# 呼び出しが終わったあとの、位置を持たない誤りに、終わった呼び出しの印は残らない。
+(define-syntax bad (syntax-rules () ((_ x) (car x)))) (define (h) (map (lambda (x) x) '(1)) (list (bad 1))) (h)
+error: wrong type of argument to car 1
