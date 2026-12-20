@@ -11,4 +11,4 @@
 #t
 
 (call-with-port 1 (lambda (p) p))
-error: wrong type of argument to call-with-port 1
+error: 1:1: wrong type of argument to call-with-port 1

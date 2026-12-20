@@ -39,7 +39,7 @@ none
 
 # 受け手は、引数の個数が合わなければ、ふつうの手続き呼び出しと同じ誤りになる。
 (call-with-values (lambda () (values 1 2)) (lambda (a) a))
-error: wrong number of arguments: expected 1, got 2
+error: 1:1: wrong number of arguments: expected 1, got 2
 
 (call-with-values (lambda (x) x) list)
 error: 1:1: wrong number of arguments: expected 1, got 0

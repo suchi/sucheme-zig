@@ -57,10 +57,10 @@
 
 # 手続きが返したのが約束でないとき。
 (force (%make-promise #f (lambda () 5)))
-error: delay-force: the expression did not return a promise
+error: 1:1: delay-force: the expression did not return a promise
 
 (force (%make-promise #f (lambda () (%make-promise #f (lambda () 'v)))))
-error: delay-force: the expression did not return a promise
+error: 1:1: delay-force: the expression did not return a promise
 
 # 手続きが引数を取るとき、呼び出しの誤りである。
 (force (%make-promise #f (lambda (x) x)))

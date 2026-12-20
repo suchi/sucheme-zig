@@ -73,23 +73,23 @@
 
 # 型の誤り。
 (import (sucheme procedures)) (vector-map (lambda (x) x) 1)
-error: wrong type of argument to vector-map 1
+error: 1:31: wrong type of argument to vector-map 1
 
 (import (sucheme procedures)) (vector-map + #(1 2) '(1 2))
-error: wrong type of argument to vector-map (1 2)
+error: 1:31: wrong type of argument to vector-map (1 2)
 
 (import (sucheme procedures)) (vector-for-each (lambda (x) x) "ab")
-error: wrong type of argument to vector-for-each "ab"
+error: 1:31: wrong type of argument to vector-for-each "ab"
 
 (import (sucheme procedures)) (vector-for-each + #(1) 5)
-error: wrong type of argument to vector-for-each 5
+error: 1:31: wrong type of argument to vector-for-each 5
 
 (import (sucheme procedures)) (vector-map 1 #(1 2))
-error: not a procedure
+error: 1:31: not a procedure
 
 # 手続きの誤りは、そのまま伝わる。
 (import (sucheme procedures)) (vector-map car #(1 2))
-error: wrong type of argument to car 1
+error: 1:31: wrong type of argument to car 1
 
 # 文字列。手続きは文字を返す。
 (import (sucheme procedures)) (string-map (lambda (c) (integer->char (+ (char->integer c) 1))) "HAL")
@@ -126,20 +126,20 @@ error: wrong type of argument to car 1
 
 # 型の誤り。
 (import (sucheme procedures)) (string-map (lambda (c) c) 1)
-error: wrong type of argument to string-map 1
+error: 1:31: wrong type of argument to string-map 1
 
 (import (sucheme procedures)) (string-map (lambda (a b) a) "ab" 'x)
-error: wrong type of argument to string-map x
+error: 1:31: wrong type of argument to string-map x
 
 (import (sucheme procedures)) (string-for-each (lambda (c) c) #(1))
-error: wrong type of argument to string-for-each #(1)
+error: 1:31: wrong type of argument to string-for-each #(1)
 
 (import (sucheme procedures)) (string-for-each (lambda (a b) a) "ab" 'x)
-error: wrong type of argument to string-for-each x
+error: 1:31: wrong type of argument to string-for-each x
 
 # `string-map` の手続きが文字を返さないときは、`string-map` の名前で、最初の不正な値を示して断る。
 (import (sucheme procedures)) (string-map (lambda (c) 1) "ab")
-error: wrong type of argument to string-map 1
+error: 1:31: wrong type of argument to string-map 1
 
 (import (sucheme procedures)) (string-map (lambda (c) (if (char=? c #\b) 'x c)) "abc")
-error: wrong type of argument to string-map x
+error: 1:31: wrong type of argument to string-map x

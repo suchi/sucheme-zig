@@ -117,7 +117,7 @@ error: unbound variable: qq
 
 # 誤りも、本体で報告される。
 (import (sucheme derived)) (let () (define-record-type pare (kons x y) pare? (x kar) (y kdr)) (kar 5))
-error: wrong type of argument to a record accessor kar 5
+error: 1:95: wrong type of argument to a record accessor kar 5
 
 (import (sucheme derived)) (let () (define-record-type pare (kons x z) pare? (x kar) (y kdr)) 1)
 error: define-record-type: not a field of the record type z

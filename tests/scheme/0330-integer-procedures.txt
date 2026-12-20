@@ -72,7 +72,7 @@
 
 # 割る数が0なら、誤りである(R7RS 6.2.6 は誤りとしている)。
 (floor/ 1 0)
-error: division by zero in floor-quotient 1 0
+error: 1:1: division by zero in floor-quotient 1 0
 
 (floor-remainder 1 0)
 error: 1:1: division by zero in floor-remainder 1 0
@@ -81,7 +81,7 @@ error: 1:1: division by zero in floor-remainder 1 0
 error: 1:1: division by zero in truncate-quotient 1 0
 
 (truncate/ 1 0)
-error: division by zero in truncate-quotient 1 0
+error: 1:1: division by zero in truncate-quotient 1 0
 
 # 不正確な整数と bignum。原文の例: (lcm 32.0 -36) は 288.0、(truncate/ -5.0 -2) は 2.0 と -1.0。
 (list (lcm (inexact 32) -36) (gcd (inexact 32) -36) (abs (inexact -7)))

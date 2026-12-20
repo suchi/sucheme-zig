@@ -95,10 +95,10 @@ error: 1:82: cannot modify a constant in set-car! (1 2) 0
 # `list-set!` は `set-car!` に書き込むので、定数のリストへの書き込みを、`set-car!` の誤りとして断る。
 # 誤りの手続き名が `set-car!` で、引数が、書き込もうとしたペア以降のリストである。
 (import (sucheme procedures)) (list-set! '(0 1 2) 1 "oops")
-error: cannot modify a constant in set-car! (1 2) "oops"
+error: 1:31: cannot modify a constant in set-car! (1 2) "oops"
 
 (import (sucheme procedures)) (list-set! '(0 1 2) 0 "oops")
-error: cannot modify a constant in set-car! (0 1 2) "oops"
+error: 1:31: cannot modify a constant in set-car! (0 1 2) "oops"
 
 # 対照: 手続きが作ったリストには書き込める。
 (import (sucheme procedures)) (define l (list 0 1 2)) (list-set! l 1 'x) l
