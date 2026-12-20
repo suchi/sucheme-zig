@@ -92,7 +92,7 @@
 ```
 
 ```output
-error: wrong type of argument to a record accessor point-x #<record <account>>
+error: 1:1: wrong type of argument to a record accessor point-x #<record <account>>
 ```
 
 リストやベクタで約束事として扱った場合と違い、取り違えがすぐに分かります。

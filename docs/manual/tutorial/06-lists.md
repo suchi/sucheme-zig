@@ -179,7 +179,7 @@ c
 ```
 
 ```output
-error: argument out of range in list-ref (a b c) 10
+error: 1:1: argument out of range in list-ref (a b c) 10
 ```
 
 `car` や `cdr` を、空のリストに使っても、誤りです。

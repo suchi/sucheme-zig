@@ -290,7 +290,7 @@ test("the list procedures in (sucheme procedures) run in wasm", () => {
     h.run("(import (sucheme procedures)) (list (append '(1 2) '(3)) (map + '(1 2) '(10 20)) (reverse '(1 2 3)) (list-tail '(a b c) 1))"),
     [OK, "((1 2 3) (11 22) (3 2 1) (b c))\n"],
   );
-  assert.deepEqual(h.run("(list-ref '(a b) 2)"), [SCHEME_ERROR, "error: argument out of range in list-ref (a b) 2\n"]);
+  assert.deepEqual(h.run("(list-ref '(a b) 2)"), [SCHEME_ERROR, "error: 1:1: argument out of range in list-ref (a b) 2\n"]);
 });
 
 // EOF の値と約束が WASM でも動く(スライス 3f)。`force` は継続のフレームを経由する機械操作で、
@@ -311,7 +311,7 @@ test("the end-of-file object and promises work in wasm", () => {
   );
   assert.deepEqual(
     h.run("(force (delay-force 5))"),
-    [SCHEME_ERROR, "error: delay-force: the expression did not return a promise\n"],
+    [SCHEME_ERROR, "error: 1:1: delay-force: the expression did not return a promise\n"],
   );
 });
 
@@ -367,7 +367,7 @@ test("the higher-order procedures and the promise syntax of slice 3j run in wasm
     h.run("(define (loop n) (if (= n 0) (delay 'done) (delay-force (loop (- n 1))))) (force (loop 20000))"),
     [OK, "done\n"],
   );
-  assert.deepEqual(h.run("(vector-map car #(1 2))"), [SCHEME_ERROR, "error: wrong type of argument to car 1\n"]);
+  assert.deepEqual(h.run("(vector-map car #(1 2))"), [SCHEME_ERROR, "error: 1:1: wrong type of argument to car 1\n"]);
 });
 
 // スライス 3k の標準ライブラリ(`lib/scheme/`)も、WASM に埋め込まれて引ける。`(scheme base)` は、
@@ -1901,11 +1901,11 @@ test("describeResult keeps the output before an error and explains each status c
 test("an error says the line and the column of the call that raised it, with no file name", () => {
   const h = instantiate().init();
   assert.deepEqual(h.run("(define (f x)\n  (car x))\n(f 5)"), [SCHEME_ERROR, "error: 2:3: wrong type of argument to car 5\n"]);
-  // 未束縛の変数は、その参照を含む最も内側のリストの位置である(ADR-0066)。どのリストにも含まれない参照と、
-  // 標準ライブラリの手続きの中の誤りには、位置が付かない。
+  // 未束縛の変数は、その参照を含む最も内側のリストの位置である(ADR-0066)。どのリストにも含まれない参照には、
+  // 位置が付かない。標準ライブラリの手続きの中の誤りは、その手続きを呼んだ呼び出しの位置である。
   assert.deepEqual(h.run("(list 1\n  (vector nope))"), [SCHEME_ERROR, "error: 2:3: unbound variable: nope\n"]);
   assert.deepEqual(h.run("\n  nope"), [SCHEME_ERROR, "error: unbound variable: nope\n"]);
-  assert.deepEqual(h.run("(list-ref '(a b) 5)"), [SCHEME_ERROR, "error: argument out of range in list-ref (a b) 5\n"]);
+  assert.deepEqual(h.run("(list 1\n  (list-ref '(a b) 5))"), [SCHEME_ERROR, "error: 2:3: argument out of range in list-ref (a b) 5\n"]);
   // 前の誤りの位置は、次の誤りに残らない。
   assert.deepEqual(h.run("\n\n (vector-ref (vector 1) 3)"), [SCHEME_ERROR, "error: 3:2: argument out of range in vector-ref #(1) 3\n"]);
 });
