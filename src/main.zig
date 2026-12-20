@@ -1310,7 +1310,7 @@ test "repl reports an error and goes on to the next line" {
     // その行で報告される。
     const r = try replOver("(foo)\n)\n42\n", &ob, &eb);
     try std.testing.expectEqualStrings("> > > 42\n> \n", r.out);
-    try std.testing.expectEqualStrings("error: unbound variable: foo\nerror: unexpected )\n", r.err);
+    try std.testing.expectEqualStrings("error: 1:1: unbound variable: foo\nerror: unexpected )\n", r.err);
 }
 
 test "repl joins the lines of an unfinished expression and prompts for each" {
@@ -1380,7 +1380,7 @@ test "repl drops what it kept when the expression ends in an error" {
     var eb: [256]u8 = undefined;
     const r = try replOver("(foo\n)\n42\n", &ob, &eb);
     try std.testing.expectEqualStrings("> ... > 42\n> \n", r.out);
-    try std.testing.expectEqualStrings("error: unbound variable: foo\n", r.err);
+    try std.testing.expectEqualStrings("error: 1:1: unbound variable: foo\n", r.err);
 }
 
 test "repl prints nothing for a comment or a blank line while no expression is open" {
@@ -1608,7 +1608,7 @@ test "repl keeps a definition for the lines after it" {
     var eb: [256]u8 = undefined;
     const r = try replOver("(define x 40)\n(+ x 2)\n(+ y 1)\n(define y 1)\n(+ x y)\n", &ob, &eb);
     try std.testing.expectEqualStrings("> > 42\n> > > 41\n> \n", r.out);
-    try std.testing.expectEqualStrings("error: unbound variable: y\n", r.err);
+    try std.testing.expectEqualStrings("error: 1:1: unbound variable: y\n", r.err);
 }
 
 test "repl imports a library from a file beneath the roots it is given, and reports one that is not there" {
@@ -1855,7 +1855,8 @@ test "runFile reports an unbound variable and a syntax error with status 1" {
     var eb: [256]u8 = undefined;
     const unbound = try runProgram("(foo)\n", &eb);
     try std.testing.expectEqual(exit_runtime_error, unbound.status);
-    try std.testing.expectEqualStrings("error: unbound variable: foo\n", unbound.err);
+    try std.testing.expect(std.mem.startsWith(u8, unbound.err, "error: "));
+    try std.testing.expect(std.mem.endsWith(u8, unbound.err, "prog.scm:1:1: unbound variable: foo\n"));
     const unclosed = try runProgram("(define x 1\n", &eb);
     try std.testing.expectEqual(exit_runtime_error, unclosed.status);
     try std.testing.expect(std.mem.startsWith(u8, unclosed.err, "error: "));
@@ -2247,7 +2248,7 @@ test "repl describes each kind of error on stderr, and goes on" {
             "error: 1:1: boom 1 \"two\"\n" ++
             "error: 1:1: oops\n" ++
             "error: 1:1: argument out of range in vector-ref #(1) 5\n" ++
-            "error: unbound variable: undefined-name\n",
+            "error: 1:1: unbound variable: undefined-name\n",
         r.err,
     );
 }

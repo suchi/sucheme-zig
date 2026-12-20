@@ -5,7 +5,7 @@
 21
 
 (import (scheme eval)) (let ((f (eval '(lambda (f x) (f x x)) (null-environment 5)))) (f + 10))
-error: unbound variable: null-environment
+error: 1:63: unbound variable: null-environment
 
 (import (scheme eval)) (let ((f (eval '(lambda (f x) (f x x)) (environment '(scheme base))))) (f + 10))
 20

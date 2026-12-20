@@ -195,6 +195,10 @@ const Expander = struct {
     /// The file of the table of positions that `spotOf` named last, and its number in
     /// `Context.source_names` (null when that has no number for it).
     last_file: ?struct { table: u32, context: ?u16 } = null,
+    /// The `begin` and `cond-expand` forms at the top level whose definitions
+    /// `declareIntroduced` has already looked through, by the address of the form.
+    /// 展開の間は GC が走らない(ADR-0031)ので、形式の番地は展開の間変わらない。
+    declared: std.AutoHashMapUnmanaged(usize, void) = .empty,
 
     /// A new node in the heap, for a task to fill.
     /// 子が決まる前に作るので、無害な値(未規定値の定数)で始める。展開が失敗して、作りかけの
@@ -236,7 +240,15 @@ const Expander = struct {
     /// Why: 計画書 0030 の決定5。マクロの展開で失われる位置は、位置なしで動く。
     fn spotOf(self: *Expander, form: Value) Error!value_mod.Spot {
         const table = self.ctx.positions orelse return .none;
-        const at = table.of(form) orelse return .none;
+        return self.spotAt(table.of(form));
+    }
+
+    /// The place `site`, packed for a node, or none when there is no place to give.
+    /// `spotOf` は形式そのものの位置を、参照の節点は仕事が引き継いだ位置(`Task.site`)を渡す
+    /// (ADR-0066)。
+    fn spotAt(self: *Expander, site: ?positions.Position) Error!value_mod.Spot {
+        const table = self.ctx.positions orelse return .none;
+        const at = site orelse return .none;
         // 実行ファイルに埋め込んだ標準ライブラリの中の呼び出しは、位置を持たない。標準ライブラリの
         // 手続きの中で起きた誤りに、利用者が書いていない `<embedded>/...` の位置を出さない。
         if (self.ctx.sources.getLastOrNull()) |reading| {
@@ -490,7 +502,10 @@ const Expander = struct {
                 .{self.ctx.heap.symbols.nameOf(id)},
             ),
             .local => |local| .{ .local_ref = .{ .address = try self.address(task.env, local), .name = id } },
-            .global => |cell| .{ .global_ref = cell },
+            // 位置は、仕事が引き継いだ、参照を含む最も内側の、位置を記録した形式のものである
+            // (ADR-0066)。呼び出しの節点(`spotOf`)と違い、マクロの出力の中の参照も、マクロを
+            // 使った形式の位置を持つ。
+            .global => |cell| .{ .global_ref = .{ .cell = cell, .at = try self.spotAt(task.site) } },
         };
     }
 
@@ -525,6 +540,8 @@ const Expander = struct {
             return self.ctx.raise("bad begin: expected (begin expression ...)", .{});
         }
         const pos: Position = if (task.pos == .top) .top else .expression;
+        if (pos == .top and !self.declared.contains(@intFromPtr(task.form.asPair().?)))
+            try self.declareIntroduced(items[1..], task.env);
         try self.sequence(task.dest, items[1..], task.env, pos, 0);
     }
 
@@ -543,6 +560,8 @@ const Expander = struct {
             return self.ctx.raise("bad cond-expand: the clause that applies has no expression", .{});
         }
         const pos: Position = if (task.pos == .top) .top else .expression;
+        if (pos == .top and !self.declared.contains(@intFromPtr(task.form.asPair().?)))
+            try self.declareIntroduced(body, task.env);
         try self.sequence(task.dest, body, task.env, pos, 0);
     }
 
@@ -690,10 +709,14 @@ const Expander = struct {
             },
             .global => |resolved| {
                 // 解決が大域変数を返したので、名前は最上位で変数であり、対象のセルがある。
-                // 別名も、構文環境に束縛が無ければ、最上位の束縛を元のシンボルの名前で引く
-                // (`syntax_env.resolve`)ので、同じセルになる。
+                // 別名は、構文環境にも、マクロが最上位の定義で束縛した別名にも無ければ、最上位の
+                // 束縛を元のシンボルの名前で引く(`syntax_env.resolve`)ので、同じセルになる。
                 const table = resolution.table.?;
-                const cell = if (self.mode == .repl and table == self.top)
+                const cell = if (resolution.introduced)
+                    // マクロが最上位の定義で束縛した別名は、その最上位自身のセルで、インポートした
+                    // ものではない。遮蔽せずに、そのセルに代入する(ADR-0065)。
+                    resolved
+                else if (self.mode == .repl and table == self.top)
                     // REPL 自身の変数ならそのセルに、インポートした変数なら遮蔽した新しいセルに代入する。
                     (table.assignTarget(self.ctx.resident(), &self.ctx.heap, resolution.symbol) catch |e|
                         return self.ctx.heapFailure(e)).?
@@ -707,7 +730,7 @@ const Expander = struct {
                     break :blk resolved;
                 };
                 const value = try self.child(items[2], task.env, .expression);
-                task.dest.* = .{ .global_set = .{ .cell = cell, .value = value } };
+                task.dest.* = .{ .global_set = .{ .cell = cell, .value = value, .at = try self.spotAt(task.site) } };
             },
         }
     }
@@ -741,13 +764,18 @@ const Expander = struct {
                 // R7RS 5.4 は `(define define 3)` を誤りとするが、最上位の形式は前から順に
                 // 展開し、後ろの形式は前の定義の後の束縛で読むので、すでに判定した形式の意味が
                 // 後から変わることは無い。本体の定義(`scanBody`)と違って、受け付ける。
-                // 名前が別名(マクロのテンプレートが導入したもの)なら、元のシンボルの名前を
-                // 束縛する。最上位の束縛の表は名前で引くので、同じ展開の中の同じ別名の参照
-                // も、このセルに解決される。
+                // 名前が別名(マクロのテンプレートが導入したもの)なら、元の綴りの名前は束縛
+                // せず、別名そのものを束縛する(ADR-0065)。同じ別名の参照だけがこのセルに
+                // 解決され、利用側の同じ綴りの名前は当たらない。新しい束縛なので、インポート
+                // した束縛の再定義にもならない。
                 if (self.top.frozen) return self.immutable(id, "define");
-                if (self.mode == .library) try self.checkNotImported(id, "define");
-                const cell = self.top.defineTarget(self.ctx.resident(), &self.ctx.heap, id) catch |e|
-                    return self.ctx.heapFailure(e);
+                const cell = if (target.kind() == .alias)
+                    try self.introducedCell(target)
+                else blk: {
+                    if (self.mode == .library) try self.checkNotImported(id, "define");
+                    break :blk self.top.defineTarget(self.ctx.resident(), &self.ctx.heap, id) catch |e|
+                        return self.ctx.heapFailure(e);
+                };
                 const value = try self.definedValue(task, items, shorthand);
                 task.dest.* = .{ .global_define = .{ .cell = cell, .value = value } };
             },
@@ -764,6 +792,98 @@ const Expander = struct {
             },
             .expression => unreachable,
         }
+    }
+
+    /// The cell that a `define` of the alias `id` at the top level gives its value
+    /// to: the one the same identifier is bound to there, or a new one.
+    /// 同じ別名が変数に束縛されていれば、そのセルである(R7RS 5.3.1 の、束縛済みの変数への
+    /// 定義は代入と同じ、に当たる)。マクロに束縛されていれば、新しいセルで隠す(同節の、
+    /// 構文キーワードへの定義)。
+    fn introducedCell(self: *Expander, id: Value) Error!*value_mod.Cell {
+        if (syntax_env.lookupIntroduced(self.top, id)) |d| switch (d) {
+            .global => |cell| return cell,
+            .macro => {},
+            .special, .auxiliary, .local => unreachable,
+        };
+        return self.top.introduceCell(self.ctx.resident(), &self.ctx.heap, id, syntax_env.baseSymbol(id)) catch |e|
+            return self.ctx.heapFailure(e);
+    }
+
+    /// Binds, before any of `forms` is expanded, the aliases that the `define`s
+    /// among them name, which are at the top level in `env`.
+    /// Why: 最上位の形式は前から順に展開し、手続きの本体はその場で展開するので、後ろの定義への
+    /// 参照は、その定義より先に解決される。名前がシンボルなら、参照が作った未束縛のセルを、
+    /// 後の定義が名前で引いて使う。別名は名前で引かないので、先に束縛しておかないと、参照は
+    /// 別名を剥がして元の綴りの名前に解決される。マクロが作る相互再帰の手続きの対が、利用側の
+    /// 同じ綴りの名前を指すことになる。
+    /// 調べるのは、`forms` の要素と、その中の `begin` の要素と、`cond-expand` の選ばれる節の
+    /// 要素の、`define` だけである。マクロの使用は展開しない(展開すると、前の形式の
+    /// `define-syntax` より先に、後ろの形式を展開することになる)。そのため、マクロの使用が作る
+    /// 定義は、ここでは束縛しない(ADR-0065 の制約)。
+    /// 別名を剥がしたときの意味が、その最上位の変数でない名前(特殊形式、マクロ、補助構文、
+    /// インポートした束縛)も、ここでは束縛しない。先に束縛すると、定義より前の形式の、同じ
+    /// 別名の参照が、元の意味でなく未束縛のセルを指す(`(begin (define r (if ...)) (define if 3))`
+    /// の `if`)。それらの名前への前方参照は、元の意味を見る(ADR-0065 の制約)。
+    /// 中の `begin` と `cond-expand` は、ここで1回だけ調べ、印を付ける(`declared`)。展開が
+    /// それらに着いたときは、もう調べない。調べ直すと、入れ子の深さの2乗の時間がかかる。
+    /// ここで束縛した定義は、そのあとの展開で、同じ `begin` の前の形式が `define` の意味を
+    /// 変えない限り、展開されて値を与えられる。
+    fn declareIntroduced(self: *Expander, forms: []const Value, env: ?*SyntacticEnv) Error!void {
+        if (self.top.frozen) return;
+        var pending: std.ArrayList(Value) = .empty;
+        // 束縛の順は結果に効かないので、積む順は問わない。
+        try pending.appendSlice(self.scratch, forms);
+        var visited: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        while (pending.pop()) |form| {
+            const p = form.asPair() orelse continue;
+            if (!syntax_env.isIdentifier(p.car)) continue;
+            const special = switch (try syntax_env.resolve(self.ctx, env, p.car)) {
+                .special => |s| s,
+                else => continue,
+            };
+            switch (special) {
+                .begin, .@"cond-expand" => {
+                    if ((try self.declared.getOrPut(self.scratch, @intFromPtr(p))).found_existing) continue;
+                    const body = if (special == .begin) p.cdr else blk: {
+                        // 節の選び方の誤りは、ここで報告する。同じ形式の展開でも、同じ誤りになる。
+                        const clauses = try self.itemsOf(form);
+                        break :blk try cond_expand.select(self.ctx, self.scratch, clauses[1..]) orelse continue;
+                    };
+                    // 形の誤りは、ここでは報告せず、その形式を展開するときに報告する。
+                    var rest = body;
+                    while (rest.asPair()) |q| : (rest = q.cdr) {
+                        if ((try visited.getOrPut(self.scratch, @intFromPtr(q))).found_existing) break;
+                        try pending.append(self.scratch, q.car);
+                    }
+                },
+                .define => {
+                    const rest = p.cdr.asPair() orelse continue;
+                    const target = if (rest.car.asPair()) |header| header.car else rest.car;
+                    if (target.kind() != .alias) continue;
+                    // 既に束縛のある別名は、ここでは変えない。マクロの束縛を先に隠すと、
+                    // 定義より前の形式の、そのマクロの使用の意味が変わる。
+                    if (syntax_env.lookupIntroduced(self.top, target) != null) continue;
+                    if (!try self.meansOwnVariable(env, target)) continue;
+                    _ = try self.introducedCell(target);
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Whether the identifier `id` means, in `env`, a variable of a top level's
+    /// own: not a special form, a macro, an auxiliary syntax or an imported binding.
+    /// 表に無い名前は、ここで未束縛の自分のセルになる(`resolveAt`)ので、真である。
+    fn meansOwnVariable(self: *Expander, env: ?*SyntacticEnv, id: Value) Error!bool {
+        const resolution = try syntax_env.resolveAt(self.ctx, env, id);
+        switch (resolution.denotation) {
+            .global => {},
+            .special, .macro, .auxiliary, .local => return false,
+        }
+        if (resolution.introduced) return true;
+        const table = resolution.table orelse return false;
+        const b = table.lookup(resolution.symbol) orelse return true;
+        return !b.imported;
     }
 
     /// The node of the value a `define` gives its name.
@@ -1284,8 +1404,9 @@ const Expander = struct {
 
     /// `(define-syntax keyword transformer)` at the top level (R7RS 5.4).
     /// REPL の最上位の束縛の表で、名前をマクロに束縛する。それより前に展開したコードの
-    /// 参照は変わらない(同節)。名前が別名なら、`define` と同じく元のシンボルの名前を
-    /// 束縛する。本体の先頭のものは `scanBody` が扱い、ここには来ない。
+    /// 参照は変わらない(同節)。名前が別名なら、`define` と同じく、元の綴りの名前でなく
+    /// 別名そのものを束縛する(ADR-0065)。本体の先頭のものは `scanBody` が扱い、ここには
+    /// 来ない。
     fn defineSyntax(self: *Expander, task: Task, items: []const Value) Error!void {
         switch (task.pos) {
             .expression => return self.ctx.raise("bad define-syntax: a definition is only allowed at the top level or at the start of a body", .{}),
@@ -1295,8 +1416,12 @@ const Expander = struct {
         const syntax = try self.syntaxDefinition(task.env, items, null);
         const name = syntax_env.baseSymbol(syntax.name);
         if (self.top.frozen) return self.immutable(name, "define-syntax");
-        if (self.mode == .library) try self.checkNotImported(name, "define-syntax");
-        try self.top.defineSyntax(self.ctx.resident(), name, syntax.macro);
+        if (syntax.name.kind() == .alias) {
+            try self.top.bindIntroduced(self.ctx.resident(), syntax.name, name, .{ .macro = syntax.macro });
+        } else {
+            if (self.mode == .library) try self.checkNotImported(name, "define-syntax");
+            try self.top.defineSyntax(self.ctx.resident(), name, syntax.macro);
+        }
         try self.constant(task, .unspecified_value);
     }
 
@@ -1785,24 +1910,24 @@ test "the cell a global names is chosen when the form is expanded" {
     const a = f.arena.allocator();
     // 先に参照された名前の定義と、REPL 自身の変数の再定義と `set!` は、同じセルを使う。
     const use = try expand(&f.ctx, a, try f.read("(lambda () (g))"));
-    const cell = use.lambda.body.call.operator.global_ref;
+    const cell = use.lambda.body.call.operator.global_ref.cell;
     try std.testing.expectEqual(cell, (try expand(&f.ctx, a, try f.read("(define g 1)"))).global_define.cell);
     try std.testing.expectEqual(cell, (try expand(&f.ctx, a, try f.read("(define (g) 2)"))).global_define.cell);
     try std.testing.expectEqual(cell, (try expand(&f.ctx, a, try f.read("(set! g 3)"))).global_set.cell);
     // インポートした変数への定義と `set!` は、新しいセルで遮蔽する。前に展開した
     // コードは元のセルを指したままである。
     const car_use = try expand(&f.ctx, a, try f.read("(lambda () car)"));
-    const imported = car_use.lambda.body.global_ref;
+    const imported = car_use.lambda.body.global_ref.cell;
     const shadow = (try expand(&f.ctx, a, try f.read("(define car 5)"))).global_define.cell;
     try std.testing.expect(shadow != imported);
-    try std.testing.expectEqual(shadow, (try expand(&f.ctx, a, try f.read("car"))).global_ref);
+    try std.testing.expectEqual(shadow, (try expand(&f.ctx, a, try f.read("car"))).global_ref.cell);
     const cdr_use = try expand(&f.ctx, a, try f.read("(lambda () cdr)"));
     const assigned = (try expand(&f.ctx, a, try f.read("(set! cdr 5)"))).global_set.cell;
-    try std.testing.expect(assigned != cdr_use.lambda.body.global_ref);
-    try std.testing.expectEqual(assigned, (try expand(&f.ctx, a, try f.read("cdr"))).global_ref);
+    try std.testing.expect(assigned != cdr_use.lambda.body.global_ref.cell);
+    try std.testing.expectEqual(assigned, (try expand(&f.ctx, a, try f.read("cdr"))).global_ref.cell);
     // 値の式の中の同じ名前は、定義される変数を指す。
     const recursive = try expand(&f.ctx, a, try f.read("(define (cons x) (cons x))"));
-    try std.testing.expectEqual(recursive.global_define.cell, recursive.global_define.value.lambda.body.call.operator.global_ref);
+    try std.testing.expectEqual(recursive.global_define.cell, recursive.global_define.value.lambda.body.call.operator.global_ref.cell);
 }
 
 test "a form that is not a proper list is refused" {
@@ -2036,17 +2161,21 @@ test "a define-syntax that a failed expansion made is undone" {
     try f.expectExpands("(m)", "(const 1)");
 }
 
-test "a name a macro defines at the top level is the name it was written as" {
+test "a name a macro defines at the top level is bound for each use of the macro, not under the name it was written as" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    try f.expectExpands("(define-syntax def-counter (syntax-rules () ((_) (begin (define counter 0) (set! counter 1)))))", "(const #<unspecified>)");
-    // テンプレートの counter は別名だが、最上位の定義は元の名前を束縛し、同じ展開の中の参照も
-    // 同じセルに解決される。
+    try f.expectExpands("(define-syntax def-counter (syntax-rules () ((_) (begin (set! counter 1) (define counter 0)))))", "(const #<unspecified>)");
+    // テンプレートの counter は別名で、最上位の定義は別名そのものを束縛する(ADR-0065)。同じ
+    // 展開の中の参照は、定義より前にあっても、同じセルに解決される。
     const node = try expand(&f.ctx, f.arena.allocator(), try f.read("(def-counter)"));
-    const defined = node.sequence[0].global_define.cell;
-    try std.testing.expectEqual(defined, node.sequence[1].global_set.cell);
-    try std.testing.expectEqual(defined, (try expand(&f.ctx, f.arena.allocator(), try f.read("counter"))).global_ref);
+    const defined = node.sequence[1].global_define.cell;
+    try std.testing.expectEqual(defined, node.sequence[0].global_set.cell);
+    // 利用者が書いた綴りの名前は、別のセルである。
+    try std.testing.expect(defined != (try expand(&f.ctx, f.arena.allocator(), try f.read("counter"))).global_ref.cell);
+    // 同じマクロの次の使用は、また別のセルを束縛する。
+    const again = try expand(&f.ctx, f.arena.allocator(), try f.read("(def-counter)"));
+    try std.testing.expect(defined != again.sequence[1].global_define.cell);
 }
 
 /// The alias of `name` that a macro defined at the top level would make.

@@ -131,6 +131,24 @@ pub const Global = struct {
     /// 特殊形式やマクロの名前への `define` と、`define-syntax` と `import` が記録する。
     /// 展開が失敗したら `undoShadows` が元に戻し、成功したら `commitShadows` が捨てる。
     replaced: std.ArrayList(Replaced) = .empty,
+    /// The bindings of identifiers that a macro introduced into a definition at
+    /// the top level, oldest first (ADR-0065).
+    /// 名前の索引(`bindings`)には入れない。鍵は別名そのもので、利用者は別名を綴りで書けない
+    /// ので、利用側の同じ綴りの名前はこの束縛に当たらない。名前の一覧(`boundNames`)にも
+    /// 出ない。照合は `bound-identifier=?` の意味で、展開器が行う(src/syntax/env.zig の
+    /// `lookupIntroduced`)。同じ別名を束縛し直すと、新しい項目が古い項目を隠す。
+    introduced: std.ArrayList(Introduced) = .empty,
+    /// The newest entry of `introduced` for each chain (`IntroducedChain`).
+    /// 項目は、同じ鎖の1つ前の項目を `previous` で指す。探索は、この鎖を新しい方から
+    /// たどる。
+    /// Why: 鎖を、最も内側のシンボルだけでなく、いちばん外側の別名の印と環境でも分ける。
+    /// シンボルだけで分けると、同じマクロを使うたびに同じ綴りの項目が1つの鎖に溜まり、
+    /// 探索が使った回数に比例して長くなる(敵対的レビューの計測で、使用の回数の2乗で遅く
+    /// なった)。印は展開ごとに違うので、鎖はほぼ1項目になる。
+    introduced_heads: std.AutoHashMapUnmanaged(IntroducedChain, u32) = .empty,
+    /// How many entries of `introduced` the expansions that succeeded have kept.
+    /// これより後ろの項目は、展開中の形式が足したもので、失敗したら `undoShadows` が外す。
+    introduced_kept: usize = 0,
     /// Whether the table holds its own unbound cells strongly.
     /// 既定では弱く持つ(ADR-0040 の決定6)。コードが指していない未束縛のセルは、GC の
     /// 掃除の前に表から外れ、名前を後で解決すると新しいセルになる。定義の途中のライブラリの
@@ -149,6 +167,32 @@ pub const Global = struct {
     /// table had none.
     const Replaced = struct { id: SymbolId, previous: ?Binding };
 
+    /// Which chain of `introduced` an alias is in: its innermost symbol, and its
+    /// own mark and environment.
+    /// `bound-identifier=?` の意味で一致する2つの別名は、同じ鎖に入る(いちばん外側の印と
+    /// 環境が一致し、内側が一致すれば最も内側のシンボルも一致する)。同じ鎖でも、識別子が
+    /// 一致するとは限らないので、探索は鎖の項目を照合する。
+    pub const IntroducedChain = struct { symbol: SymbolId, mark: u64, env: usize };
+
+    /// The chain of the alias `id`, whose innermost symbol is `symbol`.
+    pub fn chainOf(id: Value, symbol: SymbolId) IntroducedChain {
+        const alias = id.asAlias().?;
+        return .{ .symbol = symbol, .mark = alias.mark, .env = @intFromPtr(alias.env) };
+    }
+
+    /// A binding of an identifier that a macro introduced (`introduced`).
+    pub const Introduced = struct {
+        /// The identifier: an alias.
+        id: Value,
+        /// The innermost symbol of `id`.
+        symbol: SymbolId,
+        /// A macro, or a cell of the top level's own.
+        /// インポートしたものになることは無い。
+        denotation: Denotation,
+        /// The entry before this one in the same chain.
+        previous: ?u32,
+    };
+
     /// Gives back what the table took from `alloc`, which must be the allocator
     /// every call that grew it was given.
     /// セルとマクロはヒープにあり、ここでは返さない。
@@ -156,7 +200,38 @@ pub const Global = struct {
         self.bindings.deinit(alloc);
         self.displaced_unbound.deinit(alloc);
         self.replaced.deinit(alloc);
+        self.introduced.deinit(alloc);
+        self.introduced_heads.deinit(alloc);
         self.* = .{ .base = self.base };
+    }
+
+    /// Binds the alias `id`, whose innermost symbol is `symbol`, to `denotation`,
+    /// hiding any binding the same identifier had.
+    /// 展開が失敗したら `undoShadows` が外す。失敗したときは、表は呼ぶ前のままである。
+    pub fn bindIntroduced(self: *Global, alloc: std.mem.Allocator, id: Value, symbol: SymbolId, denotation: Denotation) error{OutOfMemory}!void {
+        std.debug.assert(id.kind() == .alias);
+        if (self.introduced.items.len >= std.math.maxInt(u32)) return error.OutOfMemory;
+        try self.introduced.ensureUnusedCapacity(alloc, 1);
+        const head = try self.introduced_heads.getOrPut(alloc, chainOf(id, symbol));
+        const previous: ?u32 = if (head.found_existing) head.value_ptr.* else null;
+        head.value_ptr.* = @intCast(self.introduced.items.len);
+        self.introduced.appendAssumeCapacity(.{ .id = id, .symbol = symbol, .denotation = denotation, .previous = previous });
+    }
+
+    /// Binds the alias `id`, whose innermost symbol is `symbol`, to a new unbound
+    /// cell of the top level's own, and returns the cell.
+    /// セルの名前は元のシンボルで、未束縛の誤りや手続きの名前は、利用者が書いた綴りで出る。
+    pub fn introduceCell(self: *Global, alloc: std.mem.Allocator, heap: *Heap, id: Value, symbol: SymbolId) Error!*Cell {
+        const cell = try heap.create(Cell, .{ .name = symbol, .value = .uninitialized_value });
+        try self.bindIntroduced(alloc, id, symbol, .{ .global = cell });
+        return cell;
+    }
+
+    /// The index of the newest binding in the chain of the alias `id`, whose
+    /// innermost symbol is `symbol`, or null when the chain is empty.
+    /// 古い項目は、項目の `previous` でたどる。
+    pub fn introducedHead(self: *const Global, id: Value, symbol: SymbolId) ?u32 {
+        return self.introduced_heads.get(chainOf(id, symbol));
     }
 
     /// Gives back the bindings that the expansion that failed replaced.
@@ -175,11 +250,22 @@ pub const Global = struct {
                 _ = self.bindings.remove(r.id);
             }
         }
+        // マクロが導入した識別子の束縛も、展開中の形式が足した分を、新しい順に外す。
+        while (self.introduced.items.len > self.introduced_kept) {
+            const entry = self.introduced.pop().?;
+            const chain = chainOf(entry.id, entry.symbol);
+            if (entry.previous) |p| {
+                self.introduced_heads.getPtr(chain).?.* = p;
+            } else {
+                _ = self.introduced_heads.remove(chain);
+            }
+        }
     }
 
     /// Keeps what the expansion that succeeded replaced.
     pub fn commitShadows(self: *Global) void {
         self.replaced.clearRetainingCapacity();
+        self.introduced_kept = self.introduced.items.len;
     }
 
     /// Binds `id` to the macro `m` (R7RS 5.4), in place of whatever `id` was
@@ -333,6 +419,15 @@ pub const Global = struct {
         for (self.replaced.items) |r| {
             marker.symbol(r.id);
             if (r.previous) |b| markDenotation(marker, b.denotation);
+        }
+        // Why: マクロが導入した識別子の束縛は、名前の索引に無いので、未束縛でも弱く持たない。
+        // 別名を後の行のマクロのテンプレートが持ち続けうる(マクロを定義するマクロ)ので、
+        // 項目を外すと、その参照が別のセルに解決される。最も内側のシンボルは別名がたどれるが、
+        // 鎖を分けるのに項目が持つので、ここでも挙げる。
+        for (self.introduced.items) |entry| {
+            marker.value(entry.id);
+            marker.symbol(entry.symbol);
+            markDenotation(marker, entry.denotation);
         }
     }
 
@@ -684,6 +779,38 @@ test "a define-syntax that a failed expansion made is undone, and one that succe
     try std.testing.expectEqual(first, (try f.resolve(x)).macro);
     try std.testing.expectEqual(&probe, (try f.resolve(y)).global.value.asPrimitive().?);
     try std.testing.expectEqual(value_mod.Kind.uninitialized, (try f.resolve(z)).global.value.kind());
+}
+
+test "an introduced binding is kept out of the names, undone with a failed expansion, and kept through a collection" {
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    const kept: Value = .fromAlias(try f.heap.create(value_mod.Alias, .{ .inner = .fromSymbol(x), .env = null, .mark = 1 }));
+    const cell = try f.global.introduceCell(a, &f.heap, kept, x);
+    f.global.commitShadows();
+    // 名前の索引には入らない。同じ綴りの名前は、別の未束縛のセルになる。
+    cell.value = .fromFixnum(1);
+    try std.testing.expect(!f.global.isBound(x));
+    try std.testing.expect((try f.resolve(x)).global != cell);
+    // 失敗した展開が足した束縛は外れ、鎖の先頭は前の項目に戻る。
+    const later: Value = .fromAlias(try f.heap.create(value_mod.Alias, .{ .inner = .fromSymbol(x), .env = null, .mark = 2 }));
+    try f.global.bindIntroduced(a, later, x, .{ .macro = try testMacro(&f.heap) });
+    try f.global.bindIntroduced(a, kept, x, .{ .macro = try testMacro(&f.heap) });
+    const other: Value = .fromAlias(try f.heap.create(value_mod.Alias, .{ .inner = .fromSymbol(y), .env = null, .mark = 2 }));
+    _ = try f.global.introduceCell(a, &f.heap, other, y);
+    f.global.undoShadows();
+    try std.testing.expectEqual(1, f.global.introduced.items.len);
+    try std.testing.expectEqual(@as(?u32, 0), f.global.introducedHead(kept, x));
+    try std.testing.expectEqual(@as(?u32, null), f.global.introducedHead(later, x));
+    try std.testing.expectEqual(@as(?u32, null), f.global.introducedHead(other, y));
+    // 未束縛のセルも、名前の索引の外なので、弱く持たない。別名も残る。
+    cell.value = .uninitialized_value;
+    f.heap.collect(Roots{ .global = &f.global, .core = &f.core });
+    try std.testing.expectEqual(cell, f.global.introduced.items[0].denotation.global);
+    // 残るセルは、その1つだけである(名前の未束縛のセルと、外した束縛のセルは回収される)。
+    try std.testing.expectEqual(1, f.heap.countOf(Cell));
+    try std.testing.expectEqual(1, f.heap.countOf(value_mod.Alias));
 }
 
 test "the macros the table binds survive a collection, and those it no longer binds do not" {

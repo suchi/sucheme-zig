@@ -2736,9 +2736,12 @@ test "an error whose place is in the input shows the line of the input and a mar
     defer rig.deinit();
     try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 1 (car 5))"));
     try rig.expectLast("(+ 1 (car 5))\n", &.{.{ .err, "wrong type of argument to car 5\n  1 | (+ 1 (car 5))\n           ^\n" }});
-    // 位置の無い誤りは、説明だけである。
-    try testing.expectEqual(@as(?u8, null), try rig.eval("(foo)"));
-    try rig.expectLast("(foo)\n", &.{.{ .err, "unbound variable: foo\n" }});
+    // 位置の無い誤り(どのリストにも含まれない未束縛の変数)は、説明だけである。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("foo"));
+    try rig.expectLast("foo\n", &.{.{ .err, "unbound variable: foo\n" }});
+    // リストの中の未束縛の変数は、そのリストの始まりに印を付ける(ADR-0066)。
+    try testing.expectEqual(@as(?u8, null), try rig.eval("(+ 1 foo)"));
+    try rig.expectLast("(+ 1 foo)\n", &.{.{ .err, "unbound variable: foo\n  1 | (+ 1 foo)\n      ^\n" }});
     // 前の入力が展開した呼び出しの誤りは、今の入力に印を付けず、説明の前置きの位置を残す。
     try testing.expectEqual(@as(?u8, null), try rig.eval("(define (f x) (car x))"));
     try testing.expectEqual(@as(?u8, null), try rig.eval("(f 5)"));
@@ -3079,7 +3082,7 @@ test "Ctrl-X Ctrl-R makes the environment again and evaluates the whole file: ea
     try testing.expectEqual(@as(?u8, null), try rig.eval("old"));
     try rig.expectLast("old\n", &.{.{ .err, "unbound variable: old\n" }});
     try testing.expectEqual(@as(?u8, null), try rig.eval("(display 1)"));
-    try rig.expectLast("(display 1)\n", &.{.{ .err, "unbound variable: display\n" }});
+    try rig.expectLast("(display 1)\n", &.{.{ .err, "unbound variable: display\n  1 | (display 1)\n      ^\n" }});
     // 編集の欄のテキストは、そのままである。
     try testing.expectEqualStrings("(define x 1)\n(define y (+ x 1))\n", tf.pane.editor.text());
 }

@@ -39,7 +39,7 @@ REPL に相当する評価(次のブロックの評価)は、各式の値を出�
 ```
 
 ```output
-error: unbound variable: display
+error: 1:1: unbound variable: display
 ```
 
 ```scheme

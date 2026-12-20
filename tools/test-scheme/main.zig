@@ -781,7 +781,7 @@ test "runCase reports an error as a mismatch, and does not match its own text by
     const gpa = std.testing.allocator;
     const got = (try runCase(gpa, .{ .line = 1, .input = "(foo)", .expected = "3" })).?;
     defer gpa.free(got);
-    try std.testing.expectEqualStrings("error: unbound variable: foo", got);
+    try std.testing.expectEqualStrings("error: 1:1: unbound variable: foo", got);
 }
 
 test "runCase matches an error with the output that came before it" {
@@ -789,7 +789,7 @@ test "runCase matches an error with the output that came before it" {
     try std.testing.expect(try runCase(gpa, .{
         .line = 1,
         .input = "1 (foo)",
-        .expected = "1\nerror: unbound variable: foo",
+        .expected = "1\nerror: 1:3: unbound variable: foo",
     }) == null);
 }
 

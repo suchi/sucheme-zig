@@ -37,7 +37,7 @@ pub fn write(out: *std.Io.Writer, heap: *Heap, symbols: *const symbol.Table, nod
             try out.writeByte(')');
         },
         .local_ref => |r| try out.print("(local {s} {d} {d})", .{ symbols.nameOf(r.name), r.address.depth, r.address.index }),
-        .global_ref => |cell| try out.print("(global {s})", .{symbols.nameOf(cell.name)}),
+        .global_ref => |r| try out.print("(global {s})", .{symbols.nameOf(r.cell.name)}),
         .local_set => |a| {
             try out.print("(set-local {s} {d} {d} ", .{ symbols.nameOf(a.name), a.address.depth, a.address.index });
             try write(out, heap, symbols, a.value);
@@ -151,7 +151,7 @@ test "write names each kind of node and its parts" {
     const local = try make(a, .{ .local_ref = .{ .address = .{ .depth = 1, .index = 2 }, .name = x } });
     // 大域変数の節点はセルを指し、書き出すのはセルの名前である。
     var cell: value_mod.Cell = .{ .name = f, .value = .uninitialized_value };
-    const global = try make(a, .{ .global_ref = &cell });
+    const global = try make(a, .{ .global_ref = .{ .cell = &cell } });
     const set_local = try make(a, .{ .local_set = .{ .address = .{ .depth = 0, .index = 0 }, .name = x, .value = one } });
     const define_local = try make(a, .{ .local_define = .{ .address = .{ .depth = 0, .index = 1 }, .name = x, .value = one } });
     const set_global = try make(a, .{ .global_set = .{ .cell = &cell, .value = one } });
