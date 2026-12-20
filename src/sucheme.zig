@@ -2811,15 +2811,15 @@ test "an error a call raises says the place of the call, in a named file or in a
     }
 }
 
-test "an error that a guard re-raises keeps the place of the call that raised it, and one a library procedure raises has none" {
+test "an error that a guard re-raises keeps the place of the call that raised it, and one a library procedure raises has the place of the call to it" {
     var interp: Interpreter = undefined;
     try interp.init(std.testing.allocator);
     defer interp.deinit();
     interp.file_name = "prog.scm";
     // どの節にも合わない `guard` は、同じ値を、位置を持たない呼び出しで再送出する。元の位置が残る。
     try expectLineFails(&interp, "(guard (e (#f 1)) (car 5))", "prog.scm:1:19: wrong type of argument to car 5");
-    // 標準ライブラリの手続きの中の誤りは、位置を持たない(ADR-0054)。
-    try expectLineFailsUnplaced(&interp, "(list-ref '(a b) 5)", "argument out of range in list-ref (a b) 5");
+    // 標準ライブラリの手続きの中の誤りは、その手続きを呼んだ呼び出しの位置を持つ(ADR-0066)。
+    try expectLineFails(&interp, "(list 1 (list-ref '(a b) 5))", "prog.scm:1:9: argument out of range in list-ref (a b) 5");
 }
 
 test "an error a call in the body of a library raises says the place in the library file, not that of the import" {
