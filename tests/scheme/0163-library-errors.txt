@@ -129,4 +129,4 @@ error: 1:72: wrong type of argument to car 5
 error: 1:62: bad if: expected (if test consequent) or (if test consequent alternative)
 
 (define-library (t a) (export) (import (scheme base)) (begin (import (t a))))
-error: 1:1: unbound variable: import
+error: 1:62: unbound variable: import

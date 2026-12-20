@@ -89,10 +89,10 @@ error: 1:1: wrong number of arguments: expected 0, got 1
 error: 1:29: wrong number of arguments: expected 2, got 1
 
 ((lambda (x) x) (foo))
-error: unbound variable: foo
+error: 1:17: unbound variable: foo
 
 ((lambda (x) y) 1)
-error: unbound variable: y
+error: 1:2: unbound variable: y
 
 ((lambda (x) (+ x 'a)) 1)
 error: 1:14: wrong type of argument to + 1 a

@@ -19,10 +19,10 @@ fixed
 1
 
 (define (f) x) (f)
-error: unbound variable: x
+error: 1:1: unbound variable: x
 
 (define (f) (set! z 1)) (f)
-error: unbound variable: z
+error: 1:13: unbound variable: z
 
 (define (f) (set! z 1)) (define z 0) (f) z
 1
@@ -73,4 +73,4 @@ error: 1:15: not a procedure
 error: 1:1: bad set!: if is a syntactic keyword and cannot be assigned
 
 (set! nope 1)
-error: unbound variable: nope
+error: 1:1: unbound variable: nope

@@ -29,7 +29,7 @@
 ```
 
 ```output
-error: unbound variable: depth
+error: 1:1: unbound variable: depth
 ```
 
 `define` の第2引数は式です。式の値が名前に結びつきます。
@@ -75,7 +75,7 @@ Scheme の名前(識別子)には、英数字のほかに、`-`、`?`、`!`、`*
 ```
 
 ```output
-error: unbound variable: a
+error: 1:1: unbound variable: a
 ```
 
 `let` 全体も式で、最後の式の値を返します。そのため、`let` を式の一部として使えます。

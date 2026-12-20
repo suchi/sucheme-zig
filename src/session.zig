@@ -258,7 +258,7 @@ pub fn diagnostic(self: *const Session) []const u8 {
 }
 
 /// Where in the input of the last evaluation its error was raised, or null when that is not known (an unbound
-/// variable, a syntax error of the reader) or is in a file that has a name.
+/// variable outside any list, a syntax error of the reader) or is in a file that has a name.
 ///
 /// 行と桁は 1 から数え、桁は文字(コードポイント)で数える。入力は、`eval` に渡した文字列である(`evalPending`
 /// では `pendingText` だった文字列)。`diagnostic` の前置きと同じ位置を、文字列に頼らず値で返す。名前を空にした
@@ -268,7 +268,7 @@ pub fn diagnosticAt(self: *const Session) ?positions.Location {
 }
 
 /// Where the error the last evaluation ended with was raised, with the name of its file, or null when that is not
-/// known (an unbound variable) or is in an earlier input that has no name.
+/// known (an unbound variable outside any list, for one) or is in an earlier input that has no name.
 ///
 /// 名前のあるファイル(`evalFrom` の名前、ライブラリのファイル)の位置も返す。名前のない入力の位置は、
 /// `diagnosticAt` と同じものを、名前を空にして返す。名前の文字列は、次の評価まで有効である(ADR-0061)。
@@ -569,7 +569,7 @@ test "eval ends as finished, failed or exited, and a failure leaves the output b
     try std.testing.expectEqualStrings("40\n", out.written());
     // 次の評価の成功で、説明は残らない。
     try std.testing.expectEqual(.failed, try session.eval("(foo)", &out.writer));
-    try std.testing.expectEqualStrings("unbound variable: foo", session.diagnostic());
+    try std.testing.expectEqualStrings("1:1: unbound variable: foo", session.diagnostic());
     try std.testing.expectEqual(Outcome{ .exited = 300 }, try session.eval("(import (scheme process-context)) (exit 300)", &out.writer));
 }
 
@@ -586,8 +586,8 @@ test "an error in the input gives its place as a value, and the message without 
     try std.testing.expectEqualStrings("3:6: wrong type of argument to car 5", session.diagnostic());
     try std.testing.expectEqual(.failed, try session.eval("\"\u{3042}\u{3044}\" (car 7)", &out.writer));
     try std.testing.expectEqual(positions.Location{ .line = 1, .column = 6 }, session.diagnosticAt().?);
-    // 位置の無い誤り(未束縛の変数、リーダの誤り)は、位置を返さず、本文は説明の全体である。
-    try std.testing.expectEqual(.failed, try session.eval("(foo)", &out.writer));
+    // 位置の無い誤り(どのリストにも含まれない未束縛の変数、リーダの誤り)は、位置を返さず、本文は説明の全体である。
+    try std.testing.expectEqual(.failed, try session.eval("foo", &out.writer));
     try std.testing.expectEqual(@as(?positions.Location, null), session.diagnosticAt());
     try std.testing.expectEqualStrings("unbound variable: foo", session.diagnosticMessage());
     try std.testing.expectEqual(.failed, try session.eval(")", &out.writer));
@@ -709,9 +709,12 @@ test "diagnosticPlace gives the place in the input of this evaluation, none for 
     try std.testing.expectEqual(.finished, try session.eval("(define (f x) (car x))", &out.writer));
     try std.testing.expectEqual(.failed, try session.eval("(f 5)", &out.writer));
     try std.testing.expect(session.diagnosticPlace() == null);
-    // 位置の無い誤り(未束縛の変数)は、返さない。リーダの誤りの位置は返す(スライス 11g)。
-    try std.testing.expectEqual(.failed, try session.evalFrom("(foo)", .{ .name = "c.scm" }, &out.writer));
+    // 位置の無い誤り(どのリストにも含まれない未束縛の変数)は、返さない。リーダの誤りの位置は返す(スライス 11g)。
+    try std.testing.expectEqual(.failed, try session.evalFrom("foo", .{ .name = "c.scm" }, &out.writer));
     try std.testing.expect(session.diagnosticPlace() == null);
+    // リストの中の未束縛の変数は、そのリストの位置を返す(ADR-0066)。
+    try std.testing.expectEqual(.failed, try session.evalFrom("\n  (+ 1 foo)", .{ .name = "c.scm" }, &out.writer));
+    try expectPlace(&session, "c.scm", 2, 3);
     try std.testing.expectEqual(.failed, try session.evalFrom("\n)", .{ .name = "c.scm" }, &out.writer));
     try expectPlace(&session, "c.scm", 2, 1);
     // 成功した評価のあとには、残らない。
@@ -731,12 +734,11 @@ test "a fold-case directive in the text of evalFrom does not reach the inputs af
     try std.testing.expectEqual(.finished, try session.evalFrom("#!fold-case\n(DEFINE X 1) X", .{ .name = "t.scm" }, &out.writer));
     try std.testing.expectEqualStrings("1\n", out.written());
     try std.testing.expectEqual(.failed, try session.eval("(Car '(1))", &out.writer));
-    try std.testing.expectEqualStrings("unbound variable: Car", session.diagnostic());
+    try std.testing.expectEqualStrings("1:1: unbound variable: Car", session.diagnostic());
     // REPL の入力で立てた指令は、evalFrom の文字列には効かない(ファイルの評価は、畳まずに始まる)。
     try std.testing.expectEqual(.finished, try session.eval("#!fold-case", &out.writer));
     try std.testing.expectEqual(.failed, try session.evalFrom("(Car '(1))", .{ .name = "t.scm" }, &out.writer));
-    // 未束縛の変数の参照は位置を持たないので、名前のある評価でも前置きは付かない。
-    try std.testing.expectEqualStrings("unbound variable: Car", session.diagnostic());
+    try std.testing.expectEqualStrings("t.scm:1:1: unbound variable: Car", session.diagnostic());
     // REPL の入力の状態は、evalFrom のあとも残る。
     out.clearRetainingCapacity();
     try std.testing.expectEqual(.finished, try session.eval("(Car '(1))", &out.writer));
