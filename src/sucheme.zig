@@ -880,6 +880,43 @@ test "one budget is shared by the forms of a stepped evaluation, so a call gives
     try std.testing.expectEqual(200, w.buffered().len);
 }
 
+/// The deepest the continuation of the running form got after `first` steps, and
+/// after `second` more, of `source`, whose last form does not end.
+fn steppedDepths(source: []const u8, first: u64, second: u64) ![2]usize {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var interp: Interpreter = undefined;
+    try interp.init(std.testing.allocator);
+    defer interp.deinit();
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try interp.beginEval(arena.allocator(), source, &w);
+    defer interp.abortEval();
+    try std.testing.expectEqual(.more, try interp.stepEval(first));
+    const early = interp.eval.?.machine.peak_depth;
+    try std.testing.expectEqual(.more, try interp.stepEval(second));
+    return .{ early, interp.eval.?.machine.peak_depth };
+}
+
+test "a call with a place to a procedure without places, in tail position, keeps the continuation at the same depth" {
+    // 位置を持つ呼び出しが、位置を持たない手続き(機械の操作と、埋め込みの標準ライブラリ)を
+    // 呼ぶと、継続に印の枠を積む(ADR-0066)。末尾の位置で繰り返しても、印は置き換わり、
+    // 継続は深くならない。終わらないループを、歩数で区切って測る。
+    const loops = [_][]const u8{
+        "(define (spin n) (apply spin (list (+ n 1)))) (spin 0)",
+        "(define (spin n) (call-with-values (lambda () (+ n 1)) spin)) (spin 0)",
+        "(define (spin n) (apply apply spin (list (list (+ n 1))))) (spin 0)",
+    };
+    for (loops) |source| {
+        const depths = try steppedDepths(source, 2_000, 200_000);
+        try std.testing.expectEqual(depths[0], depths[1]);
+    }
+    // 対照: 末尾でない呼び出しのループは、歩数に比例して深くなる。上の比較が、深さを測れて
+    // いることを確かめる。
+    const growing = try steppedDepths("(define (grow n) (+ 1 (apply grow (list (+ n 1))))) (grow 0)", 2_000, 200_000);
+    try std.testing.expect(growing[1] > growing[0] + 1000);
+}
+
 test "an error in a stepped evaluation ends it, is described as evalPrint describes it, and the next one runs" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

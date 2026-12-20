@@ -3222,7 +3222,7 @@ test "every allocation to call a handler is made from the reserve" {
     try std.testing.expect(kont.?.step == .handler_return);
     try std.testing.expect(f.ctx.heap.held() > f.ctx.heap.options.limit);
     // ハンドラのフレームも予約から作る。
-    switch (try f.machine.apply(&kont, &dyn, call, 1, .raise_reserve)) {
+    switch (try f.machine.apply(&kont, &dyn, call, 1, .raise_reserve, .none)) {
         .body => |entry| try std.testing.expectEqual(5, entry.env.?.values[0].asFixnum().?),
         .value => return error.TestUnexpectedResult,
     }
@@ -3238,7 +3238,7 @@ test "a handler that takes its arguments as a list gets the list from the reserv
     var dyn: ?*const DynPoint = point;
     const call = (try f.machine.enterHandler(&kont, &dyn, .fromFixnum(5), false)).?;
     // 余りの引数のリストも、フレームと同じく予約から作る。
-    switch (try f.machine.apply(&kont, &dyn, call, 1, .raise_reserve)) {
+    switch (try f.machine.apply(&kont, &dyn, call, 1, .raise_reserve, .none)) {
         .body => |entry| {
             const rest = entry.env.?.values[0].asPair().?;
             try std.testing.expectEqual(5, rest.car.asFixnum().?);
@@ -3263,7 +3263,7 @@ test "raise-continuable calls the handler from the reserve, though it is applied
     var dyn: ?*const DynPoint = point;
     // ふつうの呼び出しと同じく上限の budget で適用し、ハンドラの呼び出しに切り替わったところで
     // 予約に移る。
-    switch (try f.machine.apply(&kont, &dyn, call, 1, .limit)) {
+    switch (try f.machine.apply(&kont, &dyn, call, 1, .limit, .none)) {
         .body => |entry| try std.testing.expectEqual(5, entry.env.?.values[0].asFixnum().?),
         .value => return error.TestUnexpectedResult,
     }
@@ -3493,7 +3493,7 @@ test "a raise at the limit, the call of its handler and an escape through a wind
     var dyn: ?*const DynPoint = h;
     try std.testing.expectEqual(error.Raised, f.ctx.raise("wrong type of argument to car", .{}));
     const call = (try f.machine.enterHandler(&kont, &dyn, f.ctx.raised.?, false)).?;
-    try std.testing.expect(try f.machine.apply(&kont, &dyn, call, 1, .raise_reserve) == .body);
+    try std.testing.expect(try f.machine.apply(&kont, &dyn, call, 1, .raise_reserve, .none) == .body);
     _ = try f.machine.invoke(&kont, &dyn, outside, call.value);
     const frame = kont.?;
     kont = frame.next;
@@ -3674,7 +3674,7 @@ test "a continuation invoked with no values from the reserve makes its multiple 
     var dyn: ?*const DynPoint = null;
     // 巻き戻しの途中で呼ばれる `after` が継続のときと同じく、予約の budget で適用する。上限の
     // budget なら、0個の値の複数値のオブジェクトが作れず、HeapLimit になる。
-    switch (try f.machine.apply(&kont, &dyn, call, 0, .raise_reserve)) {
+    switch (try f.machine.apply(&kont, &dyn, call, 0, .raise_reserve, .none)) {
         .value => |v| try std.testing.expect(v.kind() == .multiple_values),
         .body => return error.TestUnexpectedResult,
     }
