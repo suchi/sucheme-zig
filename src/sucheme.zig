@@ -900,7 +900,7 @@ fn steppedDepths(source: []const u8, first: u64, second: u64) ![2]usize {
 
 test "a call with a place to a procedure without places, in tail position, keeps the continuation at the same depth" {
     // 位置を持つ呼び出しが、位置を持たない手続き(機械の操作と、埋め込みの標準ライブラリ)を
-    // 呼ぶと、継続に印の枠を積む(ADR-0066)。末尾の位置で繰り返しても、印は置き換わり、
+    // 呼ぶと、継続に印の枠を積む(ADR-0067)。末尾の位置で繰り返しても、印は置き換わり、
     // 継続は深くならない。終わらないループを、歩数で区切って測る。
     const loops = [_][]const u8{
         "(define (spin n) (apply spin (list (+ n 1)))) (spin 0)",
@@ -2818,7 +2818,7 @@ test "an error that a guard re-raises keeps the place of the call that raised it
     interp.file_name = "prog.scm";
     // どの節にも合わない `guard` は、同じ値を、位置を持たない呼び出しで再送出する。元の位置が残る。
     try expectLineFails(&interp, "(guard (e (#f 1)) (car 5))", "prog.scm:1:19: wrong type of argument to car 5");
-    // 標準ライブラリの手続きの中の誤りは、その手続きを呼んだ呼び出しの位置を持つ(ADR-0066)。
+    // 標準ライブラリの手続きの中の誤りは、その手続きを呼んだ呼び出しの位置を持つ(ADR-0067)。
     try expectLineFails(&interp, "(list 1 (list-ref '(a b) 5))", "prog.scm:1:9: argument out of range in list-ref (a b) 5");
 }
 

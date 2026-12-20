@@ -265,7 +265,7 @@ const Expander = struct {
     /// Whether the forms being expanded were read from the standard library embedded
     /// in the executable.
     /// その中の節点は位置を持たず(`spotAt`)、その中の `lambda` は位置を持たない手続きになる
-    /// (`Lambda.spotless`、ADR-0066 の決定7)。
+    /// (`Lambda.spotless`、ADR-0067)。
     fn readingEmbedded(self: *const Expander) bool {
         const reading = self.ctx.sources.getLastOrNull() orelse return false;
         return resolve.isEmbeddedRoot(reading.root);

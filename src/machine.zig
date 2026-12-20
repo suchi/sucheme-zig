@@ -242,7 +242,7 @@ pub const Machine = struct {
             };
             if (handled) return;
             // ハンドラが無いので、値は最外へ出る。呼び出しの位置が無ければ、送出した時点の継続の、
-            // 最も内側の印の位置を残す(ADR-0066 の決定7)。脱出の前にたどる。脱出は継続を外す。
+            // 最も内側の印の位置を残す(ADR-0067)。脱出の前にたどる。脱出は継続を外す。
             // たどるのは最外へ出る誤りごとに1回で、ハンドラに捕まる誤りでは、たどらない。
             ctx.noteRaisedMark(raised, innermostMark(regs.kont));
             regs.control = null;
@@ -460,7 +460,7 @@ pub const Machine = struct {
                             // 手続きの本体の誤りは、本体の中の呼び出しが、後のステップで残す。
                             const call_at = call.at;
                             // 位置を持たない手続きに入るなら、`apply` が継続にこの呼び出しの位置の印を
-                            // 積む(ADR-0066 の決定7)。
+                            // 積む(ADR-0067)。
                             const applied = self.apply(&kont, &dyn, args, received - 1, .limit, call_at) catch |e| {
                                 if (e == error.Raised) ctx.noteRaisedCall(call_at);
                                 return e;
@@ -470,7 +470,7 @@ pub const Machine = struct {
                     },
                     // 値は、そのまま次のフレームに渡る。
                     .dynamic_exit => |saved| dyn = saved,
-                    // 呼び出しの位置の印は、値をそのまま通す(ADR-0066 の決定7)。
+                    // 呼び出しの位置の印は、値をそのまま通す(ADR-0067)。
                     .spot_mark => {},
                     .handler_return => |h| {
                         if (!h.continuable) return self.handlerReturned(h.raised);
@@ -960,7 +960,7 @@ pub const Machine = struct {
     }
 
     /// Puts on `kont` the mark of the call at `at`, which enters a procedure without
-    /// places of its own, in place of a mark at the top of `kont` (ADR-0066 の決定7)。
+    /// places of its own, in place of a mark at the top of `kont` (ADR-0067)。
     /// Why: 先頭がすでに印なら、その印の呼び出しは、もう継続に戻る先を持たない(末尾呼び出しで
     /// 置き換わった)。重ねずに置き換えるので、標準ライブラリの手続きを末尾で呼び続ける
     /// ループでも、継続は伸びない。
@@ -1643,7 +1643,7 @@ fn innermostMark(kont: ?*const Kont) value_mod.Spot {
 }
 
 /// Whether `v` is a procedure without places of its own, which a call with a place
-/// leaves its mark for (ADR-0066 の決定7): one expanded from the embedded standard
+/// leaves its mark for (ADR-0067): one expanded from the embedded standard
 /// library, or a machine operation that calls a procedure.
 /// Why: 手続きを呼ばない機械操作(送出、`values`、`exit` など)は、自分の誤りを呼び出しの位置で
 /// 出すので、印は要らない。印を積むと、それらの呼び出しのたびに継続のフレームが1つ増える。

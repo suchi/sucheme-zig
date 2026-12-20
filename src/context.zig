@@ -352,7 +352,7 @@ pub const Context = struct {
 
     /// Keeps `spot`, the place of the innermost mark on the continuation, as the place of
     /// `v`, which leaves the run without a handler, when no call has kept a place for `v`
-    /// (ADR-0066 の決定7)。
+    /// (ADR-0067)。
     /// 呼び出しの位置が先にあれば、そちらを残す(誤りを起こした最も内側の呼び出しのほうが近い)。
     pub fn noteRaisedMark(self: *Context, v: Value, spot: value_mod.Spot) void {
         if (spot.isNone()) return;

@@ -1119,7 +1119,7 @@ pub const Lambda = struct {
     /// Whether the procedure was expanded from the standard library embedded in the
     /// executable, whose calls have no places (ADR-0054 の決定3)。
     /// 位置を持つ呼び出しがこの手続きに入るとき、機械が継続に呼び出しの位置の印を積む
-    /// (`Kont.Step.spot_mark`、ADR-0066 の決定7)。
+    /// (`Kont.Step.spot_mark`、ADR-0067)。
     spotless: bool = false,
 
     /// Whether a call with `count` arguments matches the parameters.
@@ -1211,7 +1211,7 @@ pub const Kont = struct {
         /// (docs/design/runtime.md の動的範囲の通常終了)。
         dynamic_exit: ?*const DynPoint,
         /// The value passes on as it is: the frame only keeps the place of a call that
-        /// entered a procedure without places of its own (ADR-0066 の決定7)。
+        /// entered a procedure without places of its own (ADR-0067)。
         /// 埋め込みの標準ライブラリの手続きと、手続きを呼ぶ機械操作のプリミティブに、位置を持つ
         /// 呼び出しが入るときに積む。位置の無い誤りが最外へ出るとき、継続の最も内側のこの印の
         /// 位置を出す。継続の先頭がすでに印なら、積まずに置き換えるので、末尾呼び出しの空間は
