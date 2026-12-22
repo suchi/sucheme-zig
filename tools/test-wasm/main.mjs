@@ -215,7 +215,7 @@ test("a raised value that is not a condition is reported as write shows it, and 
   assert.deepEqual(h.run("(with-exception-handler (lambda (c) 42) (lambda () (raise-continuable 'oops)))"), [OK, "42\n"]);
   assert.deepEqual(
     h.run("(define got #f) (with-exception-handler (lambda (c) (set! got c) 0) (lambda () (car 5)))"),
-    [SCHEME_ERROR, 'error: handler returned from non-continuable raise #<condition "wrong type of argument to car" 5>\n'],
+    [SCHEME_ERROR, 'error: 1:17: handler returned from non-continuable raise #<condition "wrong type of argument to car" 5>\n'],
   );
   assert.deepEqual(h.run("(error-object-message got)"), [OK, '"wrong type of argument to car"\n']);
   assert.deepEqual(h.run("(+ 1 2)"), [OK, "3\n"]);

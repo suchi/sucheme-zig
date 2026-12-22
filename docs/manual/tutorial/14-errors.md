@@ -261,7 +261,7 @@ in out caught recovered
 ```
 
 ```output
-error: handler returned from non-continuable raise oops
+error: 1:1: handler returned from non-continuable raise oops
 ```
 
 `raise` に対してハンドラを使うときは、返らずに、継続で抜けます。

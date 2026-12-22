@@ -171,7 +171,7 @@ error: wrong number of values: expected 1, got 2
 error: wrong number of values: expected 1, got 2
 
 (with-exception-handler (lambda (c) 42) (lambda () (+ 1 (values 1 2))))
-error: handler returned from non-continuable raise #<condition "wrong number of values: expected 1, got 2">
+error: 1:1: handler returned from non-continuable raise #<condition "wrong number of values: expected 1, got 2">
 
 # 型と個数の誤り。
 (call-with-values 5 list)

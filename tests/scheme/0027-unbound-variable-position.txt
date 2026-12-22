@@ -55,9 +55,10 @@ error: 1:1: unbound variable: nope
 (import (scheme eval)) (eval '(+ 1 nope) (environment '(scheme base)))
 error: 1:31: unbound variable: nope
 
-# 実行時に組み立てたデータは、リーダが読んでいないので、位置を持たない。
+# 実行時に組み立てたデータは、リーダが読んでいないので、参照は位置を持たない。誤りは、`eval` を
+# 呼んだ呼び出しの位置になる(ADR-0067)。
 (import (scheme eval)) (eval (list '+ 1 'nope) (environment '(scheme base)))
-error: unbound variable: nope
+error: 1:24: unbound variable: nope
 
 # どのリストにも含まれない参照は、位置を持たない。
 nope
