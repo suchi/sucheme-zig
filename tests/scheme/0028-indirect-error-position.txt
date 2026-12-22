@@ -43,6 +43,18 @@ error: 1:1: wrong type of argument to car 5
 (dynamic-wind (lambda () 1) car (lambda () 2))
 error: 1:1: wrong number of arguments to car
 
+# `call/cc` に渡した手続きの中の、位置を持たない誤りは、`call/cc` の呼び出しの位置。
+(define-syntax bad (syntax-rules () ((_ x) (car x)))) (call/cc (lambda (k) (list (bad 1))))
+error: 1:55: wrong type of argument to car 1
+
+# 末尾の位置の呼び出しは、継続の先頭の印を、自身の位置で置き換える。`apply` が呼んだ `g` の
+# 末尾の `list-ref` の誤りは、`apply` でなく、`list-ref` の呼び出しの位置。
+(define (g) (list-ref '(a) 5)) (apply g '())
+error: 1:13: argument out of range in list-ref (a) 5
+
+(define (loop n) (if (= n 0) (list-ref '() 1) (apply loop (list (- n 1))))) (list (loop 3))
+error: 1:30: argument out of range in list-ref () 1
+
 # 呼び出しが終わったあとの、位置を持たない誤りに、終わった呼び出しの印は残らない。
 (define-syntax bad (syntax-rules () ((_ x) (car x)))) (define (h) (map (lambda (x) x) '(1)) (list (bad 1))) (h)
 error: wrong type of argument to car 1
