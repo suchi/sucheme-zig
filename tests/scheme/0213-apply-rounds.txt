@@ -25,13 +25,13 @@
 
 # 並べた呼び出しの失敗は、並べる前と同じ形で報告される。
 (apply car '(1 2))
-error: wrong number of arguments to car 1 2
+error: 1:1: wrong number of arguments to car 1 2
 
 (apply (lambda (a) a) '(1 2))
-error: wrong number of arguments: expected 1, got 2
+error: 1:1: wrong number of arguments: expected 1, got 2
 
 (apply 1 '(2))
-error: not a procedure
+error: 1:1: not a procedure
 
 # 捕捉した継続は、`apply` を通った呼び出しの中でも、再び入れる。
 ((lambda (k n) ((lambda (v) (set! n (+ n 1)) (if (< n 3) (k (+ v 10)) (list v n))) (apply (lambda (x) (call/cc (lambda (c) (set! k c) x))) '(1)))) #f 0)

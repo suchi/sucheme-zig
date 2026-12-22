@@ -28,10 +28,10 @@ error: 1:24: bad define: cannot define x in an immutable environment
 
 # 版は 5 だけを受け付ける。
 (import (scheme r5rs)) (scheme-report-environment 7)
-error: unsupported version in scheme-report-environment 7
+error: 1:24: unsupported version in scheme-report-environment 7
 
 (import (scheme r5rs)) (null-environment 'five)
-error: unsupported version in null-environment five
+error: 1:24: unsupported version in null-environment five
 
 # R5RS の名前の、正確と不正確の変換。
 (import (scheme r5rs)) (list (exact->inexact 1/4) (inexact->exact 0.25) (exact? (inexact->exact 2.0)))
@@ -67,4 +67,4 @@ yes
 
 # 手続きの束縛は持たない(漏れの側)。
 (import (scheme r5rs)) (eval '+ (null-environment 5))
-error: unbound variable: +
+error: 1:24: unbound variable: +

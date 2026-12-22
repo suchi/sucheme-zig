@@ -251,9 +251,7 @@ const Expander = struct {
         const at = site orelse return .none;
         // 実行ファイルに埋め込んだ標準ライブラリの中の呼び出しは、位置を持たない。標準ライブラリの
         // 手続きの中で起きた誤りに、利用者が書いていない `<embedded>/...` の位置を出さない。
-        if (self.ctx.sources.getLastOrNull()) |reading| {
-            if (resolve.isEmbeddedRoot(reading.root)) return .none;
-        }
+        if (self.readingEmbedded()) return .none;
         // 表のファイル番号は、入力ごとの表に対するものである。節点には、コンテキストの
         // 名前の表の番号を持たせる。同じファイルが続くので、直前の対応を覚える。
         if (self.last_file == null or self.last_file.?.table != at.file) {
@@ -262,6 +260,15 @@ const Expander = struct {
         }
         const file = self.last_file.?.context orelse return .none;
         return .init(file, at.location.line, at.location.column);
+    }
+
+    /// Whether the forms being expanded were read from the standard library embedded
+    /// in the executable.
+    /// その中の節点は位置を持たず(`spotAt`)、その中の `lambda` は位置を持たない手続きになる
+    /// (`Lambda.spotless`、ADR-0067)。
+    fn readingEmbedded(self: *const Expander) bool {
+        const reading = self.ctx.sources.getLastOrNull() orelse return false;
+        return resolve.isEmbeddedRoot(reading.root);
     }
 
     /// Keeps that `output`, the output of a macro, stands at `site`, when it is a
@@ -937,7 +944,7 @@ const Expander = struct {
         const scanned = try self.scanBody(body, inner, &slots, form_name);
         const body_node = try self.newNode();
         try self.bodySequence(body_node, scanned, inner);
-        const lambda = try self.ctx.create(value_mod.Lambda, .{ .arity = arity, .rest = has_rest, .frame_size = slots, .body = body_node });
+        const lambda = try self.ctx.create(value_mod.Lambda, .{ .arity = arity, .rest = has_rest, .frame_size = slots, .body = body_node, .spotless = self.readingEmbedded() });
         dest.* = .{ .lambda = lambda };
     }
 

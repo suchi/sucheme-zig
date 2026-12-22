@@ -18,7 +18,7 @@
 
 # 受け手の個数が合わなければ、ふつうの手続き呼び出しと同じ誤りになる。
 (define (build n acc) (if (= n 0) acc (build (- n 1) (cons n acc)))) (call-with-values (lambda () (apply values (build 100 '()))) (lambda (a b) a))
-error: wrong number of arguments: expected 2, got 100
+error: 1:70: wrong number of arguments: expected 2, got 100
 
 # 受け手は末尾呼び出しで、受け手の戻りが call-with-values の値になる。
 (define (build n acc) (if (= n 0) acc (build (- n 1) (cons n acc)))) (+ 1 (call-with-values (lambda () (apply values (build 100 '()))) +))

@@ -26,7 +26,7 @@
 (#t #f #f #t)
 
 (import (sucheme derived)) (define-record-type point (make-a x) a? (x a-x)) (define-record-type point (make-b x) b? (x b-x)) (a-x (make-b 1))
-error: wrong type of argument to a record accessor a-x #<record point>
+error: 1:126: wrong type of argument to a record accessor a-x #<record point>
 
 # コンストラクタは、毎回新しいレコードを返す。
 (import (sucheme derived)) (define-record-type box (make-box v) box? (v unbox set-box!)) (let ((a (make-box 1)) (b (make-box 1))) (list (eqv? a a) (eqv? a b) (equal? a b)))
@@ -78,32 +78,32 @@ error: wrong type of argument to a record accessor a-x #<record point>
 
 # 誤り: アクセサとモディファイアに、別の型のレコードや、レコードでないものを渡す。
 (import (sucheme derived)) (define-record-type pare (kons x y) pare? (x kar set-kar!) (y kdr)) (kar 5)
-error: wrong type of argument to a record accessor kar 5
+error: 1:96: wrong type of argument to a record accessor kar 5
 
 (import (sucheme derived)) (define-record-type pare (kons x y) pare? (x kar set-kar!) (y kdr)) (kar (cons 1 2))
-error: wrong type of argument to a record accessor kar (1 . 2)
+error: 1:96: wrong type of argument to a record accessor kar (1 . 2)
 
 (import (sucheme derived)) (define-record-type pare (kons x y) pare? (x kar set-kar!) (y kdr)) (set-kar! 5 1)
-error: wrong type of argument to a record modifier set-kar! 5
+error: 1:96: wrong type of argument to a record modifier set-kar! 5
 
 (import (sucheme derived)) (define-record-type pare (kons x y) pare? (x kar set-kar!) (y kdr)) (define-record-type other (make-other x) other? (x other-x)) (kar (make-other 1))
-error: wrong type of argument to a record accessor kar #<record other>
+error: 1:157: wrong type of argument to a record accessor kar #<record other>
 
 (import (sucheme derived)) (define-record-type pare (kons x y) pare? (x kar set-kar!) (y kdr)) (define-record-type other (make-other x) other? (x other-x set-other-x!)) (set-kar! (make-other 1) 1)
-error: wrong type of argument to a record modifier set-kar! #<record other>
+error: 1:170: wrong type of argument to a record modifier set-kar! #<record other>
 
 # 誤り: コンストラクタの引数の個数。
 (import (sucheme derived)) (define-record-type pare (kons x y) pare? (x kar) (y kdr)) (kons 1)
-error: wrong number of arguments to a record constructor 1
+error: 1:87: wrong number of arguments to a record constructor 1
 
 (import (sucheme derived)) (define-record-type pare (kons x y) pare? (x kar) (y kdr)) (kons 1 2 3)
-error: wrong number of arguments to a record constructor 3
+error: 1:87: wrong number of arguments to a record constructor 3
 
 (import (sucheme derived)) (define-record-type pare (kons y) pare? (x kar) (y kdr)) (kons)
-error: wrong number of arguments to a record constructor 0
+error: 1:85: wrong number of arguments to a record constructor 0
 
 (import (sucheme derived)) (define-record-type pare (kons y) pare? (x kar) (y kdr)) (kons 1 2)
-error: wrong number of arguments to a record constructor 2
+error: 1:85: wrong number of arguments to a record constructor 2
 
 # 誤り: コンストラクタの引数に、フィールドに無い名前がある。
 (import (sucheme derived)) (define-record-type pare (kons x z) pare? (x kar) (y kdr))

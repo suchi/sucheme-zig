@@ -121,7 +121,7 @@ error: 1:1: wrong type of argument to bytevector 1 "2"
 #u8(1 2 3)
 
 (apply bytevector (list 1 2 300))
-error: wrong type of argument to bytevector 1 2 300
+error: 1:1: wrong type of argument to bytevector 1 2 300
 
 # 手続きが作るバイトベクタは `equal?` でリテラルと等しい。
 (equal? (bytevector 1 2 3) #u8(1 2 3))

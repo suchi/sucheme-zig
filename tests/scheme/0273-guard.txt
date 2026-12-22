@@ -164,7 +164,7 @@ inner
 
 # 非継続の `raise` を再送出して、外側のハンドラが戻ると、`raise` の誤りになる。
 (import (sucheme derived)) (with-exception-handler (lambda (c) 42) (lambda () (guard (e (#f 'no)) (raise 'oops))))
-error: handler returned from non-continuable raise #<condition "handler returned from non-continuable raise" oops>
+error: 1:28: handler returned from non-continuable raise #<condition "handler returned from non-continuable raise" oops>
 
 # 再送出は、外側の `guard` が受ける。
 (import (sucheme derived)) (guard (o ((symbol? o) (list 'outer o))) (guard (i ((string? i) 'inner)) (raise 'sym)))

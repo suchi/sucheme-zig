@@ -51,7 +51,7 @@ error: 1:1: wrong type of argument to expt 2 a
 (99999999999999999999 199999999999999999998)
 
 (exact-integer-sqrt -1)
-error: wrong type of argument to %exact-integer-sqrt -1
+error: 1:1: wrong type of argument to %exact-integer-sqrt -1
 
 # rationalize は、与えた距離の中で最も単純な有理数を返す(R7RS 6.2.6 の例)。
 (list (rationalize (/ 3 10) (/ 1 10)) (rationalize (inexact (/ 3 10)) (/ 1 10)))

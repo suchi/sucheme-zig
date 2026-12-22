@@ -1116,6 +1116,11 @@ pub const Lambda = struct {
     /// parameter if there is one, then the names the body defines at its start.
     frame_size: u32,
     body: *const Node,
+    /// Whether the procedure was expanded from the standard library embedded in the
+    /// executable, whose calls have no places (ADR-0054 の決定3)。
+    /// 位置を持つ呼び出しがこの手続きに入るとき、機械が継続に呼び出しの位置の印を積む
+    /// (`Kont.Step.spot_mark`、ADR-0067)。
+    spotless: bool = false,
 
     /// Whether a call with `count` arguments matches the parameters.
     pub fn acceptsCount(self: *const Lambda, count: usize) bool {
@@ -1205,6 +1210,13 @@ pub const Kont = struct {
         /// `with-exception-handler` と `parameterize` が、点を積む前の点を持たせて置く
         /// (docs/design/runtime.md の動的範囲の通常終了)。
         dynamic_exit: ?*const DynPoint,
+        /// The value passes on as it is: the frame only keeps the place of a call that
+        /// entered a procedure without places of its own (ADR-0067)。
+        /// 埋め込みの標準ライブラリの手続きと、手続きを呼ぶ機械操作のプリミティブに、位置を持つ
+        /// 呼び出しが入るときに積む。位置の無い誤りが最外へ出るとき、継続の最も内側のこの印の
+        /// 位置を出す。継続の先頭がすでに印なら、積まずに置き換えるので、末尾呼び出しの空間は
+        /// 変わらない。
+        spot_mark: Spot,
         /// The value is what a handler called by `raise` or `raise-continuable`
         /// returned.
         handler_return: HandlerReturn,
@@ -1269,7 +1281,7 @@ pub const Kont = struct {
         /// Why: 網羅的な `switch` にしてあるのは、新しいフレームの種類を足す人が、複数値の
         /// 表の5群のどれに属するかを決めずにコンパイルを通せないようにするためである。
         /// 捨てる群(`sequence` `wind_before` `spread`)、そのまま渡す群(`dynamic_exit` `handler_return`
-        /// `wind_body`)、受け取る群(`values_receiver`)、無視する群(`wind_after` `rewind`)は
+        /// `wind_body` `spot_mark`)、受け取る群(`values_receiver`)、無視する群(`wind_after` `rewind`)は
         /// 個数を検査しない。それ以外は1個を要求する。`make-parameter` と `parameterize` の
         /// 4つのフレームは、パラメータ、初期値、新しい値、変換手続きの戻りという、1個の値を
         /// 受け取る位置なので、この群に入る。
@@ -1278,7 +1290,7 @@ pub const Kont = struct {
                 .branch, .local_set, .local_define, .global_set, .global_define, .call => true,
                 .make_parameter, .parameterize_param, .parameterize_value, .parameterize_convert => true,
                 .sequence, .wind_before, .spread, .load_next => false,
-                .dynamic_exit, .handler_return, .wind_body => false,
+                .dynamic_exit, .handler_return, .wind_body, .spot_mark => false,
                 .values_receiver => false,
                 .wind_after, .rewind => false,
                 .force_thunk => true,
@@ -2314,6 +2326,7 @@ test "only the frames that take one value ask for exactly one" {
     const takes_any = [_]Kont.Step{
         .{ .sequence = .{ .node = &sequence, .next = 1 } },
         .{ .dynamic_exit = null },
+        .{ .spot_mark = .none },
         .{ .handler_return = .{ .dyn = null, .raised = .unspecified_value, .continuable = true } },
         .{ .wind_before = .{ .point = &point, .thunk = .unspecified_value } },
         .{ .wind_body = &point },

@@ -29,7 +29,7 @@ error: 1:24: bad define: cannot define point in an immutable environment
 (1 . 5)
 
 (import (scheme eval)) (eval 'cdr (environment '(only (scheme base) car)))
-error: unbound variable: cdr
+error: 1:24: unbound variable: cdr
 
 # まだ読んでいないライブラリも、`environment` が読む(本体を走らせる間も、外側の値は生きている)。
 (import (scheme eval)) (let ((kept (list 1 2 3))) (eval '(write-string "w") (environment '(scheme base) '(scheme write))) kept)

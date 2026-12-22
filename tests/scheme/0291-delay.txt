@@ -49,7 +49,7 @@ deep
 
 # `delay-force` の式が約束を返さなければ、誤りである。
 (import (sucheme derived) (scheme lazy)) (force (delay-force 1))
-error: delay-force: the expression did not return a promise
+error: 1:42: delay-force: the expression did not return a promise
 
 # 式の中の誤りは、強制で現れ、約束は強制していないままである。
 (import (sucheme derived) (scheme lazy)) (define p (delay (car 1))) (promise? p)

@@ -100,3 +100,4 @@
 | [0064](0064-console-input-from-the-input-pane.md) | 評価中のプログラムの入力は、TUI が入力欄で読む読み手を `Session` のコンソールの入力に渡して与える | 採用 | 2026-12-13 |
 | [0065](0065-hygienic-top-level-definitions-from-macros.md) | マクロが導入した最上位の定義は、別名そのものを最上位の表の副表に束縛する | 採用 | 2026-12-19 |
 | [0066](0066-unbound-variable-spots.md) | 大域変数の参照と `set!` の節点に、それを含む最も内側の、位置を記録した形式の位置を持たせる | 採用 | 2026-12-19 |
+| [0067](0067-spot-marks-for-procedures-without-places.md) | 位置を持たない手続きへの呼び出しの位置を、継続の印に残し、位置の無い誤りに出す | 採用 | 2026-12-20 |
