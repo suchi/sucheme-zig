@@ -604,11 +604,58 @@ pub fn build(b: *std.Build) void {
     // 複数リストの `map` に渡すと、`SafeAllocator` の `munmap` が失敗して落ちた)。
     // 規模を試す層でだけ走らせる。判定は終了コードだけである(標準出力を検査する run は、
     // 終了コードを読まなくなるので、checkRunIsHeard が拒む)。異常終了は失敗になる。
+    var run_cli_scale: ?*std.Build.Step.Run = null;
     if (slow) {
-        const run_cli_scale = b.addRunArtifact(exe);
-        run_cli_scale.setStdIn(.{ .lazy_path = b.path("tests/cli-slow/multi-list-map.scm") });
-        test_step.dependOn(&run_cli_scale.step);
+        const scale = b.addRunArtifact(exe);
+        scale.setStdIn(.{ .lazy_path = b.path("tests/cli-slow/multi-list-map.scm") });
+        test_step.dependOn(&scale.step);
+        run_cli_scale = scale;
     }
+    // 標準入力のプログラム(`sucheme -`。スライス 13a)を、実行ファイルそのもので走らせる。単体テストは
+    // `classify` と `runStdin` を別々に固定するので、`main` の振り分け(引数から `(command-line)` を
+    // 作ること、終了コードを返すこと)は、ここでしか通らない。1件ずつ、作ることと test_step に
+    // つなぐことを `addCliRun` の1回の呼び出しで行う(作った run の一覧を別に持つと、一覧から外した
+    // run は、試験の定義を残したまま、つながりも検査も同時に外れた)。
+    // 1 MiB を超える入力は、リポジトリに置かず、設定のときに作る。
+    const too_large_program = b.allocator.alloc(u8, 1024 * 1024 + 1) catch @panic("OOM");
+    @memset(too_large_program, ' ');
+    // `addCliRun` が作った run の数。設定のときに、test_step にある数と比べる(`checkStepHasCliRuns`)。
+    var cli_runs: usize = 0;
+    const cli_inputs = b.addWriteFiles();
+    const too_large_path = cli_inputs.add("too-large.scm", too_large_program);
+    // 引数、読み終えた標準入力の `read`、`exit` の値。
+    addCliRun(b, test_step, exe, &cli_runs, .{
+        .args = &.{ "-", "a", "-x" },
+        .stdin = .{ .lazy_path = b.path("tests/cli/stdin-program.scm") },
+        .exit_code = 7,
+        .stdout = "(\"-\" \"a\" \"-x\")\n#t\n",
+        .stderr = "",
+    });
+    // 実行時エラーの位置の名前と、終了コード 1。
+    addCliRun(b, test_step, exe, &cli_runs, .{
+        .args = &.{"-"},
+        .stdin = .{ .lazy_path = b.path("tests/cli/stdin-error.scm") },
+        .exit_code = 1,
+        .stdout = "before",
+        .stderr = "error: <stdin>:3:3: wrong type of argument to car 1\n",
+    });
+    // 1 MiB を超える入力は 66。
+    addCliRun(b, test_step, exe, &cli_runs, .{
+        .args = &.{"-"},
+        .stdin = .{ .lazy_path = too_large_path },
+        .exit_code = 66,
+        .stdout = "",
+        .stderr = "error: cannot read <stdin>: the input is larger than 1 MiB\n",
+    });
+    // `--tui -` は、端末の検査より前に 64 で断る(ここの標準入力は端末でない)。
+    addCliRun(b, test_step, exe, &cli_runs, .{
+        .args = &.{ "--tui", "-" },
+        .stdin = .{ .bytes = "" },
+        .exit_code = 64,
+        .stdout = "",
+        .stderr = "sucheme: option --tui needs the terminal on standard input, so it cannot read a program from there\n" ++
+            "Run with --help for the options available now.\n",
+    });
     for (test_excluded) |path| {
         run_check_docs.addArg("--exclude");
         run_check_docs.addArg(path);
@@ -683,7 +730,30 @@ pub fn build(b: *std.Build) void {
     // 実行ファイルに大きな入力を通す step。`dependOn` の1行を消すと、`zig build test
     // -Dslow=true` は何も走らせないまま緑になる。引数は artifact だけである。入力は標準入力で
     // 渡すので、ここに足した引数は、検査を弱める書き換えになる。
-    if (slow) checkStepRuns(test_step, exe, 1);
+    // Why: test_step には、引数と期待する出力を持つ、標準入力のプログラムの run もある。実行ファイルの
+    // run をすべて調べる `checkStepRuns` は、それらを引数の数と `.check` で拒むので、大きな入力の
+    // run を名指しで調べる。検査の条件は、run を作る条件と別に `slow` で取る(run が無いことを、
+    // 検査を飛ばす理由にしない)。
+    if (slow) {
+        const scale = run_cli_scale orelse {
+            std.debug.print("[sucheme] the test step with -Dslow=true does not run {s} with a large input\n", .{exe.name});
+            std.process.exit(1);
+        };
+        checkStepRunsRunOf(test_step, scale, exe);
+        checkRunIsHeard(test_step, scale);
+        if (scale.argv.items.len != 1) {
+            std.debug.print("[sucheme] the run of {s} with a large input takes {d} argument(s), not 1\n", .{ exe.name, scale.argv.items.len });
+            std.process.exit(1);
+        }
+        // 標準入力を外すと、`zig build` の標準入力を継ぐ、引数なしの REPL として走り、空の入力で 0 になる。
+        if (scale.stdin != .lazy_path) {
+            std.debug.print("[sucheme] the run of {s} with a large input has no input file on stdin\n", .{exe.name});
+            std.process.exit(1);
+        }
+    }
+    // 標準入力のプログラムの run(`addCliRun`)。その中の `dependOn` の1行を消すと、どれも走らないまま
+    // `zig build test` が緑になり、1件の呼び出しのつなぐ先を替えると、その1件が外れる。
+    checkStepHasCliRuns(test_step, exe, cli_runs);
 }
 
 /// The targets `zig build dist` builds, spelled as `-Dtarget` spells them.
@@ -818,6 +888,71 @@ fn checkStepRuns(step: *std.Build.Step, exe: *std.Build.Step.Compile, want_argv:
         .{ step.name, exe.name },
     );
     std.process.exit(1);
+}
+
+/// Fails the configure step unless `step` depends on `run` and `run` runs the artifact built from `exe`.
+fn checkStepRunsRunOf(step: *std.Build.Step, run: *std.Build.Step.Run, exe: *std.Build.Step.Compile) void {
+    if (run.producer != exe) {
+        std.debug.print("[sucheme] a run the {s} step needs does not run {s}\n", .{ step.name, exe.name });
+        std.process.exit(1);
+    }
+    for (step.dependencies.items) |dep| {
+        if (dep == &run.step) return;
+    }
+    std.debug.print("[sucheme] the {s} step does not depend on a run of {s} it needs\n", .{ step.name, exe.name });
+    std.process.exit(1);
+}
+
+/// One run of the executable with a program on stdin, and everything it must give.
+///
+/// 欄に既定値を置かない。期待する終了コードと出力の1つを書き忘れると、コンパイルが落ちる。
+const CliCase = struct {
+    args: []const []const u8,
+    stdin: std.Build.Step.Run.StdIn,
+    exit_code: u8,
+    stdout: []const u8,
+    stderr: []const u8,
+};
+
+/// Fails the configure step unless `step` has as many runs of `exe` that check their output as `addCliRun` made
+/// (`made`, at least one), each checking its exit code and not skipped as foreign.
+///
+/// 数は `addCliRun` が数える。文に件数を書かないので、同じ数を2か所に書くことにはならない。呼び出しを
+/// 消すのは、試験の定義が消える、目に見える変更である。
+fn checkStepHasCliRuns(step: *std.Build.Step, exe: *std.Build.Step.Compile, made: usize) void {
+    var found: usize = 0;
+    for (step.dependencies.items) |dep| {
+        const run = dep.cast(std.Build.Step.Run) orelse continue;
+        if (run.producer != exe or run.stdio != .check) continue;
+        if (!run.hasTermCheck()) {
+            std.debug.print("[sucheme] a run of {s} in the {s} step checks its output but not its exit code\n", .{ exe.name, step.name });
+            std.process.exit(1);
+        }
+        if (run.skip_foreign_checks) {
+            std.debug.print("[sucheme] a run of {s} in the {s} step may be skipped as foreign, which would pass without running\n", .{ exe.name, step.name });
+            std.process.exit(1);
+        }
+        found += 1;
+    }
+    if (made != 0 and found == made) return;
+    std.debug.print("[sucheme] the {s} step has {d} run(s) of a program on stdin through {s}, but {d} were made\n", .{ step.name, found, exe.name, made });
+    std.process.exit(1);
+}
+
+/// Runs `exe` as `case` says, as part of `step`, and fails the step unless it gives what `case` expects.
+///
+/// `.check` の形は、終了コードの検査が無ければ、終了コードを聞かない(`expectStdErrEqual` だけでは、
+/// 終了コードの検査は足されない)ので、終了コードの検査を必ず足す。
+/// `made` は、作った run の数で、`checkStepHasCliRuns` が test_step の数と比べる。
+fn addCliRun(b: *std.Build, step: *std.Build.Step, exe: *std.Build.Step.Compile, made: *usize, case: CliCase) void {
+    made.* += 1;
+    const run = b.addRunArtifact(exe);
+    run.addArgs(case.args);
+    run.setStdIn(case.stdin);
+    run.expectExitCode(case.exit_code);
+    run.expectStdOutEqual(case.stdout);
+    run.expectStdErrEqual(case.stderr);
+    step.dependOn(&run.step);
 }
 
 /// Fails the configure step if `run`'s exit code would not decide its outcome.
