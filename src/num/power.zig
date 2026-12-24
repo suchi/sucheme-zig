@@ -355,8 +355,9 @@ test "rationalize agrees with a search over the denominators for long continued 
     }
 }
 
-/// The ratio of the Fibonacci numbers `F(n + 1) / F(n)`, whose continued fraction is `n` terms
-/// that are nearly all 1, and the distance `1 / (3 F(n)^2)`, within which nothing is simpler.
+/// The ratio of the Fibonacci numbers `F(n + 1) / F(n)`, whose continued fraction is `n - 1`
+/// terms, all 1 but the last, which is 2, and the distance `1 / (3 F(n)^2)`, within which
+/// nothing is simpler.
 const Golden = struct {
     x: Value,
     y: Value,
@@ -408,7 +409,7 @@ test "rationalize makes no number on the heap for the terms, and gives its work 
     var h: Heap = .init(testing.allocator, .{});
     defer h.deinit();
     const golden: Golden = try .init(&h, 300);
-    // 項ごとに数をヒープに作ると、300 項でこの上限を超える。
+    // 項ごとに数をヒープに作ると、299 項でこの上限を超える。
     h.options.limit = h.held() + 16 * 1024;
     try testing.expect(try ops.numEqual(&h, golden.x, try rationalize(&h, golden.x, golden.y)));
     try testing.expectEqual(0, h.external);
@@ -472,6 +473,6 @@ test "an allocation that fails anywhere in rationalize is OutOfMemory, and leave
         try testing.expect(try ops.numEqual(&h, golden.x, got));
         break;
     }
-    // 20 項の1項ごとに、少なくとも1回は確保する。
+    // 19 項の1項ごとに、2回以上は確保する。
     try testing.expect(failed > 20);
 }
