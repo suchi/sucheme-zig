@@ -45,7 +45,7 @@ pub const Op = enum { add, sub, mul, div };
 /// 複素数は、実部と虚部を実数の演算で計算し、`number.makeRectangular` で正規化する(虚部が
 /// 正確な0なら実数、部分の正確性はそろえる)。和と差は部分ごと、積は `(a+bi)(c+di) =
 /// (ac-bd) + (ad+bc)i`、商は分母の共役を掛けて `|c+di|^2` で割る。不正確な数を含む商で、途中の
-/// 積が `f64` の範囲を出るときは、2 の累乗でそろえてから割る(`needsScaling`)。片方が実数のときは、
+/// 値があふれるか、小さすぎて桁が落ちうるときは、2 の累乗でそろえてから割る(`needsScaling`)。片方が実数のときは、
 /// 実数を各部に掛けるか割る(`(* +inf.0+1.0i 2)` が `+inf.0+2.0i` になり、`inf * 0` の
 /// `+nan.0` を作らない)。
 pub fn apply(h: *Heap, op: Op, a: Value, b: Value) Error!Value {
@@ -220,7 +220,7 @@ fn complexApply(h: *Heap, gpa: std.mem.Allocator, op: Op, a: Value, b: Value) Er
 
 /// `x / y` for two pairs of `f64`.
 ///
-/// `c^2 + d^2` や積が `f64` の範囲を出るときだけ、両方を 2 の累乗でそろえてから割る
+/// 途中の値があふれるか、小さすぎて桁が落ちうるときだけ、両方を 2 の累乗でそろえてから割る
 /// (docs/design/numerics-and-unicode.md)。
 pub fn divideInexact(x: Complex, y: Complex) Complex {
     return if (needsScaling(x, y)) divideScaled(x, y) else divideByNorm(x, y);
@@ -232,32 +232,42 @@ fn divideByNorm(x: Complex, y: Complex) Complex {
     return .init((x.re * y.re + x.im * y.im) / norm, (x.im * y.re - x.re * y.im) / norm);
 }
 
-/// Whether `divideByNorm` could overflow, or lose digits to underflow, on the way to `x / y`.
+/// Whether `divideByNorm` overflows on the way to `x / y`, or could lose digits of the larger part
+/// to underflow.
 ///
-/// `X` と `Y` を、被除数と除数の、絶対値が大きい方の部分とする。
+/// 上の側は、途中の値を実際に求めて、あふれるかを見る。あふれなければ、これまでの値を変えない。
+/// 下の側は、`X` と `Y` を被除数と除数の、絶対値が大きい方の部分として、大きさで決める。
+/// `Y >= 2^-505` なら `Y^2` は、`XY >= 2^-1010` ならその積は、`2^-1010` 以上で、その末尾の桁は
+/// `2^-1062` 以上である。小さい方の項が非正規化数に潰れて失う分は `2^-1074` 以下なので、和の
+/// 53 ビットには響かない。小さい方の項だけで決まる、商の小さい方の部分は、桁が落ちることがある。
 ///
-/// - `Y <= 2^510` なら、`c^2 + d^2` は `2^1021` 以下である。`XY <= 2^1021` なら、`ac + bd` は
-///   `2^1022` 以下である。どちらも `f64` の最大値(約 `2^1024`)に届かない。
-/// - `Y >= 2^-480` なら `Y^2` は、`XY >= 2^-960` ならその積は、`2^-960` 以上である。最小の正規化数
-///   (`2^-1022`)より `2^62` 倍大きいので、小さい方の項が非正規化数に潰れても、和の 53 ビットには
-///   響かない。
-///
-/// Why: 範囲の中でそろえても普通は同じ値になるが、小さい方の部分がそろえると 0 に潰れることが
-/// あり、今正しい値が変わる。0、無限大、NaN はそろえられず、結果は `divideByNorm` の式で決まる
-/// (R7RS は規定しない)。
+/// Why: 余分にそろえると、小さい方の部分が潰れて、正しい値が変わることがある。0、無限大、NaN は
+/// そろえられず、結果は `divideByNorm` の式で決まる(R7RS は規定しない)。
 fn needsScaling(x: Complex, y: Complex) bool {
     for ([_]f64{ x.re, x.im, y.re, y.im }) |part| if (!std.math.isFinite(part)) return false;
     const x_size = @max(@abs(x.re), @abs(x.im));
     const y_size = @max(@abs(y.re), @abs(y.im));
     if (x_size == 0 or y_size == 0) return false;
-    const product = x_size * y_size;
-    return y_size < 0x1p-480 or y_size > 0x1p510 or product < 0x1p-960 or product > 0x1p1021;
+    if (y_size < 0x1p-505 or x_size * y_size < 0x1p-1010) return true;
+    const steps = [_]f64{ y.re * y.re + y.im * y.im, x.re * y.re + x.im * y.im, x.im * y.re - x.re * y.im };
+    // 無限大と NaN のどちらでも、比較は偽になる。
+    return for (steps) |step| {
+        if (!(@abs(step) <= largest_step)) break true;
+    } else false;
 }
+
+/// The largest intermediate value that `needsScaling` takes as not overflowing.
+///
+/// Why: `f64` の最大値より、比で約 `2^-41` だけ小さい。正確な数の `c^2+d^2` は、`complexApply` が正確に
+/// 求めてから丸めるので、`needsScaling` が `f64` で求めた値と末尾の桁が違い、こちらだけが有限に
+/// なりうる。
+const largest_step: f64 = 0x1.ffffffffffp1023;
 
 /// `x / y` with the larger part of each brought between 1/2 and 1 by a power of two first. Both
 /// are finite and not zero.
 ///
-/// 大きい方の部分に比べて極端に小さい部分は、そろえると 0 に潰れて失われることがある。
+/// 大きい方の部分に比べて極端に小さい部分は、そろえると 0 か非正規化数になり、失われるか桁が
+/// 落ちることがある。
 fn divideScaled(x: Complex, y: Complex) Complex {
     const j = std.math.frexp(@max(@abs(x.re), @abs(x.im))).exponent;
     const k = std.math.frexp(@max(@abs(y.re), @abs(y.im))).exponent;
@@ -1149,16 +1159,20 @@ test "the parts of a complex quotient are scaled only outside the range where th
     }.at;
     const up = 1 + std.math.floatEps(f64);
     const down = 1 - std.math.floatEps(f64);
-    // 除数の境目。積は範囲の中に置く。
-    try testing.expect(!at(1, 0x1p510));
-    try testing.expect(at(1, 0x1p510 * up));
-    try testing.expect(!at(1, 0x1p-480));
-    try testing.expect(at(1, 0x1p-480 * down));
+    // 除数の境目。積は範囲の中に置く。上の側は、2乗が `largest_step` を超えるところである。
+    try testing.expect(!at(1, 0x1p512 * (1 - 0x1p-30)));
+    try testing.expect(at(1, 0x1p512));
+    try testing.expect(!at(1, 0x1p-505));
+    try testing.expect(at(1, 0x1p-505 * down));
     // 積の境目。除数は範囲の中に置く。
-    try testing.expect(!at(0x1p1021, 1));
-    try testing.expect(at(0x1p1021 * up, 1));
-    try testing.expect(!at(0x1p-960, 1));
-    try testing.expect(at(0x1p-960 * down, 1));
+    try testing.expect(!at(largest_step, 1));
+    try testing.expect(at(largest_step * up, 1));
+    try testing.expect(!at(0x1p-1010, 1));
+    try testing.expect(at(0x1p-1010 * down, 1));
+    // 項は1つずつ有限で、和だけがあふれるとき。順に、分母、実部の分子、虚部の分子である。
+    try testing.expect(needsScaling(.init(1, 1), .init(0x1.8p511, 0x1.8p511)));
+    try testing.expect(needsScaling(.init(0x1p1023, 0x1p1023), .init(1, 1)));
+    try testing.expect(needsScaling(.init(0x1p1023, 0x1p1023), .init(1, -1)));
     // 積そのものが、あふれるときと、0 に潰れるとき。
     try testing.expect(at(0x1p1000, 0x1p500));
     try testing.expect(at(0x1p-1000, 0x1p-400));
@@ -1178,8 +1192,8 @@ test "the parts of a complex quotient are scaled only outside the range where th
 test "a complex quotient is near the exact one on both sides of each edge of the scaling" {
     var h: Heap = .init(testing.allocator, .{});
     defer h.deinit();
-    // どの辺でも、4つの積と2つの2乗が最も大きいか最も小さい、部分の大きさがそろった組を使う。
-    const edges = [_][2]f64{ .{ 1, 0x1p510 }, .{ 1, 0x1p-480 }, .{ 0x1p1021, 1 }, .{ 0x1p-960, 1 }, .{ 0x1p511, 0x1p510 }, .{ 0x1p-480, 0x1p-480 } };
+    // 部分の大きさがそろった組を、境目の両側に置く。
+    const edges = [_][2]f64{ .{ 1, 0x1p511 }, .{ 1, 0x1p-505 }, .{ 0x1p1022, 1 }, .{ 0x1p-1010, 1 }, .{ 0x1p512, 0x1p511 }, .{ 0x1p-505, 0x1p-505 } };
     for (edges) |edge| for ([_]f64{ 0.5, 0.9, 1, 1.1, 1.9, 2 }) |t| for ([_]f64{ 1, -1, 0.7 }) |s| {
         try expectQuotientNear(&h, .{ edge[0] * t, edge[0] * t * s, edge[1], edge[1] * 0.9 });
         try expectQuotientNear(&h, .{ edge[0], edge[0] * s, edge[1] * t, edge[1] * t });
@@ -1204,9 +1218,38 @@ test "a part of a complex quotient far smaller than the other is lost when the p
     const lost = partsOf(try apply(&h, .div, try read(&h, "0.0+1e300i"), try read(&h, "1e150+1e-180i")));
     try testing.expectEqual(0, lost.re.asFlonum().?);
     try testing.expect(@abs(lost.im.asFlonum().? / 1e150 - 1) < 1e-15);
-    // そろえない範囲では失われない。
+    // この組はそろえないので、失われない。
     const kept = partsOf(try apply(&h, .div, try read(&h, "0.0+1e150i"), try read(&h, "1e100+1e-180i")));
     try testing.expect(@abs(kept.re.asFlonum().? / 1e-230 - 1) < 1e-15);
+    // そろえない組でも、積が 0 に潰れれば失われる(真の値は約 1e-70)。
+    try expectOp(&h, .div, "1e-200+1.0i", "1e-130+0.0i", "0.0+9.999999999999999e+129i");
+}
+
+test "a complex quotient whose steps do not overflow is not scaled, and its smaller part stays" {
+    var h: Heap = .init(testing.allocator, .{});
+    defer h.deinit();
+    try expectOp(&h, .div, "0.1+5e307i", "1.0+0.0i", "0.1+5.0e+307i");
+    try expectOp(&h, .div, "0.1+1.7e308i", "1.0+0.0i", "0.1+1.7e+308i");
+    try expectOp(&h, .div, "1e-20+5e307i", "1.0+0.0i", "1.0e-20+5.0e+307i");
+    try expectOp(&h, .div, "1e-157+1e155i", "1e-146+0.0i", "1.0e-11+9.999999999999999e+300i");
+    try expectOp(&h, .div, "1.0+1.0i", "#e1e-150+3e-150i", "4.0e+149-2.0000000000000003e+149i");
+}
+
+test "scaling keeps the zeros with their signs, and takes the size from either part" {
+    var h: Heap = .init(testing.allocator, .{});
+    defer h.deinit();
+    try expectOp(&h, .div, "1e-300+1e300i", "1e300+1e300i", "0.5+0.5i");
+    try expectOp(&h, .div, "1e300+1e-300i", "1e300+1e300i", "0.5-0.5i");
+    try expectOp(&h, .div, "1e150+1e150i", "1e-155+1e-155i", "1.0e+305+0.0i");
+    try expectOp(&h, .div, "-0.0+1e300i", "1e300-0.0i", "-0.0+1.0i");
+    try expectOp(&h, .div, "1e300-0.0i", "1e300+0.0i", "1.0-0.0i");
+}
+
+test "a quotient of exact complex numbers is exact, also where flonums would be scaled" {
+    var h: Heap = .init(testing.allocator, .{});
+    defer h.deinit();
+    try expectOp(&h, .div, "#e1e200+1e200i", "#e1e200+1e200i", "1");
+    try expectOp(&h, .div, "#e1e-200+1e-200i", "#e1e-200-1e-200i", "+i");
 }
 
 test "a complex quotient of a moderate size is the one the plain formula gives, to the last bit" {

@@ -19,6 +19,13 @@
 (import (scheme base) (scheme complex)) (let ((big (expt 10 400))) (list (/ (make-rectangular big big) (make-rectangular big big)) (/ (make-rectangular big 0) (make-rectangular 0 big)) (/ (make-rectangular (/ 1 big) (/ 1 big)) (make-rectangular (/ 1 big) (/ -1 big)))))
 (1 -i +i)
 
+(import (scheme base)) (list (/ #e1e200+1e200i #e1e200+1e200i) (/ #e1e-200+1e-200i #e1e-200-1e-200i))
+(1 +i)
+
+# 途中の値があふれなければ、小さい方の部分も変わらない。
+(import (scheme base)) (list (/ 0.1+5e307i 1.0+0.0i) (/ 10.0 1.0+3.0i))
+(0.1+5.0e+307i 1.0-3.0i)
+
 # 正確な数と不正確な数の除算は、不正確である。
 (import (scheme base)) (list (/ 1.0+2.0i 3+4i) (/ 1+2i 3.0+4.0i) (/ 5.0 1+2i) (/ 5 1.0+2.0i))
 (0.44+0.08i 0.44+0.08i 1.0-2.0i 1.0-2.0i)
