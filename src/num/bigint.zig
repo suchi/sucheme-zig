@@ -195,9 +195,13 @@ fn isUnit(a: Const) bool {
 /// `parse_split_digits` 桁以下は std の方法(桁数の2乗)で読み、それより長い列は半分に
 /// 分けて読む(ADR-0068)。伸びは `mul` の伸びに桁数の対数を掛けた程度である。入力の長さの
 /// 上限は呼び出し側が持つこと。
-pub fn parseDigits(gpa: Allocator, digits: []const u8, radix: u8) Error!Managed {
+pub fn parseDigits(gpa: Allocator, spelling: []const u8, radix: u8) Error!Managed {
     std.debug.assert(radix >= 2 and radix <= 36);
-    for (digits) |ch| std.debug.assert(if (std.fmt.charToDigit(ch, radix)) |_| true else |_| false);
+    for (spelling) |ch| std.debug.assert(if (std.fmt.charToDigit(ch, radix)) |_| true else |_| false);
+    if (spelling.len <= parse_split_digits) return parseShort(gpa, spelling, radix);
+    // Why: 先頭の0を残すと、上の半分の値が短くなって積が偏り、Karatsuba 法の一時領域が、下の
+    // 試し取りの大きさを超えることがある。
+    const digits = std.mem.trimStart(u8, spelling, "0");
     if (digits.len <= parse_split_digits) return parseShort(gpa, digits, radix);
     const split: Split = .init(digits.len, parse_split_digits);
     // Why: 作業領域を断られるなら、計算の前に断られるようにする(`mul` と同じ試し取り)。
@@ -1333,6 +1337,8 @@ const Limited = struct {
     limit: usize,
     held: usize = 0,
     peak: usize = 0,
+    /// The size of the first allocation: what `ensureRoom` asked for.
+    first: usize = 0,
     grants: usize = 0,
     refusals: usize = 0,
 
@@ -1348,6 +1354,7 @@ const Limited = struct {
         }
         self.held += len;
         self.peak = @max(self.peak, self.held);
+        if (self.grants == 0) self.first = len;
         self.grants += 1;
         return tgpa.rawAlloc(len, alignment, ret_addr);
     }
@@ -1626,6 +1633,23 @@ test "reciprocals made by squaring stay within two of the true ones, and divide 
     }
 }
 
+test "a quotient estimated two too small is corrected" {
+    // p = B^k - B^(k/2) + 1、v = p^2 - p では、見積りの商が2つ足りない。
+    for ([_]usize{ 4, 6, 8 }) |k| {
+        var limbs: [8]Limb = @splat(0);
+        limbs[0] = 1;
+        @memset(limbs[k / 2 .. k], std.math.maxInt(Limb));
+        const p: Const = .{ .limbs = limbs[0..k], .positive = true };
+        var inverse = try reciprocal(tgpa, p);
+        defer inverse.deinit();
+        var square = try mul(tgpa, p, p);
+        defer square.deinit();
+        var v = try sub(tgpa, square.toConst(), p);
+        defer v.deinit();
+        try expectDivides(v.toConst(), p, inverse.toConst(), k);
+    }
+}
+
 /// 逆数を使う長さの値で、書き出しと読み取りを確かめる。
 fn reciprocalLengthChecks(len: usize) !void {
     var prng: std.Random.DefaultPrng = .init(0x14a_0004);
@@ -1708,6 +1732,86 @@ fn refusalChecks(len: usize) !void {
 
 test "a refusal of the work area comes before the calculation starts" {
     for ([_]usize{ write_split_limbs + 1, 97, 130, 260 }) |len| try refusalChecks(len);
+}
+
+/// 試し取りの大きさが、そのあとのピークに足りる。基数3は、葉の桁数に対して文字列が大きく、
+/// 書く間のピークが割る間のピークを超える。
+fn roomChecks(lengths: []const usize) !void {
+    var prng: std.Random.DefaultPrng = .init(0x14a_0009);
+    for (lengths) |len| {
+        for ([_]u8{ 3, 7, 10, 36 }) |radix| {
+            var v = try randomHexValue(prng.random(), len);
+            defer v.deinit();
+            v.limbs[len - 1] = std.math.maxInt(Limb);
+            var limited: Limited = .{ .limit = std.math.maxInt(usize) };
+            const text = try toString(limited.allocator(), v.toConst(), radix);
+            defer limited.allocator().free(text);
+            try testing.expect(limited.peak <= limited.first);
+            limited = .{ .limit = std.math.maxInt(usize), .held = limited.held };
+            var back = try parseDigits(limited.allocator(), text, radix);
+            defer back.deinit();
+            try testing.expect(back.toConst().eql(v.toConst()));
+            try testing.expect(limited.peak - text.len <= limited.first);
+        }
+    }
+}
+
+test "the room asked for at the start covers all that follows" {
+    try roomChecks(&.{ write_split_limbs + 1, 101, 150, 287 });
+}
+
+test "the room asked for at the start covers the work on reciprocals" {
+    try tier.slow();
+    try roomChecks(&.{ 1008, 1020, 1023, 2296, 4023 });
+}
+
+test "reciprocals are chained from level to level, and a refusal leaves none behind" {
+    // 逆数を2段作る長さ。
+    const split: Split = .{ .leaf_digits = 9700, .levels = 2 };
+    var powers: Powers = try .init(tgpa, 10, split);
+    defer powers.deinit();
+    var made = false;
+    var refused_late = false;
+    for (0..60) |i| {
+        var limited: Limited = .{ .limit = i * 1000 };
+        if (Reciprocals.init(limited.allocator(), &powers)) |r| {
+            var reciprocals = r;
+            defer reciprocals.deinit();
+            if (!made) for (reciprocals.items[0..2], powers.items[0..2]) |inverse, p| {
+                try expectReciprocal(inverse.?.toConst(), p.toConst());
+            };
+            made = true;
+        } else |_| {
+            // 1つめの逆数ができたあとの断りを含む。
+            if (limited.grants > 4) refused_late = true;
+        }
+        try testing.expectEqual(0, limited.held);
+    }
+    try testing.expect(made and refused_late);
+}
+
+/// 先頭の `zeros` 桁が0の綴りを、試し取りの大きさを超えずに読む。
+fn leadingZeroRoomChecks(digit_count: usize, zeros: usize) !void {
+    var prng: std.Random.DefaultPrng = .init(0x14a_0008);
+    const text = try tgpa.alloc(u8, digit_count);
+    defer tgpa.free(text);
+    for (text, 0..) |*ch, i| ch.* = if (i < zeros) '0' else '0' + prng.random().intRangeAtMost(u8, 1, 9);
+    var limited: Limited = .{ .limit = std.math.maxInt(usize) };
+    var v = try parseDigits(limited.allocator(), text, 10);
+    defer v.deinit();
+    try testing.expect(limited.peak <= limited.first);
+    var expected = try parseShort(tgpa, text, 10);
+    defer expected.deinit();
+    try testing.expect(v.toConst().eql(expected.toConst()));
+}
+
+test "leading zeros do not make the reading take more room than it asked for" {
+    // 上の半分が短い値になると、積が偏り、Karatsuba 法の一時領域が釣り合った積より大きくなる。
+    for ([_]usize{ 1, 5000, 11000, 18750, 24999 }) |zeros| try leadingZeroRoomChecks(100_000, zeros);
+    const zeros: [3 * parse_split_digits]u8 = @splat('0');
+    var v = try parseDigits(tgpa, &zeros, 10);
+    defer v.deinit();
+    try expectValue(0, v);
 }
 
 test "a refusal of the work area of reciprocals comes before the calculation starts" {
