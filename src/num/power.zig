@@ -437,6 +437,24 @@ test "a limit that refuses the work area of rationalize gives HeapLimit, whereve
     try testing.expect(refused > 1);
 }
 
+test "the work area of the continued fraction itself is held to the limit" {
+    var h: Heap = .init(testing.allocator, .{});
+    defer h.deinit();
+    const golden: Golden = try .init(&h, 1000);
+    // Why: `rationalize` を通すと、区間の両端を作る演算のほうが大きな作業領域を取り、先に
+    // 断られる。連分数の計算の計上を外しても気づけないので、両端を作ってから直接呼ぶ。
+    const lo = try ops.apply(&h, .sub, golden.x, golden.y);
+    const hi = try ops.apply(&h, .add, golden.x, golden.y);
+    const before = h.held();
+    try testing.expect(try ops.numEqual(&h, golden.x, try simplestBetween(&h, lo, hi)));
+    // 結果の数はちょうど収まり、作業領域は収まらない上限にする。結果も収まらない上限では、
+    // 結果を置くところで断られて、作業領域の計上を見たことにならない。
+    h.options.limit = h.held() + (h.held() - before);
+    try testing.expectError(error.HeapLimit, simplestBetween(&h, lo, hi));
+    try testing.expectEqual(0, h.external);
+    try testing.expect(!h.external_enforced);
+}
+
 test "an allocation that fails anywhere in rationalize is OutOfMemory, and leaves nothing behind" {
     var failing = testing.FailingAllocator.init(testing.allocator, .{});
     var h: Heap = .init(failing.allocator(), .{});
