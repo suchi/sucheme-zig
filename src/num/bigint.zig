@@ -192,11 +192,25 @@ fn isUnit(a: Const) bool {
 /// 数字は呼び出し側(`src/num/syntax.zig` の `scan`)が検査済みでなければならない。
 /// 大文字と小文字を区別しない。先頭の0は許す。符号と区切りは受け付けない。
 ///
-/// 時間は桁数の2乗に比例する(40万桁の10進で、実測は数百ミリ秒の桁)。入力の長さの
+/// `parse_split_digits` 桁以下は std の方法(桁数の2乗)で読み、それより長い列は半分に
+/// 分けて読む(ADR-0068)。伸びは `mul` の伸びに桁数の対数を掛けた程度である。入力の長さの
 /// 上限は呼び出し側が持つこと。
 pub fn parseDigits(gpa: Allocator, digits: []const u8, radix: u8) Error!Managed {
     std.debug.assert(radix >= 2 and radix <= 36);
     for (digits) |ch| std.debug.assert(if (std.fmt.charToDigit(ch, radix)) |_| true else |_| false);
+    if (digits.len <= parse_split_digits) return parseShort(gpa, digits, radix);
+    const split: Split = .init(digits.len, parse_split_digits);
+    // Why: 作業領域を断られるなら、計算の前に断られるようにする(`mul` と同じ試し取り)。
+    // 確保のピークは、結果の限界値数の4倍に収まる(累乗が1倍、半分の値が2つで1倍、積が1倍、
+    // 積の一時領域が1倍)。
+    try ensureRoom(gpa, 4 * split.limbs(radix) + small_slack + product_slack);
+    var powers: Powers = try .init(gpa, radix, split);
+    defer powers.deinit();
+    return parseSplit(gpa, digits, radix, split.leaf_digits, powers.items[0..powers.len]);
+}
+
+/// `parseDigits` の、桁の列を分けない場合。
+fn parseShort(gpa: Allocator, digits: []const u8, radix: u8) Error!Managed {
     var r = try zeroed(gpa, limbsForDigits(digits.len, radix) + 1);
     errdefer r.deinit();
     var m = r.toMutable();
@@ -205,15 +219,377 @@ pub fn parseDigits(gpa: Allocator, digits: []const u8, radix: u8) Error!Managed 
     return r;
 }
 
+/// 桁の列を、下の `leaf_digits * 2^(powers.len - 1)` 桁と残りに分け、上の値に累乗を掛けて
+/// 下の値を足す。再帰の深さは `powers.len`(桁数の対数)である。
+fn parseSplit(gpa: Allocator, digits: []const u8, radix: u8, leaf_digits: usize, powers: []const Managed) Error!Managed {
+    if (powers.len == 0) return parseShort(gpa, digits, radix);
+    const rest = powers[0 .. powers.len - 1];
+    const low_len = leaf_digits << @intCast(rest.len);
+    // 葉の桁数を切り上げるので、先頭の葉は、短いか、空になることがある。
+    if (digits.len <= low_len) return parseSplit(gpa, digits, radix, leaf_digits, rest);
+    var high = try parseSplit(gpa, digits[0 .. digits.len - low_len], radix, leaf_digits, rest);
+    defer high.deinit();
+    var low = try parseSplit(gpa, digits[digits.len - low_len ..], radix, leaf_digits, rest);
+    defer low.deinit();
+    var product = try mul(gpa, high.toConst(), powers[rest.len].toConst());
+    defer product.deinit();
+    return add(gpa, product.toConst(), low.toConst());
+}
+
 /// Writes `a` in `radix` (2 to 36) with lowercase digits and a leading `-`
 /// for a negative value.
 ///
-/// 2のべき以外の基数では、時間が限界値数の2乗に比例する(40万桁の10進で、実測は
-/// 数秒の桁)。結果の大きさに上限を置くのは呼び出し側の役目である。
+/// 2のべき以外の基数では、`write_split_limbs` 限界値以下は std の方法(限界値数の2乗)で
+/// 書き、それより大きい値は基数の累乗で上下に割って書く(ADR-0068)。伸びは `mul` の伸びに
+/// 桁数の対数を掛けた程度である。結果の大きさに上限を置くのは呼び出し側の役目である。
 pub fn toString(gpa: Allocator, a: Const, radix: u8) Error![]u8 {
     std.debug.assert(radix >= 2 and radix <= 36);
     if (std.math.isPowerOfTwo(radix)) return toStringPowerOfTwo(gpa, a, radix);
-    return a.toStringAlloc(gpa, radix, .lower);
+    if (a.limbs.len <= write_split_limbs) return a.toStringAlloc(gpa, radix, .lower);
+    return toStringSplit(gpa, a, radix);
+}
+
+// 切り替えの値は、10進の乱数の桁で測って決めた(2026-12-24、x86_64 の ReleaseSafe)。どれも、
+// 半分から2倍に変えても、時間の差は測定の揺れと同じ程度である。
+
+/// The most digits `parseDigits` reads without splitting them.
+///
+/// 1000桁では分けても同じ速さで、2000桁では分ける方が1割ほど、5000桁では4割ほど速い。
+const parse_split_digits = 1000;
+
+/// The most limbs `toString` writes without splitting the value.
+///
+/// Why: 時間だけなら、もっと小さい値でも分ける方が速い(600桁で3倍ほど)。これより小さい値では、
+/// 区画の端数のために、std の方法より多くの作業領域が要ることがあり、それまで書けたヒープの
+/// 上限で断られうる。
+const write_split_limbs = 64;
+
+/// The most digits of a leaf of `toStringSplit`.
+const write_leaf_digits = 400;
+
+/// The limbs of the divisor from which `toStringSplit` divides by a reciprocal.
+///
+/// 積2回の時間が、std の除算の時間に並ぶ長さである。
+const reciprocal_limbs = 500;
+
+/// 確保のピークの見積りに足す限界値数。`Managed` の最小の確保(4限界値)と、除算の作業領域の
+/// 端数の分である。
+const small_slack = 16;
+
+/// Karatsuba 法の試し取りの分と、逆数の守りの桁の分(段ごとに数限界値)。
+const product_slack: usize = karatsuba_slack + 64;
+
+/// 作業領域が断られるなら、計算の前に断られるように、同じ大きさを一度取って返す。
+fn ensureRoom(gpa: Allocator, limbs: usize) Error!void {
+    gpa.free(try gpa.alloc(Limb, limbs));
+}
+
+/// How a run of digits is cut: into `2^levels` leaves of `leaf_digits` digits each.
+///
+/// Why: 葉の桁数を先に決めて倍々にすると、一番上の累乗が値とほぼ同じ長さになることがあり、
+/// 上下の長さが偏って、累乗の領域も増える。桁数を2のべきで割って葉の桁数を決めると、
+/// どの段でも上下の長さがそろう。
+const Split = struct {
+    leaf_digits: usize,
+    levels: usize,
+
+    fn init(digit_count: usize, most_leaf_digits: usize) Split {
+        var levels: usize = 0;
+        while (std.math.shr(usize, digit_count - 1, levels) >= most_leaf_digits) levels += 1;
+        return .{ .leaf_digits = std.math.shr(usize, digit_count - 1, levels) + 1, .levels = levels };
+    }
+
+    /// The limbs that hold the value of any leaf.
+    fn leafLimbs(self: Split, radix: u8) usize {
+        return limbsForDigits(self.leaf_digits, radix);
+    }
+
+    /// The limbs of all the leaves.
+    fn limbs(self: Split, radix: u8) usize {
+        return self.leafLimbs(radix) << @intCast(self.levels);
+    }
+};
+
+/// The powers of the radix that the levels of a `Split` need: `items[k]` is
+/// `radix ^ (leaf_digits * 2^k)`.
+const Powers = struct {
+    items: [limb_bits]Managed = undefined,
+    len: usize = 0,
+
+    fn init(gpa: Allocator, radix: u8, split: Split) Error!Powers {
+        var self: Powers = .{};
+        errdefer self.deinit();
+        const radix_limbs = [_]Limb{radix};
+        while (self.len < split.levels) {
+            self.items[self.len] = if (self.len == 0)
+                try pow(gpa, .{ .limbs = &radix_limbs, .positive = true }, split.leaf_digits)
+            else
+                try mul(gpa, self.items[self.len - 1].toConst(), self.items[self.len - 1].toConst());
+            self.len += 1;
+        }
+        return self;
+    }
+
+    fn deinit(self: *Powers) void {
+        for (self.items[0..self.len]) |*p| p.deinit();
+    }
+};
+
+/// The reciprocals of `Powers`, for the levels where the divisor is long enough to use one.
+const Reciprocals = struct {
+    items: [limb_bits]?Managed = @splat(null),
+
+    fn init(gpa: Allocator, powers: *const Powers) Error!Reciprocals {
+        var self: Reciprocals = .{};
+        errdefer self.deinit();
+        for (powers.items[0..powers.len], 0..) |p, k| {
+            if (p.len() < reciprocal_limbs) continue;
+            self.items[k] = if (k > 0 and self.items[k - 1] != null)
+                try reciprocalOfSquare(gpa, self.items[k - 1].?.toConst(), powers.items[k - 1].len(), p.toConst())
+            else
+                try reciprocal(gpa, p.toConst());
+        }
+        return self;
+    }
+
+    fn deinit(self: *Reciprocals) void {
+        for (&self.items) |*item| if (item.*) |*r| r.deinit();
+    }
+};
+
+/// `B^(2k+1) / p` を切り捨てた値(B は限界値の基数、k は `p` の限界値数)。std の除算で求める。
+fn reciprocal(gpa: Allocator, p: Const) Error!Managed {
+    const one = try gpa.alloc(Limb, 2 * p.limbs.len + 2);
+    defer gpa.free(one);
+    @memset(one, 0);
+    one[one.len - 1] = 1;
+    var d = try divide(gpa, .{ .limbs = one, .positive = true }, p, .truncate);
+    d.r.deinit();
+    return d.q;
+}
+
+/// `square = p^2` の、`reciprocal` と同じ形の逆数。`half` は `p`(k 限界値)の逆数である。
+///
+/// Why: `half^2` は、`square` の逆数のほぼ半分の桁まで正しい。そこからニュートン法を1回
+/// 進めると、全部の桁が正しくなる。段ごとに1回で済むので、繰り返しは要らない。
+///
+/// 誤差: X = B^(2n+1) / square(n は `square` の限界値数)とし、`half` の誤差を e とする
+/// (0 <= 真の値 - half <= e)。
+/// - `x`(half^2 を X の桁にそろえて切り捨てた値)は、X を超えない。
+/// - x + x(X - x)/X = X - (X - x)^2 / X なので、結果も X を超えない。
+/// - (X - x)^2 / X は 4e^2/B 程度で、切り捨てる分(下の `drop` の2つと最後の商)を足しても、
+///   結果の誤差は、e が2以下なら2に届かない。最初の段は1未満なので、どの段でも2未満である。
+/// 逆数は、最下位に1限界値の守りの桁を持つ(指数の +1)。守りの桁が無いと、4e^2/B の割り算が
+/// 無くなり、誤差が段ごとに2乗で増える。
+fn reciprocalOfSquare(gpa: Allocator, half: Const, k: usize, square: Const) Error!Managed {
+    const n = square.limbs.len;
+    std.debug.assert(k >= 4 and (n == 2 * k or n == 2 * k - 1));
+    var half_squared = try mul(gpa, half, half);
+    defer half_squared.deinit();
+    // half^2 は B^(4k+2) / square に、X は B^(2n+1) / square に当たる。
+    const x = trimmed(half_squared.toConst().limbs[4 * k + 1 - 2 * n ..]);
+
+    // error_term = B^(2n+1) - x * square = (X - x) * square。x が X に近いので、短い。
+    var error_term = try mul(gpa, x, square);
+    defer error_term.deinit();
+    const window = error_term.limbs[0 .. 2 * n + 1];
+    @memset(window[@min(error_term.len(), window.len)..], 0);
+    negateLimbs(window);
+
+    // x * error_term / B^(2n+1) は、半分の桁まで求めれば足りる。
+    const drop_error = n - 2;
+    const drop_x = n - k - 3;
+    var correction = try mul(gpa, trimmed(x.limbs[drop_x..]), trimmed(window[drop_error..]));
+    defer correction.deinit();
+    return add(gpa, x, above(correction.toConst(), 2 * n + 1 - drop_x - drop_error));
+}
+
+/// The leaves of the magnitude of `a`, the lowest first, in `split.leafLimbs(radix)` limbs each.
+///
+/// 値を、葉の幅の区画の列に置き、上の段から順に、区画の組をその場で「余り、商」に置き換える。
+fn splitValue(gpa: Allocator, a: Const, radix: u8, split: Split) Error![]Limb {
+    const width = split.leafLimbs(radix);
+    var powers: Powers = try .init(gpa, radix, split);
+    defer powers.deinit();
+    var reciprocals: Reciprocals = try .init(gpa, &powers);
+    defer reciprocals.deinit();
+    // 逆数を作る間は値の写しを持たない。持つと、確保のピークが1倍増える。
+    const slots = try gpa.alloc(Limb, split.limbs(radix));
+    errdefer gpa.free(slots);
+    store(slots, a);
+    var level = split.levels;
+    while (level > 0) {
+        level -= 1;
+        const inverse: ?Const = if (reciprocals.items[level]) |r| r.toConst() else null;
+        const pair = width << @intCast(level + 1);
+        var at: usize = 0;
+        while (at < slots.len) : (at += pair) {
+            try divideSlot(gpa, slots[at..][0..pair], powers.items[level].toConst(), inverse);
+        }
+    }
+    return slots;
+}
+
+/// `toString` の、値を分けて書く場合。
+fn toStringSplit(gpa: Allocator, a: Const, radix: u8) Error![]u8 {
+    const split: Split = .init(digitsUpperBound(a, radix), write_leaf_digits);
+    const width = split.leafLimbs(radix);
+    const total = split.limbs(radix);
+    // Why: 断られるなら、計算の前に断られるようにする(`mul` と同じ試し取り)。確保のピークは、
+    // 割る間は値の5倍で、書く間は区画と文字列と先頭の葉の写しである。5倍の内訳は、逆数を使う
+    // なら区画、累乗、逆数、積、積の一時領域が1倍ずつ、使わないなら区画と累乗が1倍ずつと、std の
+    // 除算の商と余りと作業領域が3倍である。
+    const dividing = 5 * total + if (total / 2 >= reciprocal_limbs) product_slack else 0;
+    const writing = total + ((split.leaf_digits << @intCast(split.levels)) + split.leaf_digits) / @sizeOf(Limb);
+    try ensureRoom(gpa, @max(dividing, writing) + small_slack);
+
+    const slots = try splitValue(gpa, a, radix, split);
+    defer gpa.free(slots);
+
+    // 桁数の見積りは大きめなので、先頭の葉は0のことがある。
+    var top = total - width;
+    while (trimmed(slots[top..][0..width]).eqlZero()) top -= width;
+    const first = try gpa.alloc(u8, split.leaf_digits);
+    defer gpa.free(first);
+    writeLeaf(slots[top..][0..width], first, radix);
+    const head = std.mem.trimStart(u8, first, "0");
+    const sign_len: usize = @intFromBool(!a.positive);
+    const text = try gpa.alloc(u8, sign_len + head.len + top / width * split.leaf_digits);
+    if (sign_len == 1) text[0] = '-';
+    @memcpy(text[sign_len..][0..head.len], head);
+    var end = text.len;
+    var at: usize = 0;
+    while (at < top) : (at += width) {
+        writeLeaf(slots[at..][0..width], text[end - split.leaf_digits .. end], radix);
+        end -= split.leaf_digits;
+    }
+    return text;
+}
+
+/// Replaces the value of `slot` by its quotient by `p`, in the upper half of `slot`, and its
+/// remainder, in the lower half.
+///
+/// 値は `p^2` より小さく、`p` は `slot` の半分に収まる。`inverse` は `p` の逆数(`reciprocal`)で、
+/// 無ければ std の除算を使う。
+///
+/// 逆数を使う除算は Barrett の方法である(Handbook of Applied Cryptography の 14.42)。k を `p` の
+/// 限界値数、v を値、m を守りの桁を落とした逆数とすると、floor(v / B^(k-1)) * m / B^(k+1) は、
+/// 商を超えず、不足は数個に収まる。不足の分だけ、余りから `p` を引き直す。
+fn divideSlot(gpa: Allocator, slot: []Limb, p: Const, inverse: ?Const) Error!void {
+    const half = slot.len / 2;
+    const k = p.limbs.len;
+    const low = slot[0..half];
+    const high = slot[half..];
+    const value = trimmed(slot);
+    if (value.orderAbs(p) == .lt) return;
+    const m = inverse orelse {
+        var d = try divide(gpa, value, p, .truncate);
+        defer d.q.deinit();
+        defer d.r.deinit();
+        store(low, d.r.toConst());
+        store(high, d.q.toConst());
+        return;
+    };
+
+    // 余りは B^(k+1) を法として求めるので、値の下の k + 1 限界値だけを残せば、商を上に置ける。
+    var top = slot[k];
+    {
+        var scaled = try mul(gpa, trimmed(value.limbs[k - 1 ..]), trimmed(m.limbs[1..]));
+        defer scaled.deinit();
+        store(high, above(scaled.toConst(), k + 1));
+    }
+    var product = try mul(gpa, trimmed(high), p);
+    defer product.deinit();
+    @memset(product.limbs[product.len()..], 0);
+    const rest = low[0..k];
+    top = top -% product.limbs[k] -% subtractLimbs(rest, product.limbs[0..k]);
+    while (top != 0 or trimmed(rest).orderAbs(p) != .lt) {
+        top -= subtractLimbs(rest, p.limbs);
+        for (high) |*limb| {
+            limb.* +%= 1;
+            if (limb.* != 0) break;
+        }
+    }
+    @memset(low[k..], 0);
+}
+
+/// Writes the value of `limbs` in exactly `out.len` digits, and leaves zero in `limbs`.
+///
+/// std の方法と同じく、限界値の半分の幅で割って、数桁ずつ切り出す(2倍の幅の割り算を避ける)。
+/// std の `toString` を使わないのは、上位の0を書かず、作業領域を別に要るからである。
+fn writeLeaf(limbs: []Limb, out: []u8, radix: u8) void {
+    const half_bits = limb_bits / 2;
+    const HalfLimb = std.math.big.HalfLimb;
+    const digits_per_pass = std.math.log(HalfLimb, radix, std.math.maxInt(HalfLimb));
+    const divisor = std.math.pow(Limb, radix, digits_per_pass);
+    var len = limbs.len;
+    var end = out.len;
+    while (end > 0) {
+        while (len > 0 and limbs[len - 1] == 0) len -= 1;
+        var rem: Limb = 0;
+        var i = len;
+        while (i > 0) {
+            i -= 1;
+            const high = rem << half_bits | limbs[i] >> half_bits;
+            const low = (high % divisor) << half_bits | (limbs[i] & std.math.maxInt(HalfLimb));
+            limbs[i] = (high / divisor) << half_bits | low / divisor;
+            rem = low % divisor;
+        }
+        for (0..@min(digits_per_pass, end)) |_| {
+            end -= 1;
+            out[end] = std.fmt.digitToChar(@intCast(rem % radix), .lower);
+            rem /= radix;
+        }
+        std.debug.assert(rem == 0);
+    }
+    std.debug.assert(trimmed(limbs).eqlZero());
+}
+
+/// An upper bound on the digits of `a` in `radix`, at most a few digits over.
+fn digitsUpperBound(a: Const, radix: u8) usize {
+    const bits: f64 = @floatFromInt(a.bitCountAbs());
+    return @as(usize, @intFromFloat(bits / @log2(@as(f64, @floatFromInt(radix))))) + 2;
+}
+
+/// 上位の0の限界値を除いた、`limbs` の値。`limbs` は空でない。
+fn trimmed(limbs: []const Limb) Const {
+    var len = limbs.len;
+    while (len > 1 and limbs[len - 1] == 0) len -= 1;
+    return .{ .limbs = limbs[0..len], .positive = true };
+}
+
+/// `a` を `count` 限界値だけ右へずらした値。
+fn above(a: Const, count: usize) Const {
+    const zero = [_]Limb{0};
+    return if (a.limbs.len > count) trimmed(a.limbs[count..]) else .{ .limbs = &zero, .positive = true };
+}
+
+/// `a` を `limbs` に写し、残りを0にする。
+fn store(limbs: []Limb, a: Const) void {
+    @memcpy(limbs[0..a.limbs.len], a.limbs);
+    @memset(limbs[a.limbs.len..], 0);
+}
+
+/// `r` から同じ長さの `a` を引き、上位への借りを返す。
+fn subtractLimbs(r: []Limb, a: []const Limb) Limb {
+    var borrow: Limb = 0;
+    for (r, a) |*x, y| {
+        const first = @subWithOverflow(x.*, y);
+        const second = @subWithOverflow(first[0], borrow);
+        x.* = second[0];
+        borrow = first[1] | second[1];
+    }
+    return borrow;
+}
+
+/// `limbs` を、`B^limbs.len` を法とする符号を替えた値に置き換える。
+fn negateLimbs(limbs: []Limb) void {
+    var carry: Limb = 1;
+    for (limbs) |*limb| {
+        const sum = @addWithOverflow(~limb.*, carry);
+        limb.* = sum[0];
+        carry = sum[1];
+    }
 }
 
 /// 基数が2のべきのときの `toString`。
@@ -951,4 +1327,320 @@ test "factorial and power of three at a large scale" {
     try factorialChecks(3000);
     // 3^100000 は47713桁(100000 * log10(3) = 47712.12...)。
     try powerOfThreeChecks(100_000, 47713);
+}
+
+/// An allocator that refuses to hold more than `limit` bytes, and counts what it granted.
+const Limited = struct {
+    limit: usize,
+    held: usize = 0,
+    peak: usize = 0,
+    grants: usize = 0,
+    refusals: usize = 0,
+
+    fn allocator(self: *Limited) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *Limited = @ptrCast(@alignCast(ptr));
+        if (self.held + len > self.limit) {
+            self.refusals += 1;
+            return null;
+        }
+        self.held += len;
+        self.peak = @max(self.peak, self.held);
+        self.grants += 1;
+        return tgpa.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *Limited = @ptrCast(@alignCast(ptr));
+        tgpa.rawFree(memory, alignment, ret_addr);
+        self.held -= memory.len;
+    }
+};
+
+/// A value of exactly `len` limbs, made from hexadecimal digits.
+fn randomHexValue(rand: std.Random, len: usize) !Managed {
+    const text = try tgpa.alloc(u8, len * limb_bits / 4);
+    defer tgpa.free(text);
+    for (text, 0..) |*ch, i| ch.* = std.fmt.digitToChar(rand.intRangeAtMost(u8, @intFromBool(i == 0), 15), .lower);
+    return parseShort(tgpa, text, 16);
+}
+
+/// `toString` が std の書き出しと同じ列を書き、`parseDigits` がそれを読み戻す。
+fn expectWritesAndReads(a: Const, radix: u8) !void {
+    const expected = try a.toStringAlloc(tgpa, radix, .lower);
+    defer tgpa.free(expected);
+    const text = try toString(tgpa, a, radix);
+    defer tgpa.free(text);
+    try testing.expectEqualStrings(expected, text);
+    var back = try parseDigits(tgpa, text[@intFromBool(!a.positive)..], radix);
+    defer back.deinit();
+    try expectNormalized(back);
+    try testing.expect(back.toConst().eqlAbs(a));
+}
+
+test "toString and parseDigits agree with the standard library on both sides of the splits, in every radix" {
+    var prng: std.Random.DefaultPrng = .init(0x14a_0001);
+    const rand = prng.random();
+    for (3..37) |r| {
+        const radix: u8 = @intCast(r);
+        if (std.math.isPowerOfTwo(radix)) continue;
+        for ([_]usize{ write_split_limbs - 1, write_split_limbs, write_split_limbs + 1, 150 }) |len| {
+            var v = try randomHexValue(rand, len);
+            defer v.deinit();
+            try expectWritesAndReads(v.toConst(), radix);
+            v.negate();
+            try expectWritesAndReads(v.toConst(), radix);
+        }
+    }
+}
+
+test "parseDigits agrees with the unsplit reading around every change in the number of levels" {
+    var prng: std.Random.DefaultPrng = .init(0x14a_0002);
+    const rand = prng.random();
+    var text: [4 * parse_split_digits + 3]u8 = undefined;
+    for ([_]u8{ 2, 3, 8, 10, 16, 36 }) |radix| {
+        for (&text) |*ch| ch.* = std.fmt.digitToChar(rand.uintLessThan(u8, radix), .lower);
+        // 先頭が0の列も、短い列と同じ値になる。
+        text[0] = '0';
+        for ([_]usize{ 1, 2, 4 }) |n| {
+            for (n * parse_split_digits - 2..n * parse_split_digits + 3) |len| {
+                var expected = try parseShort(tgpa, text[0..len], radix);
+                defer expected.deinit();
+                var v = try parseDigits(tgpa, text[0..len], radix);
+                defer v.deinit();
+                try expectNormalized(v);
+                try testing.expect(v.toConst().eql(expected.toConst()));
+            }
+        }
+    }
+    @memset(&text, '0');
+    var zero = try parseDigits(tgpa, &text, 10);
+    defer zero.deinit();
+    try expectValue(0, zero);
+}
+
+test "runs of zeros and of the largest digit are written whole" {
+    // 10^k の前後と、間に長い0の並びがある値。葉と、上下の値が、0や最大になる。
+    for ([_]usize{ 1300, 1599, 1600, 1601, 3199, 3200, 3201, 3333 }) |zeros| {
+        const text = try tgpa.alloc(u8, zeros + 1);
+        defer tgpa.free(text);
+        for ([_][3]u8{ .{ '1', '0', '0' }, .{ '1', '0', '1' }, .{ '7', '0', '9' }, .{ '9', '9', '9' }, .{ '9', '9', '8' } }) |shape| {
+            @memset(text, shape[1]);
+            text[0] = shape[0];
+            text[text.len - 1] = shape[2];
+            for ([_]?usize{ null, 1, zeros / 2, zeros - 400 }) |mark| {
+                const kept = if (mark) |i| text[i] else 0;
+                if (mark) |i| text[i] = '5';
+                defer if (mark) |i| {
+                    text[i] = kept;
+                };
+                var v = try parseShort(tgpa, text, 10);
+                defer v.deinit();
+                const written = try toString(tgpa, v.toConst(), 10);
+                defer tgpa.free(written);
+                try testing.expectEqualStrings(text, written);
+                var back = try parseDigits(tgpa, text, 10);
+                defer back.deinit();
+                try testing.expect(back.toConst().eql(v.toConst()));
+            }
+        }
+    }
+}
+
+/// 逆数の `r` が、正しい値 `B^(2k+1) / p` 以下で、差が2未満である。
+fn expectReciprocal(r: Const, p: Const) !void {
+    var exact = try reciprocal(tgpa, p);
+    defer exact.deinit();
+    var short = try sub(tgpa, exact.toConst(), r);
+    defer short.deinit();
+    try testing.expect(short.isPositive());
+    try testing.expect(short.toConst().orderAgainstScalar(2) == .lt);
+}
+
+/// `p` の逆数を使う `divideSlot` が、`p^2` より小さい値 `v` を、std の除算と同じ商と余りにする。
+fn expectDivides(v: Const, p: Const, inverse: Const, half: usize) !void {
+    const slot = try tgpa.alloc(Limb, 2 * half);
+    defer tgpa.free(slot);
+    store(slot, v);
+    try divideSlot(tgpa, slot, p, inverse);
+    var d = try divide(tgpa, v, p, .truncate);
+    defer d.q.deinit();
+    defer d.r.deinit();
+    try testing.expect(trimmed(slot[0..half]).eql(d.r.toConst()));
+    try testing.expect(trimmed(slot[half..]).eql(d.q.toConst()));
+}
+
+fn checkReciprocalDivision(rand: std.Random, p: Const, inverse: Const) !void {
+    const k = p.limbs.len;
+    const one_limbs = [_]Limb{1};
+    const one: Const = .{ .limbs = &one_limbs, .positive = true };
+    var square = try mul(tgpa, p, p);
+    defer square.deinit();
+    var most = try sub(tgpa, square.toConst(), one);
+    defer most.deinit();
+    var below = try sub(tgpa, p, one);
+    defer below.deinit();
+    for ([_]Const{ most.toConst(), p, below.toConst(), one }) |v| {
+        try expectDivides(v, p, inverse, k);
+        try expectDivides(v, p, inverse, k + 1);
+    }
+    for (0..6) |i| {
+        // 商 * p と、その前後。商は、乱数か、上の桁が大きい値か、短い値にする。
+        var q = try randomHexValue(rand, if (i % 3 == 2) 1 + k / 2 else k);
+        defer q.deinit();
+        if (i % 3 == 1) @memset(q.limbs[k / 2 .. q.len()], std.math.maxInt(Limb));
+        var reduced = try divide(tgpa, q.toConst(), p, .truncate);
+        defer reduced.q.deinit();
+        defer reduced.r.deinit();
+        var product = try mul(tgpa, reduced.r.toConst(), p);
+        defer product.deinit();
+        try expectDivides(product.toConst(), p, inverse, k);
+        var more = try add(tgpa, product.toConst(), below.toConst());
+        defer more.deinit();
+        try expectDivides(more.toConst(), p, inverse, k);
+        if (product.toConst().eqlZero()) continue;
+        var less = try sub(tgpa, product.toConst(), one);
+        defer less.deinit();
+        try expectDivides(less.toConst(), p, inverse, k);
+    }
+}
+
+test "reciprocals made by squaring stay within two of the true ones, and divide exactly" {
+    var prng: std.Random.DefaultPrng = .init(0x14a_0003);
+    const rand = prng.random();
+    // 限界値の上の端と下の端では、2乗の限界値数が 2k と 2k - 1 に分かれる。
+    for ([_]usize{ 4, 5, 7, 12 }) |k| {
+        for ([_]Limb{ 1, 2, 0xffff, 1 << (limb_bits - 1), std.math.maxInt(Limb), 0 }) |high| {
+            for ([_]?Limb{ 0, std.math.maxInt(Limb), null }) |fill| {
+                var p = try randomHexValue(rand, k);
+                defer p.deinit();
+                if (fill) |f| @memset(p.limbs[0..k], f);
+                if (high != 0) p.limbs[k - 1] = high;
+                if (p.limbs[k - 1] == 0) continue;
+                p.limbs[0] |= 1;
+                var inverse = try reciprocal(tgpa, p.toConst());
+                defer inverse.deinit();
+                try checkReciprocalDivision(rand, p.toConst(), inverse.toConst());
+                // 段を重ねても、誤差は増えない。
+                for (0..3) |_| {
+                    var square = try mul(tgpa, p.toConst(), p.toConst());
+                    defer square.deinit();
+                    const next = try reciprocalOfSquare(tgpa, inverse.toConst(), p.len(), square.toConst());
+                    inverse.deinit();
+                    inverse = next;
+                    p.swap(&square);
+                    try expectReciprocal(inverse.toConst(), p.toConst());
+                }
+                try checkReciprocalDivision(rand, p.toConst(), inverse.toConst());
+            }
+        }
+    }
+}
+
+/// 逆数を使う長さの値で、書き出しと読み取りを確かめる。
+fn reciprocalLengthChecks(len: usize) !void {
+    var prng: std.Random.DefaultPrng = .init(0x14a_0004);
+    var v = try randomHexValue(prng.random(), len);
+    defer v.deinit();
+    try expectWritesAndReads(v.toConst(), 10);
+    // 上の段の余りが0に近い値にもする。
+    @memset(v.limbs[len / 8 .. len / 2], 0);
+    v.negate();
+    try expectWritesAndReads(v.toConst(), 10);
+}
+
+test "a value long enough for reciprocals round-trips" {
+    try reciprocalLengthChecks(2 * reciprocal_limbs + 60);
+}
+
+test "a value of a million digits round-trips" {
+    try tier.slow();
+    // 100万桁は、64ビットの限界値で51906個である。std の書き出しは数十秒かかるので比べない。
+    var prng: std.Random.DefaultPrng = .init(0x14a_0005);
+    var v = try randomHexValue(prng.random(), 52000 * 64 / limb_bits);
+    defer v.deinit();
+    const text = try toString(tgpa, v.toConst(), 10);
+    defer tgpa.free(text);
+    try testing.expect(text.len > 1_000_000);
+    var back = try parseDigits(tgpa, text, 10);
+    defer back.deinit();
+    try testing.expect(back.toConst().eql(v.toConst()));
+    // 分けない読み方(桁数の2乗)でも、同じ値になる。
+    var slow_back = try parseShort(tgpa, text, 10);
+    defer slow_back.deinit();
+    try testing.expect(slow_back.toConst().eql(v.toConst()));
+}
+
+test "several levels of reciprocals agree with the standard library" {
+    try tier.slow();
+    try reciprocalLengthChecks(9000);
+}
+
+/// 上限を変えながら、書き出しと読み取りが、最初の確保で断られるか、最後まで通るかの
+/// どちらかであることを確かめる。通る最小の上限は、計算を始めてからのピークを下回らない。
+fn refusalChecks(len: usize) !void {
+    var prng: std.Random.DefaultPrng = .init(0x14a_0006);
+    var v = try randomHexValue(prng.random(), len);
+    defer v.deinit();
+    const text = try v.toConst().toStringAlloc(tgpa, 10, .lower);
+    defer tgpa.free(text);
+    const bytes = len * @sizeOf(Limb);
+    var written = false;
+    var read = false;
+    var limit: usize = 0;
+    while (limit <= 7 * bytes + 2048) : (limit += bytes / 16 + 1) {
+        var limited: Limited = .{ .limit = limit };
+        if (toString(limited.allocator(), v.toConst(), 10)) |s| {
+            defer limited.allocator().free(s);
+            try testing.expectEqualStrings(text, s);
+            try testing.expectEqual(0, limited.refusals);
+            written = true;
+        } else |_| {
+            try testing.expect(!written);
+            try testing.expectEqual(0, limited.grants);
+        }
+        try testing.expectEqual(0, limited.held);
+
+        limited = .{ .limit = limit };
+        if (parseDigits(limited.allocator(), text, 10)) |parsed| {
+            var m = parsed;
+            defer m.deinit();
+            try testing.expect(m.toConst().eql(v.toConst()));
+            try testing.expectEqual(0, limited.refusals);
+            read = true;
+        } else |_| {
+            try testing.expect(!read);
+            try testing.expectEqual(0, limited.grants);
+        }
+        try testing.expectEqual(0, limited.held);
+    }
+    try testing.expect(written and read);
+}
+
+test "a refusal of the work area comes before the calculation starts" {
+    for ([_]usize{ write_split_limbs + 1, 97, 130, 260 }) |len| try refusalChecks(len);
+}
+
+test "a refusal of the work area of reciprocals comes before the calculation starts" {
+    try tier.slow();
+    for ([_]usize{ 2 * reciprocal_limbs - 20, 2 * reciprocal_limbs + 20, 1900, 2100, 4100 }) |len| try refusalChecks(len);
+}
+
+test "toString needs no more room than the standard library's method did" {
+    // 分ける前の版が書けた上限では、分ける版も書ける。std の方法は、文字列(見積りの長さ)と
+    // 作業領域を同時に持つ。
+    var prng: std.Random.DefaultPrng = .init(0x14a_0007);
+    const lengths = [_]usize{ write_split_limbs + 1, 70, 80, 90, 100, 129, 150, 200, 257, 400 };
+    for (lengths) |len| {
+        var v = try randomHexValue(prng.random(), len);
+        defer v.deinit();
+        const c = v.toConst();
+        const before = c.sizeInBaseUpperBound(10) + std.math.big.int.calcToStringLimbsBufferLen(len, 10) * @sizeOf(Limb);
+        var limited: Limited = .{ .limit = before };
+        const s = try toString(limited.allocator(), c, 10);
+        limited.allocator().free(s);
+    }
 }
