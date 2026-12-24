@@ -246,7 +246,7 @@ pub fn toString(gpa: Allocator, a: Const, radix: u8) Error![]u8 {
     std.debug.assert(radix >= 2 and radix <= 36);
     if (std.math.isPowerOfTwo(radix)) return toStringPowerOfTwo(gpa, a, radix);
     if (a.limbs.len <= write_split_limbs) return a.toStringAlloc(gpa, radix, .lower);
-    return toStringSplit(gpa, a, radix);
+    return toStringSplit(gpa, a, radix, .init(digitsUpperBound(a, radix), write_leaf_digits));
 }
 
 // 切り替えの値は、10進の乱数の桁で測って決めた(2026-12-24、x86_64 の ReleaseSafe)。どれも、
@@ -430,9 +430,8 @@ fn splitValue(gpa: Allocator, a: Const, radix: u8, split: Split) Error![]Limb {
     return slots;
 }
 
-/// `toString` の、値を分けて書く場合。
-fn toStringSplit(gpa: Allocator, a: Const, radix: u8) Error![]u8 {
-    const split: Split = .init(digitsUpperBound(a, radix), write_leaf_digits);
+/// `toString` の、値を分けて書く場合。`a` は0でなく、`split` の桁数に収まる。
+fn toStringSplit(gpa: Allocator, a: Const, radix: u8, split: Split) Error![]u8 {
     const width = split.leafLimbs(radix);
     const total = split.limbs(radix);
     // Why: 断られるなら、計算の前に断られるようにする(`mul` と同じ試し取り)。確保のピークは、
@@ -446,7 +445,7 @@ fn toStringSplit(gpa: Allocator, a: Const, radix: u8) Error![]u8 {
     const slots = try splitValue(gpa, a, radix, split);
     defer gpa.free(slots);
 
-    // 桁数の見積りは大きめなので、先頭の葉は0のことがある。
+    // 葉の桁数を切り上げるので、段が多いと、先頭の葉がいくつか0になる。
     var top = total - width;
     while (trimmed(slots[top..][0..width]).eqlZero()) top -= width;
     const first = try gpa.alloc(u8, split.leaf_digits);
@@ -1420,6 +1419,93 @@ test "parseDigits agrees with the unsplit reading around every change in the num
     var zero = try parseDigits(tgpa, &text, 10);
     defer zero.deinit();
     try expectValue(0, zero);
+}
+
+test "leading leaves may be short or empty" {
+    // 葉の数が葉の桁数より多いと、先頭の葉が空になる。実際の葉の桁数では数万桁から起きるので、
+    // 小さい葉で見る。
+    const text = "98070605040302010098765432100000000000000123";
+    for ([_]usize{ 1, 2, 3, 5, 9 }) |leaf_digits| {
+        for (1..text.len + 1) |len| {
+            const split: Split = .{ .leaf_digits = leaf_digits, .levels = 6 };
+            if (len > leaf_digits << 6) continue;
+            var expected = try parseShort(tgpa, text[0..len], 10);
+            defer expected.deinit();
+            var powers: Powers = try .init(tgpa, 10, split);
+            defer powers.deinit();
+            var v = try parseSplit(tgpa, text[0..len], 10, leaf_digits, powers.items[0..powers.len]);
+            defer v.deinit();
+            try testing.expect(v.toConst().eql(expected.toConst()));
+            const written = try toStringSplit(tgpa, v.toConst(), 10, split);
+            defer tgpa.free(written);
+            try testing.expectEqualStrings(text[0..len], written);
+        }
+    }
+}
+
+test "long values are split, and long divisors get reciprocals" {
+    // 結果は分けなくても同じなので、分けたことは確保の回数で見る。
+    const text: [parse_split_digits + 1]u8 = @splat('7');
+    for ([_]usize{ parse_split_digits, parse_split_digits + 1 }) |len| {
+        var limited: Limited = .{ .limit = std.math.maxInt(usize) };
+        var v = try parseDigits(limited.allocator(), text[0..len], 10);
+        defer v.deinit();
+        try testing.expectEqual(len > parse_split_digits, limited.grants > 1);
+    }
+    // 葉の桁数は、どの段でも上限を超えない。
+    for ([_]usize{ 1, 400, 401, 800, 801, 51201, 1_000_000 }) |digits| {
+        const split: Split = .init(digits, write_leaf_digits);
+        try testing.expect(split.leaf_digits <= write_leaf_digits);
+        try testing.expect(split.leaf_digits << @intCast(split.levels) >= digits);
+        try testing.expect(split.levels == 0 or split.leaf_digits > write_leaf_digits / 2);
+    }
+    // 一番上の段の除数だけが、切り替えの長さをわずかに超える。
+    const split: Split = .init(2 * reciprocal_limbs * limb_bits * 31 / 100, write_leaf_digits);
+    var powers: Powers = try .init(tgpa, 10, split);
+    defer powers.deinit();
+    var reciprocals: Reciprocals = try .init(tgpa, &powers);
+    defer reciprocals.deinit();
+    try testing.expect(powers.items[powers.len - 1].len() >= reciprocal_limbs);
+    for (powers.items[0..powers.len], 0..) |p, k| {
+        try testing.expectEqual(p.len() >= reciprocal_limbs, reciprocals.items[k] != null);
+    }
+}
+
+test "allocation failure at any point of the split conversions leaves nothing behind" {
+    try testing.checkAllAllocationFailures(tgpa, splitAllocationProbe, .{});
+}
+
+/// 試し取りのあとで断られても、累乗、逆数、区画を残さない。Karatsuba 法に届かない長さで見る
+/// (std は、一時領域の確保の失敗をエラーにしない)。
+fn splitAllocationProbe(alloc: Allocator) !void {
+    const text: [200]u8 = @splat('8');
+    const split: Split = .{ .leaf_digits = 25, .levels = 3 };
+    var v = v: {
+        var powers: Powers = try .init(alloc, 10, split);
+        defer powers.deinit();
+        break :v try parseSplit(alloc, &text, 10, split.leaf_digits, powers.items[0..powers.len]);
+    };
+    defer v.deinit();
+    alloc.free(try toStringSplit(alloc, v.toConst(), 10, split));
+
+    var square = try mul(alloc, v.toConst(), v.toConst());
+    defer square.deinit();
+    var half = try reciprocal(alloc, v.toConst());
+    defer half.deinit();
+    var inverse = try reciprocalOfSquare(alloc, half.toConst(), v.len(), square.toConst());
+    defer inverse.deinit();
+    const slot = try alloc.alloc(Limb, 2 * v.len());
+    defer alloc.free(slot);
+    store(slot, square.toConst());
+    try divideSlot(alloc, slot, v.toConst(), half.toConst());
+    try testing.expect(trimmed(slot[v.len()..]).eql(v.toConst()));
+}
+
+test "negateLimbs carries through zero limbs" {
+    var limbs = [_]Limb{ 0, 0, 5, 0 };
+    negateLimbs(&limbs);
+    const top = std.math.maxInt(Limb);
+    try testing.expectEqualSlices(Limb, &.{ 0, 0, top - 4, top }, &limbs);
 }
 
 test "runs of zeros and of the largest digit are written whole" {
