@@ -752,3 +752,30 @@ test "number->string counts its work area and its string against the limit of th
     const written = try numberToString(&services, &.{ n, .fromFixnum(16) });
     try std.testing.expect(written.asString().?.bytes.len > 40000);
 }
+
+test "number->string in radix 10 is refused only below the room its text and its writer take" {
+    // 書いた文字列と、それを写す書き手の領域(文字列の1.5倍)の和が、断られない最小の余地に
+    // なる。作業領域がこれより大きくなると、以前は書けた上限で断られるようになる。
+    var digits: [30000]u8 = undefined;
+    for (&digits, 0..) |*c, i| c.* = '1' + @as(u8, @intCast(i * i % 9));
+    for ([_]usize{ 1500, 2000, 3000, 6000, 30000 }) |len| {
+        var heap = heap_mod.Heap.init(std.testing.allocator, .{});
+        defer heap.deinit();
+        const services: Services = .{ .heap = &heap, .scratch = std.testing.allocator };
+        const n = (try number.parse(&heap, digits[0..len], 10)).?;
+        var written = false;
+        for (0..33) |i| {
+            const room = (len * 5 / 2 + 600) * i / 32;
+            heap.options.limit = heap.held() + room;
+            if (numberToString(&services, &.{n})) |s| {
+                written = true;
+                try std.testing.expectEqualStrings(digits[0..len], s.asString().?.bytes);
+            } else |e| {
+                try std.testing.expect(!written);
+                try std.testing.expectEqual(error.HeapLimit, e);
+            }
+            try std.testing.expectEqual(0, heap.external);
+        }
+        try std.testing.expect(written);
+    }
+}

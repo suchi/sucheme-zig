@@ -1,0 +1,31 @@
+# スライス 14a: 長い整数の10進の書き出しと読み取りは、桁を分けて行う(ADR-0068)。切り替えの
+# 桁数(書き出しは64ビットの限界値で約1230桁、読み取りは1000桁)の前後と、0や9が並ぶ値を見る。
+# 規模の大きい版は tests/scheme-slow/0451-number-string-scale.txt にある。
+
+# 書いた綴りを、別に作った文字列と比べる。10^k と、その前後。
+(let loop ((k 980)) (cond ((> k 1260) #t) ((and (string=? (number->string (- (expt 10 k) 1)) (make-string k #\9)) (string=? (number->string (expt 10 k)) (string-append "1" (make-string k #\0))) (string=? (number->string (- (expt 10 k))) (string-append "-1" (make-string k #\0)))) (loop (+ k 1))) (else k)))
+#t
+
+# 読んだ値を、別に作った値と比べる。
+(let loop ((k 980)) (cond ((> k 1260) #t) ((and (= (string->number (make-string k #\9)) (- (expt 10 k) 1)) (= (string->number (string-append "-1" (make-string k #\0))) (- (expt 10 k)))) (loop (+ k 1))) (else k)))
+#t
+
+# 16進で作った値を10進で書き、読み直す。16進の綴りに戻しても同じになる。
+(let loop ((k 1) (s "9e3779b97f4a7c15f39cc0605cedc834")) (if (> k 7) #t (let* ((n (string->number s 16)) (d (number->string n)) (m (string->number d))) (if (and (= n m) (string=? s (number->string m 16)) (= (- n) (string->number (number->string (- n))))) (loop (+ k 1) (string-append s s)) k))))
+#t
+
+# 間に長い0の並びがある値。
+(let ((n (+ (* 7 (expt 10 5000)) (* 5 (expt 10 2500)) 9))) (string=? (number->string n) (string-append "7" (make-string 2499 #\0) "5" (make-string 2499 #\0) "9")))
+#t
+
+# 先頭の0は、桁数に数えるが、値を変えない。
+(= (string->number (string-append (make-string 3000 #\0) "123")) 123)
+#t
+
+# 分数も、分子と分母を同じ方法で書いて読む。
+(let ((q (/ (- (expt 10 3000) 1) (expt 7 2000)))) (= q (string->number (number->string q))))
+#t
+
+# リーダも同じ読み方をする。
+(import (scheme read)) (= (read (open-input-string (make-string 2500 #\9))) (- (expt 10 2500) 1))
+#t
