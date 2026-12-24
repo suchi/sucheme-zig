@@ -12,11 +12,12 @@ const bigint = @import("bigint.zig");
 const number = @import("number.zig");
 const ops = @import("ops.zig");
 const complex = @import("complex.zig");
+const tier = @import("../tier.zig");
 
 const Value = value_mod.Value;
 const Heap = heap_mod.Heap;
 const Const = bigint.Const;
-const Limb = bigint.Limb;
+const Managed = bigint.Managed;
 
 /// `WrongType` is an argument of a kind the operation does not take, such as a complex
 /// exponent that is not an integer.
@@ -209,42 +210,250 @@ pub fn rationalize(h: *Heap, x: Value, y: Value) Error!Value {
 
 /// The simplest rational number in the closed interval from `lo` to `hi`, `0 < lo <= hi`.
 ///
-/// 連分数の項を前から集め、最後に後ろから畳む。再帰にしないのは、巨大な有理数の連分数が
-/// 長く、再帰の深さが入力の大きさに比例するためである。時間の上限ではない(上限に収まる範囲の
-/// 時間は、項数と項ごとの簡約の積で伸びる。docs/design/open-questions.md)。
-fn simplestBetween(h: *Heap, lo_start: Value, hi_start: Value) Error!Value {
-    var terms: std.ArrayList(Value) = .empty;
-    defer terms.deinit(h.backing);
-    var lo = lo_start;
-    var hi = hi_start;
-    const one_value: Value = .fromFixnum(1);
-    while (true) {
-        const floor_lo = try ops.roundNumber(h, .floor, lo);
-        if (try ops.numEqual(h, floor_lo, lo)) {
-            try terms.append(h.backing, floor_lo);
-            break;
-        }
-        const floor_hi = try ops.roundNumber(h, .floor, hi);
-        if ((try ops.compare(h, floor_lo, floor_hi)).? == .lt) {
-            try terms.append(h.backing, try ops.apply(h, .add, floor_lo, one_value));
-            break;
-        }
-        // 区間が整数部を共有するなら、小数部の逆数の区間で続ける。
-        try terms.append(h.backing, floor_lo);
-        const next_lo = try ops.apply(h, .div, one_value, try ops.apply(h, .sub, hi, floor_lo));
-        const next_hi = try ops.apply(h, .div, one_value, try ops.apply(h, .sub, lo, floor_lo));
-        lo = next_lo;
-        hi = next_hi;
-    }
-    var result = terms.items[terms.items.len - 1];
-    var i = terms.items.len - 1;
-    while (i > 0) {
-        i -= 1;
-        result = try ops.apply(h, .add, terms.items[i], try ops.apply(h, .div, one_value, result));
-    }
-    return result;
+/// 両端を分子と分母の整数の組で持ち、ユークリッドの互除法と同じ形で連分数の項を1つずつ求め、
+/// 項を得るたびに収束分数の漸化式を1歩進める。項ごとの約分(gcd)をせず、途中の値を `Value`
+/// にもしない。再帰にしないのは、巨大な有理数の連分数が長く、再帰の深さが入力の大きさに比例
+/// するためである。時間の上限ではない(上限に収まる範囲の時間は、桁数の約2乗で伸びる。
+/// docs/design/open-questions.md)。
+fn simplestBetween(h: *Heap, lo: Value, hi: Value) Error!Value {
+    return ops.counted(Value, simplestBetweenWork, h, .{ lo, hi });
 }
+
+fn simplestBetweenWork(h: *Heap, gpa: std.mem.Allocator, lo: Value, hi: Value) ops.Error!Value {
+    var r: ops.Rational = undefined;
+    r.set(lo);
+    var lo_n = try r.n.toManaged(gpa);
+    defer lo_n.deinit();
+    var lo_d = try r.d.toManaged(gpa);
+    defer lo_d.deinit();
+    r.set(hi);
+    var hi_n = try r.n.toManaged(gpa);
+    defer hi_n.deinit();
+    var hi_d = try r.d.toManaged(gpa);
+    defer hi_d.deinit();
+
+    var p: Convergent = try .init(gpa, 0, 1);
+    defer p.deinit();
+    var q: Convergent = try .init(gpa, 1, 0);
+    defer q.deinit();
+    while (true) {
+        var low = try bigint.divide(gpa, lo_n.toConst(), lo_d.toConst(), .floor);
+        defer low.q.deinit();
+        defer low.r.deinit();
+        var high = try bigint.divide(gpa, hi_n.toConst(), hi_d.toConst(), .floor);
+        defer high.q.deinit();
+        defer high.r.deinit();
+        const whole = low.r.eqlZero();
+        const last = whole or !low.q.toConst().eql(high.q.toConst());
+        if (last and !whole) {
+            // 整数部が違うなら、下端の次の整数が区間に入る。
+            const next = try bigint.add(gpa, low.q.toConst(), ops.one);
+            low.q.deinit();
+            low.q = next;
+        }
+        try p.step(gpa, low.q.toConst());
+        try q.step(gpa, low.q.toConst());
+        // Why: 収束分数は既約だが、比の値を作る関数は `number.makeRatio` に限る(number.zig の冒頭)
+        // ので、最後に1回だけ約分が走る。
+        if (last) return number.makeRatio(h, gpa, p.current.toConst(), q.current.toConst());
+        // 区間が整数部を共有するなら、小数部の逆数の区間で続ける。逆数で両端が入れ替わる:
+        // 次の下端は (上端の分母 / 上端の余り)、次の上端は (下端の分母 / 下端の余り) である。
+        // 上端は下端以上で、下端は整数でないので、どちらの余りも正である。
+        std.mem.swap(Managed, &lo_n, &hi_d);
+        std.mem.swap(Managed, &hi_n, &lo_d);
+        std.mem.swap(Managed, &lo_d, &high.r);
+        std.mem.swap(Managed, &hi_d, &low.r);
+    }
+}
+
+/// The numerators, or the denominators, of the last two convergents of a continued fraction:
+/// each is the term times the one before it, plus the one before that.
+const Convergent = struct {
+    previous: Managed,
+    current: Managed,
+
+    fn init(gpa: std.mem.Allocator, previous: u1, current: u1) bigint.Error!Convergent {
+        var first = try Managed.initSet(gpa, previous);
+        errdefer first.deinit();
+        return .{ .previous = first, .current = try Managed.initSet(gpa, current) };
+    }
+
+    fn deinit(self: *Convergent) void {
+        self.previous.deinit();
+        self.current.deinit();
+    }
+
+    fn step(self: *Convergent, gpa: std.mem.Allocator, term: Const) bigint.Error!void {
+        var product = try bigint.mul(gpa, term, self.current.toConst());
+        defer product.deinit();
+        const next = try bigint.add(gpa, product.toConst(), self.previous.toConst());
+        self.previous.deinit();
+        self.previous = self.current;
+        self.current = next;
+    }
+};
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+const testing = std.testing;
+
+/// The fraction `n / d` of two fixnums.
+fn fraction(h: *Heap, n: i64, d: i64) !Value {
+    return ops.apply(h, .div, .fromFixnum(n), .fromFixnum(d));
+}
+
+/// Checks `(rationalize a/b c/d)` against a search over every denominator from 1 up.
+///
+/// `b` と `d` は正である。`a/b` 自身が区間に入るので、探す分母は `b` までで足りる。
+fn expectSimplest(h: *Heap, a: i64, b: i64, c: i64, d: i64) !void {
+    const distance: i64 = @intCast(@abs(c));
+    const lo = a * d - distance * b;
+    const hi = a * d + distance * b;
+    var q: i64 = 1;
+    const p = while (q <= b) : (q += 1) {
+        // 分母 q の分子の範囲。絶対値が最小の分子を採る。
+        const least = -@divFloor(-lo * q, b * d);
+        const most = @divFloor(hi * q, b * d);
+        if (least <= most) break if (least > 0) least else if (most < 0) most else 0;
+    } else return error.NothingWithinTheDistance;
+    errdefer std.debug.print("(rationalize {d}/{d} {d}/{d}): expected {d}/{d}\n", .{ a, b, c, d, p, q });
+    const got = try rationalize(h, try fraction(h, a, b), try fraction(h, c, d));
+    try testing.expect(try ops.numEqual(h, got, try fraction(h, p, q)));
+    // 整数の結果は fixnum に正規化されている。
+    try testing.expectEqual(if (q == 1) value_mod.Kind.fixnum else value_mod.Kind.ratnum, got.kind());
+}
+
+test "rationalize agrees with a search over the denominators for every small fraction and distance" {
+    var h: Heap = .init(testing.allocator, .{});
+    defer h.deinit();
+    // 負の x、負の y、0 の y、0 をまたぐ区間、端が整数の区間のすべてを含む。
+    var b: i64 = 1;
+    while (b <= 7) : (b += 1) {
+        var a: i64 = -15;
+        while (a <= 15) : (a += 1) {
+            var d: i64 = 1;
+            while (d <= 5) : (d += 1) {
+                var c: i64 = -3;
+                while (c <= 3) : (c += 1) try expectSimplest(&h, a, b, c, d);
+            }
+        }
+    }
+}
+
+test "rationalize agrees with a search over the denominators for long continued fractions" {
+    var h: Heap = .init(testing.allocator, .{});
+    defer h.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x4c4c_0014);
+    const rand = prng.random();
+    for (0..1000) |_| {
+        const b = rand.intRangeAtMost(i64, 1, 1000);
+        const a = rand.intRangeAtMost(i64, -5000, 5000);
+        const c = rand.intRangeAtMost(i64, -3, 3);
+        try expectSimplest(&h, a, b, c, rand.intRangeAtMost(i64, 1, 1_000_000));
+    }
+}
+
+/// The ratio of the Fibonacci numbers `F(n + 1) / F(n)`, whose continued fraction is `n` terms
+/// that are nearly all 1, and the distance `1 / (3 F(n)^2)`, within which nothing is simpler.
+const Golden = struct {
+    x: Value,
+    y: Value,
+
+    fn init(h: *Heap, n: usize) !Golden {
+        var low: Value = .fromFixnum(1);
+        var high: Value = .fromFixnum(1);
+        for (1..n) |_| {
+            const next = try ops.apply(h, .add, low, high);
+            low = high;
+            high = next;
+        }
+        const square = try ops.apply(h, .mul, low, low);
+        return .{
+            .x = try ops.apply(h, .div, high, low),
+            .y = try ops.apply(h, .div, .fromFixnum(1), try ops.apply(h, .mul, .fromFixnum(3), square)),
+        };
+    }
+};
+
+/// `F(n + 1) / F(n)` comes back unchanged, and a wider distance gives an earlier ratio of the
+/// sequence, on both sides of zero.
+fn goldenChecks(n: usize) !void {
+    var h: Heap = .init(testing.allocator, .{});
+    defer h.deinit();
+    const golden: Golden = try .init(&h, n);
+    try testing.expect(try ops.numEqual(&h, golden.x, try rationalize(&h, golden.x, golden.y)));
+    try testing.expect(try ops.numEqual(&h, golden.x, try rationalize(&h, golden.x, .fromFixnum(0))));
+    const minus = try ops.negate(&h, golden.x);
+    try testing.expect(try ops.numEqual(&h, minus, try rationalize(&h, minus, golden.y)));
+    // 途中の比 F(m + 1) / F(m) は、その距離の中で最も単純である。x との差は 1 / F(m)^2 より小さい。
+    const part: Golden = try .init(&h, n / 2);
+    const between = try ops.apply(&h, .sub, golden.x, part.x);
+    try testing.expect(try ops.numEqual(&h, part.x, try rationalize(&h, golden.x, between)));
+}
+
+test "rationalize of a ratio of Fibonacci numbers, at a small scale" {
+    try goldenChecks(60);
+    try goldenChecks(301);
+}
+
+test "rationalize of a ratio of Fibonacci numbers, at a large scale" {
+    try tier.slow();
+    try goldenChecks(6000);
+    try goldenChecks(20_001);
+}
+
+test "rationalize makes no number on the heap for the terms, and gives its work area back" {
+    var h: Heap = .init(testing.allocator, .{});
+    defer h.deinit();
+    const golden: Golden = try .init(&h, 300);
+    // 項ごとに数をヒープに作ると、300 項でこの上限を超える。
+    h.options.limit = h.held() + 16 * 1024;
+    try testing.expect(try ops.numEqual(&h, golden.x, try rationalize(&h, golden.x, golden.y)));
+    try testing.expectEqual(0, h.external);
+    try testing.expect(!h.external_enforced);
+}
+
+test "a limit that refuses the work area of rationalize gives HeapLimit, wherever it refuses" {
+    var h: Heap = .init(testing.allocator, .{});
+    defer h.deinit();
+    const golden: Golden = try .init(&h, 100);
+    var refused: usize = 0;
+    var room: usize = 0;
+    while (true) : (room += 64) {
+        h.options.limit = h.held() + room;
+        const got = rationalize(&h, golden.x, golden.y) catch |e| {
+            try testing.expectEqual(error.HeapLimit, e);
+            try testing.expectEqual(0, h.external);
+            try testing.expect(!h.external_enforced);
+            refused += 1;
+            continue;
+        };
+        h.options.limit = heap_mod.default_limit;
+        try testing.expect(try ops.numEqual(&h, golden.x, got));
+        break;
+    }
+    try testing.expect(refused > 1);
+}
+
+test "an allocation that fails anywhere in rationalize is OutOfMemory, and leaves nothing behind" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var h: Heap = .init(failing.allocator(), .{});
+    defer h.deinit();
+    const golden: Golden = try .init(&h, 20);
+    var failed: usize = 0;
+    while (true) : (failed += 1) {
+        failing.fail_index = failing.alloc_index + failed;
+        const got = rationalize(&h, golden.x, golden.y) catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            try testing.expectEqual(0, h.external);
+            continue;
+        };
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expect(try ops.numEqual(&h, golden.x, got));
+        break;
+    }
+    // 20 項の1項ごとに、少なくとも1回は確保する。
+    try testing.expect(failed > 20);
 }

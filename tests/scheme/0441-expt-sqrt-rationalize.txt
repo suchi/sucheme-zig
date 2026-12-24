@@ -60,5 +60,17 @@ error: 1:1: wrong type of argument to %exact-integer-sqrt -1
 (list (rationalize (/ 1 3) 0) (rationalize (/ 1 10) (/ 1 2)) (rationalize (/ -3 10) (/ 1 10)))
 (1/3 0 -1/3)
 
+# 端が整数の区間、負の y、区間が0をまたぐ場合、不正確な引数。
+(list (rationalize 11/2 1/2) (rationalize 3/4 1/4) (rationalize -11/2 1/2) (rationalize 3/10 -1/10) (rationalize -1/10 1/2) (rationalize 7 0))
+(5 1 -5 1/3 0 7)
+
+(list (rationalize -0.3 1/10) (rationalize 3/10 0.1) (rationalize 0.5 -1.0) (rationalize 5.5 1/2))
+(-0.3333333333333333 0.3333333333333333 0.0 5.0)
+
+# 連分数の長い有理数。隣り合うフィボナッチ数の比 x は、距離 1/(3 a^2) の中で最も単純である。
+# 規模の大きい版は tests/scheme-slow/0441-rationalize-scale.txt にある。
+(let loop ((i 1) (a 1) (b 1)) (if (< i 100) (loop (+ i 1) b (+ a b)) (let ((x (/ b a)) (y (/ 1 (* 3 a a)))) (list (= x (rationalize x y)) (= (- x) (rationalize (- x) y)) (= x (rationalize x 0)) (rationalize x 1/1000)))))
+(#t #t #t 55/34)
+
 (rationalize 'a 1)
 error: 1:1: wrong type of argument to rationalize a 1

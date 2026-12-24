@@ -1,0 +1,9 @@
+# スライス 14c を規模で試す。`rationalize` は、連分数の項を整数の演算だけで求め、項ごとの約分も、
+# 途中の数のヒープへの確保もしない。隣り合うフィボナッチ数の比 x = F(n+1)/F(n) は、連分数の項が
+# ほとんど1で、桁数のわりに項数が最も多い。距離 1/(3 F(n)^2) の中では x 自身が最も単純である。
+# 実行に時間がかかるので `zig build test-scheme -Dslow=true` のときだけ走る
+# (docs/plans/0007-test-tiers.md)。同じ論理を小さい規模で通す双子が
+# tests/scheme/0441-expt-sqrt-rationalize.txt と src/num/power.zig の単体テストにある。
+
+(let loop ((i 1) (a 1) (b 1)) (if (< i 6000) (loop (+ i 1) b (+ a b)) (let ((x (/ b a)) (y (/ 1 (* 3 a a)))) (list (= x (rationalize x y)) (= (- x) (rationalize (- x) y)) (= x (rationalize x 0)) (rationalize x 1/1000)))))
+(#t #t #t 55/34)
