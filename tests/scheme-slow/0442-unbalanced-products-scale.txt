@@ -1,0 +1,10 @@
+# スライス 14b を規模で試す。40万桁と2万桁の積と、100万桁級の `expt`。実行に時間がかかるので
+# `zig build test-scheme -Dslow=true` のときだけ走る(docs/plans/0007-test-tiers.md)。同じ論理を
+# 小さい規模で通す双子が tests/scheme/0442-unbalanced-products.txt と src/num/bigint.zig の
+# 単体テストにある。
+
+(let* ((a (- (expt 7 470000) 1)) (b (- (expt 7 23500) 1)) (p (* a b))) (list (= p (+ (- (expt 7 493500) (expt 7 470000) (expt 7 23500)) 1)) (= p (* b a))))
+(#t #t)
+
+(= (expt 7 1180000) (* (expt 7 1000001) (expt 7 179999)))
+#t

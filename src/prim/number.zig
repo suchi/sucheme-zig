@@ -779,3 +779,34 @@ test "number->string in radix 10 is refused only below the room its text and its
         try std.testing.expect(written);
     }
 }
+
+test "a product of factors of unlike lengths is refused before it starts, or never falls back to the slow method" {
+    // 標準ライブラリの乗算は、一時領域を断られると、黙って学校式に切り替わる。断られたことは
+    // `external_refused` に残るので、結果が出たのに印があれば、切り替わっている。
+    var digits: [40000]u8 = undefined;
+    for (&digits, 0..) |*c, i| c.* = '1' + @as(u8, @intCast(i * i % 9));
+    for ([_][2]usize{ .{ 40000, 2000 }, .{ 40000, 30000 }, .{ 40000, 21000 }, .{ 3000, 40000 } }) |lengths| {
+        var heap = heap_mod.Heap.init(std.testing.allocator, .{});
+        defer heap.deinit();
+        const a = (try number.parse(&heap, digits[0..lengths[0]], 10)).?;
+        const b = (try number.parse(&heap, digits[0..lengths[1]], 10)).?;
+        const expected = try ops.apply(&heap, .mul, a, b);
+        // 積の約2倍の余地で、結果と試し取りが収まる。最初の1回だけ、断られる余地にする。
+        const product_bytes = expected.asBignum().?.limbs.len * @sizeOf(value.Limb);
+        var products: usize = 0;
+        for (0..41) |i| {
+            heap.options.limit = heap.held() + product_bytes * (i + 40) / 20;
+            if (i == 0) heap.options.limit = heap.held() + product_bytes * 3 / 2;
+            if (ops.apply(&heap, .mul, a, b)) |product| {
+                products += 1;
+                try std.testing.expect(!heap.external_refused);
+                try std.testing.expect(try ops.numEqual(&heap, product, expected));
+            } else |e| {
+                try std.testing.expectEqual(0, products);
+                try std.testing.expectEqual(error.HeapLimit, e);
+            }
+            try std.testing.expectEqual(0, heap.external);
+        }
+        try std.testing.expect(products > 30 and products < 41);
+    }
+}

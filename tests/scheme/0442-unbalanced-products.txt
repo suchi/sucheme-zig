@@ -1,0 +1,20 @@
+# スライス 14b: 長さの違う整数の積は、短い側と同じ長さの積に分ける。`expt` は、長い結果では、
+# 平方の繰り返しを同じ乗算で行う。切り替えの長さ(積は短い側が48限界値、64ビットで3072ビット。
+# 累乗は結果が350限界値、64ビットで22400ビット)の前後と、長さの比を変えて見る。
+# 規模の大きい版は tests/scheme-slow/0442-unbalanced-products-scale.txt にある。
+
+# (2^m - 1)(2^n - 1) を、2の累乗の和と差で作った値と比べる。どの桁上がりも端まで伝わる。
+(let loop ((ms '(3000 3072 3073 4600 4700 6144 6200 9300 20000 50000))) (cond ((null? ms) #t) ((let inner ((ns '(1 3072 3073 3200 6144 7000 21000))) (or (null? ns) (let ((a (expt 2 (car ms))) (b (expt 2 (car ns)))) (and (= (* (- a 1) (- b 1)) (- (+ (* a b) 1) a b)) (= (* (- 1 a) (- b 1)) (- (+ a b) (* a b) 1)) (inner (cdr ns)))))) (loop (cdr ms))) (else (car ms))))
+#t
+
+# 積を片方の因数で割ると、もう片方に戻る。
+(let ((a (- (expt 7 12000) 1)) (b (+ (expt 3 2500) 2))) (let ((p (* a b))) (list (= (quotient p b) a) (= (remainder (+ p 1) a) 1) (= p (* b a)))))
+(#t #t #t)
+
+# 10の累乗を、綴りから読んだ値と比べる。
+(let loop ((k 5800)) (cond ((> k 7000) #t) ((= (expt 10 k) (string->number (string-append "1" (make-string k #\0)))) (loop (+ k 37))) (else k)))
+#t
+
+# 指数の和は、累乗の積になる。底は、短い数、負の数、分数、長い数である。
+(let ((law (lambda (b m n) (= (expt b (+ m n)) (* (expt b m) (expt b n)))))) (list (law 3 16000 15001) (law -7 9000 3001) (law 5/3 9999 5002) (law (+ (expt 2 4000) 1) 5 4) (law 10 -7000 7001)))
+(#t #t #t #t #t)
