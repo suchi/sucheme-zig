@@ -242,7 +242,7 @@ fn logAbs(re: f64, im: f64) f64 {
 
 /// `log z1 / log z2`, for numbers of which at least one is not a non-negative real number.
 pub fn logBase(h: *Heap, z: Value, base: Value) Error!Value {
-    return fromC(h, (try logOf(h, z)).div(try logOf(h, base)));
+    return fromC(h, ops.divideInexact(try logOf(h, z), try logOf(h, base)));
 }
 
 /// `z1` raised to the power `z2`, for numbers of which at least one is complex, or the power is not
