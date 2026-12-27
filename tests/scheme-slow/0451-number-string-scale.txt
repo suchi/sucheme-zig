@@ -1,0 +1,14 @@
+# スライス 14a を規模で試す。100万桁級の整数の10進の書き出しは、値を10の累乗で上下に割って書き、
+# 長い除算は、ニュートン法の逆数を使う(ADR-0068)。`string->number` は10万桁までしか読まないので、
+# 読み直しは10万桁で見る。実行に時間がかかるので `zig build test-scheme -Dslow=true` のときだけ走る
+# (docs/plans/0007-test-tiers.md)。同じ論理を小さい規模で通す双子が
+# tests/scheme/0451-number-string-long.txt と src/num/bigint.zig の単体テストにある。
+
+(let ((k 1000000)) (list (string=? (number->string (- (expt 10 k) 1)) (make-string k #\9)) (string=? (number->string (expt 10 k)) (string-append "1" (make-string k #\0)))))
+(#t #t)
+
+(string-length (number->string (- (expt 7 1180000) 1)))
+997216
+
+(let* ((n (- (expt 7 118300) 1)) (d (number->string n))) (list (string-length d) (= n (string->number d)) (= (- n) (string->number (number->string (- n))))))
+(99976 #t #t)
