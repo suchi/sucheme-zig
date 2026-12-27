@@ -243,8 +243,9 @@ fn powByMul(gpa: Allocator, base: Const, e: u32) Error!Managed {
 ///
 /// 4分の1は、測った値から選んだ。平方で2つの方法が同じ速さになる、0でない限界値の割合は、
 /// 60 限界値で約6割、200 から 1000 で約3分の1、5000 で約15%、25000 で約8%である。長い値では
-/// 4分の1でも学校式の方が遅い(25000 限界値で約2.6倍)が、標準ライブラリの累乗は平方をすべて
-/// 学校式で行うので、それより遅くはならない。
+/// 4分の1でも学校式の方が遅い(25000 限界値で約2.6倍)。値は、0でない限界値を均等に散らして、
+/// 一般の学校式で測った。平方には、標準ライブラリの累乗と同じ、平方専用の学校式を使うので、
+/// 標準ライブラリの累乗だけで計算していたときより、平方が遅くなることはない。
 fn mulForPow(gpa: Allocator, a: Const, b: Const) Error!Managed {
     const shorter = if (a.limbs.len < b.limbs.len) a.limbs else b.limbs;
     const nonzero = shorter.len - std.mem.countScalar(Limb, shorter, 0);
@@ -252,10 +253,20 @@ fn mulForPow(gpa: Allocator, a: Const, b: Const) Error!Managed {
 }
 
 /// `a * b` by the schoolbook method alone.
+///
+/// Why: 同じ値どうしの積は、平方専用の計算にする。掛け算が約半分で済み、0でない限界値が上位に
+/// 固まっていると、さらに少ない(25000 限界値の上位の12分の1だけが0でない平方で、約20倍の差)。
+/// 専用の計算は、結果の領域が1限界値多く要る。
 fn schoolbook(gpa: Allocator, a: Const, b: Const) Error!Managed {
-    var r = try zeroed(gpa, a.limbs.len + b.limbs.len);
+    const square = a.limbs.ptr == b.limbs.ptr and a.limbs.len == b.limbs.len;
+    var r = try zeroed(gpa, a.limbs.len + b.limbs.len + @intFromBool(square));
     var m = r.toMutable();
-    m.mulNoAlias(a, b, null);
+    if (square) {
+        m.sqrNoAlias(a, null);
+        m.positive = a.positive == b.positive;
+    } else {
+        m.mulNoAlias(a, b, null);
+    }
     finish(&r, m);
     return r;
 }
@@ -293,7 +304,8 @@ pub fn sqrt(gpa: Allocator, a: Const) Error!Managed {
 /// The number of limbs of a power up to which the standard library computes it.
 ///
 /// Why: 7の累乗で測ると(2026-12-27)、350 限界値までは標準ライブラリの方が速く、700 限界値では
-/// 同じ速さで、それより長いと `mul` を通す方が速い。
+/// 同じ速さで、それより長いと `mul` を通す方が速い。下位に0が並ぶ10の累乗では、境目がもっと長い
+/// (`10^50000` で約15%遅く、`10^100000` で速い。2026-12-28)が、差は0.1ミリ秒以下である。
 const pow_split_limbs = 350;
 
 /// 0、1、-1 のいずれか。
@@ -1352,7 +1364,39 @@ test "pow of long results agrees with the standard library, in no more room than
     }
     // 両端の限界値だけが0でない底。途中の値も0が多い。
     @memset(storage[1..59], 0);
-    try powChecks(.{ .limbs = storage[0..60], .positive = true }, &.{ 2, 3, 40, 41 });
+    const sparse: Const = .{ .limbs = storage[0..60], .positive = true };
+    try powChecks(sparse, &.{ 2, 3, 40, 41 });
+    // 0の多い値は、平方も、底を掛ける積も学校式で計算する。Karatsuba 法なら、段ごとに確保する。
+    // 両端を1にするのは、途中の値の0を多く保つためである。
+    storage[0] = 1;
+    storage[59] = 1;
+    var limited: Limited = .{ .limit = std.math.maxInt(usize) };
+    var power = try pow(limited.allocator(), sparse, 41);
+    defer power.deinit();
+    try testing.expect(limited.grants < 10);
+}
+
+test "schoolbook squares and multiplies in the room of the result alone" {
+    var prng: std.Random.DefaultPrng = .init(0x14b_0004);
+    var storage: [140]Limb = undefined;
+    for ([_]Shape{ .random, .largest, .gap }) |shape| for ([_]usize{ 1, 2, 60, 70 }) |len| {
+        fillLimbs(prng.random(), storage[0..len], shape);
+        @memcpy(storage[70..][0..len], storage[0..len]);
+        const a: Const = .{ .limbs = storage[0..len], .positive = false };
+        // 同じ値の写しとの積は、平方専用の計算を通らない。
+        const copy: Const = .{ .limbs = storage[70..][0..len], .positive = false };
+        var expected = try schoolbook(tgpa, a, copy);
+        defer expected.deinit();
+        for ([_]Const{ a, a.negate() }) |b| {
+            // 標準ライブラリの整数は、少なくとも4限界値を確保する。
+            var limited: Limited = .{ .limit = @max(4, 2 * len + 1) * @sizeOf(Limb) };
+            var product = try schoolbook(limited.allocator(), a, b);
+            defer product.deinit();
+            try expectNormalized(product);
+            try testing.expectEqual(b.positive, !product.isPositive());
+            try testing.expect(product.toConst().eqlAbs(expected.toConst()));
+        }
+    };
 }
 
 test "mulForPow uses the schoolbook method only when a quarter of the shorter factor or less is not zero" {
