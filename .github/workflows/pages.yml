@@ -76,7 +76,7 @@ jobs:
       # Why: 上げるのは、`site` の中身である。この action は、`.` で始まる名前と
       # `.git`、`.github` を除く(action.yml の既定の `include-hidden-files: false`)。
       # `web/` に該当するファイルは無い。ファイルが無いときは、この action が失敗する。
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site
 
