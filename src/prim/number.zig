@@ -791,12 +791,11 @@ test "a product of factors of unlike lengths is refused before it starts, or nev
         const a = (try number.parse(&heap, digits[0..lengths[0]], 10)).?;
         const b = (try number.parse(&heap, digits[0..lengths[1]], 10)).?;
         const expected = try ops.apply(&heap, .mul, a, b);
-        // 積の約2倍の余地で、結果と試し取りが収まる。最初の1回だけ、断られる余地にする。
+        // 積の約2倍の余地で、結果と試し取りが収まる。その前後の、1.5倍から3.5倍を試す。
         const product_bytes = expected.asBignum().?.limbs.len * @sizeOf(value.Limb);
         var products: usize = 0;
         for (0..41) |i| {
-            heap.options.limit = heap.held() + product_bytes * (i + 40) / 20;
-            if (i == 0) heap.options.limit = heap.held() + product_bytes * 3 / 2;
+            heap.options.limit = heap.held() + product_bytes * (i + 30) / 20;
             if (ops.apply(&heap, .mul, a, b)) |product| {
                 products += 1;
                 try std.testing.expect(!heap.external_refused);
@@ -807,6 +806,28 @@ test "a product of factors of unlike lengths is refused before it starts, or nev
             }
             try std.testing.expectEqual(0, heap.external);
         }
-        try std.testing.expect(products > 30 and products < 41);
+        try std.testing.expect(products > 20 and products <= 31);
     }
+}
+
+test "expt with garbage left on the heap still gives the power, by the method that takes less room" {
+    var heap = heap_mod.Heap.init(std.testing.allocator, .{});
+    defer heap.deinit();
+    const services: Services = .{ .heap = &heap, .scratch = std.testing.allocator };
+    const args = [_]Value{ .fromFixnum(7), .fromFixnum(100_000) };
+    const expected = try exptOf(&services, &args);
+    // 結果の見積り(7は3ビット)。`mul` を通す方法は約2.5倍、標準ライブラリの方法は約2倍を使う。
+    const estimate = 3 * 100_000 / 8;
+    heap.options.limit = heap.held() + estimate * 27 / 10;
+    const fast = try exptOf(&services, &args);
+    try std.testing.expect(!heap.external_refused);
+    try std.testing.expect(try ops.numEqual(&heap, expected, fast));
+    // 上の結果もごみになって残っている。その分を除いた余地を、ごみが無いときの同じ上限にする。
+    heap.options.limit = heap.held() + estimate * 27 / 10;
+    _ = try heap.createBytevector(&@as([estimate / 2]u8, @splat(0)));
+    // 切り替わったことは、断られた印で分かる。
+    const slow = try exptOf(&services, &args);
+    try std.testing.expect(heap.external_refused);
+    try std.testing.expect(try ops.numEqual(&heap, expected, slow));
+    try std.testing.expectEqual(0, heap.external);
 }

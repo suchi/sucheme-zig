@@ -35,8 +35,8 @@ pub const Error = ops.Error || error{WrongType};
 /// 底に対する整数でない指数は、`exp(z2 log z1)` で計算する(`complex.expt`)。
 ///
 /// 結果が上限を超える正確なべき乗は、`HeapLimit` である。確保の前に大きさを見積もるので、
-/// `(expt 2 (expt 10 12))` で長い計算を続けない。断るのはメモリの上限だけで、上限に収まる
-/// 範囲の時間は、結果の桁数の約2乗で伸びる(docs/design/open-questions.md)。
+/// `(expt 2 (expt 10 12))` で長い計算を続けない。断るのはメモリの上限だけで、時間の
+/// 上限は無い。上限の近くでは、時間が結果の桁数の約2乗で伸びる方法に切り替わる(`bigint.pow`)。
 pub fn expt(h: *Heap, base: Value, exponent: Value) Error!Value {
     std.debug.assert(number.isNumber(base) and number.isNumber(exponent));
     if (exponent.asFixnum()) |n| if (n == 0) {
