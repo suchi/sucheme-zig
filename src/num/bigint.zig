@@ -761,6 +761,9 @@ pub fn limbsForPow(base: Const, exponent: u64) ?usize {
     if (exponent == 0 or isUnit(base)) return 1;
     if (exponent > std.math.maxInt(u32)) return null;
     const bits = std.math.mul(usize, base.bitCountAbs(), @intCast(exponent)) catch return null;
+    // `pow` が使う `calcPowLimbsBufferLen` は、限界値の数に切り上げるために `limb_bits - 1` を
+    // 足す。足してあふれる大きさは計算できない(32ビットの `usize` で `2^2147483647` が当たる)。
+    _ = std.math.add(usize, bits, limb_bits - 1) catch return null;
     return bits / limb_bits + 1;
 }
 
@@ -1493,6 +1496,12 @@ test "limbsForPow is an upper bound and reports what pow cannot compute" {
     const max_exp = std.math.maxInt(u32);
     const expected: ?usize = if (@sizeOf(usize) == 8) 129 * max_exp / limb_bits + 1 else null;
     try testing.expectEqual(expected, limbsForPow(wide.toConst(), max_exp));
+
+    // 32ビットの `usize` では、ビット数 × 指数が収まっても、限界値の数への切り上げであふれる
+    // ことがある。2 のビット数は2なので、積は `2^32 - 32` と `2^32 - 30` である。
+    const two: Const = .{ .limbs = &.{2}, .positive = true };
+    try testing.expect(limbsForPow(two, (1 << 31) - 16) != null);
+    try testing.expectEqual(@sizeOf(usize) == 8, limbsForPow(two, (1 << 31) - 15) != null);
 
     var one = try fromInt(1);
     defer one.deinit();
