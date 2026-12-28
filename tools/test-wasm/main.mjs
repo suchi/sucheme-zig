@@ -659,6 +659,16 @@ test("init with a small heap limit makes a deep recursion run out of heap", () =
   assert.deepEqual(control.run(deep_recursion), [OK, "10000\n"]);
 });
 
+// 結果の大きさの見積りが 2^32 の手前にある累乗。32ビットの計算があふれて trap しない。
+test("a power whose size nearly fills 32 bits is refused, not a trap", () => {
+  const h = instantiate().init();
+  for (const exponent of [2147483600, 2147483632, 2147483633, 2147483647, 2147483648]) {
+    const [status, text] = h.run(`(expt 2 ${exponent})`);
+    assert.equal(status, SCHEME_ERROR);
+    assert.match(text, /heap limit exceeded/);
+  }
+});
+
 // 初期化は標準ライブラリを読み込み、その分も上限に計上される。入りきらない上限は、-7(この上限では
 // 初期化できない)になり、同じ上限での再試行も同じ結果になる。
 test("init with a limit too small for the standard libraries returns not enough memory", () => {

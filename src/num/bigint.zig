@@ -79,22 +79,59 @@ pub fn sub(gpa: Allocator, a: Const, b: Const) Error!Managed {
 /// 2026-10-23 の独立レビュー)。そこで、先頭の段の一時領域(2つの因数の桁数の和に収まる)を
 /// 先に試し取りして、断られたら計算の前に `OutOfMemory` にする。
 ///
-/// 保証するのは先頭の段の分だけである。因数の桁数が偏ると、再帰の入れ子の段の一時領域の
-/// 合計が桁数の和を超える(2026-10-23 の独立レビューの測定では、10万桁と1万桁で、一時領域の
-/// 最大が約74万桁で、和の約6.7倍)。入れ子の段が断られたら、その部分積だけが標準ライブラリの
-/// 学校式に切り替わる。結果は正しく、測定した遅さは小さかった(3万桁と2万桁で、約417ミリ秒対
-/// 約315ミリ秒)。釣り合った因数(2万桁どうし)では、一時領域は桁数の和に収まる。
+/// 因数の桁数が偏ると、標準ライブラリの再帰は、長い側を短くしないまま段を重ねるので、一時領域の
+/// 合計が桁数の和を超える(51906 限界値と 1038 限界値で、和の約4.8倍。2026-12-27 の測定)。
+/// そこで、長さの違う積は、長さの等しい積に分ける(`mulInto`)。長さの等しい積の一時領域は
+/// 桁数の和に収まり、分けた積の作業領域も、上の試し取りに収まる。
+///
+/// 残る例外が1つある。標準ライブラリは、値を半分に分けたとき、上位の0の限界値を除く。限界値の
+/// 単位で長い0の並びを含む値では、長さの等しい積の中でも長さが偏り、一時領域が断られて、その
+/// 部分積だけが学校式に切り替わることがある。結果は正しい。
 pub fn mul(gpa: Allocator, a: Const, b: Const) Error!Managed {
-    var r = try zeroed(gpa, a.limbs.len + b.limbs.len);
+    const len = a.limbs.len + b.limbs.len;
+    var r = try zeroed(gpa, len);
     errdefer r.deinit();
-    if (@min(a.limbs.len, b.limbs.len) > karatsuba_threshold) {
-        const probe = try gpa.alloc(Limb, a.limbs.len + b.limbs.len + karatsuba_slack);
-        gpa.free(probe);
-    }
     var m = r.toMutable();
-    m.mulNoAlias(a, b, gpa);
+    if (@min(a.limbs.len, b.limbs.len) > karatsuba_threshold) {
+        try ensureRoom(gpa, len + karatsuba_slack);
+        try mulInto(gpa, r.limbs[0..len], a.limbs, b.limbs);
+        m.normalize(len);
+        m.positive = a.positive == b.positive;
+    } else {
+        m.mulNoAlias(a, b, null);
+    }
     finish(&r, m);
     return r;
+}
+
+/// Writes `a * b` over the whole of `r`, whose length is the sum of the factors' lengths.
+///
+/// 長い側を、短い側と同じ長さに分け、部分積を下から順に `r` へ書く。次の部分積は、前の部分積の
+/// 上の半分(短い側と同じ長さ)と重なるので、重なる分を控えてから書き、控えを足す。余りの部分は、
+/// 長短を入れ替えて同じことをする。
+///
+/// 作業領域は、2つの因数の長さの和(と `karatsuba_slack`)に収まる。短い側の長さを n とすると、
+/// 最初の積(長さ n どうし)には 2n が要る。そのあとの長さ p(n 以下)の部分の積には、控えの n と、
+/// 積の n+p が要る。長い側は n+p 以上なので、どちらも和を超えない。
+fn mulInto(gpa: Allocator, r: []Limb, a: []const Limb, b: []const Limb) Error!void {
+    const long, const short = if (a.len >= b.len) .{ a, b } else .{ b, a };
+    std.debug.assert(r.len == long.len + short.len);
+    if (short.len <= karatsuba_threshold or long.len == short.len) {
+        var m: std.math.big.int.Mutable = .{ .limbs = r, .positive = true, .len = r.len };
+        m.mulNoAlias(.{ .limbs = long, .positive = true }, .{ .limbs = short, .positive = true }, gpa);
+        return;
+    }
+    try mulInto(gpa, r[0 .. 2 * short.len], long[0..short.len], short);
+    const overlap = try gpa.alloc(Limb, short.len);
+    defer gpa.free(overlap);
+    var i = short.len;
+    while (i < long.len) : (i += short.len) {
+        const part = long[i..@min(i + short.len, long.len)];
+        const product = r[i..][0 .. part.len + short.len];
+        @memcpy(overlap, product[0..short.len]);
+        try mulInto(gpa, product, part, short);
+        addLimbs(product, overlap);
+    }
 }
 
 /// Returns the quotient and the remainder of `a / b`.
@@ -141,10 +178,22 @@ pub fn gcd(gpa: Allocator, a: Const, b: Const) Error!Managed {
 /// 0、1、-1 の底は、どんな指数でも計算できる。それ以外の底は、`limbsForPow` が
 /// null を返さない指数に限る(u32 に収まる指数)。
 ///
-/// 確保は、結果用と作業用に、同じ大きさ(std の `calcPowLimbsBufferLen`)を取る。
-/// 作業用は返る前に解放するが、ピークは結果の大きさ(`limbsForPow`)の約2倍になる。
-/// 上限との照合に `limbsForPow` だけを使う呼び出し側(4d、4e)は、ピークの分を
-/// 見込むこと。
+/// 結果が `pow_split_limbs` を超える見込みなら、`mul` を通す平方の繰り返しで計算する
+/// (`powByMul`)。標準ライブラリの累乗は、平方を学校式だけで行うので、時間が結果の桁数の2乗で
+/// 伸びる(7の累乗で、結果の長さが2倍になると約4.2倍。2026-12-27 の測定)。
+///
+/// 確保のピークは、結果の大きさ(`limbsForPow`)の約2.5倍、底が `karatsuba_threshold` より長い
+/// ときは約3倍になる。その領域が断られたら、標準ライブラリの累乗に切り替える。結果用と作業用に
+/// 同じ大きさ(std の `calcPowLimbsBufferLen`)を取り、ピークは約2倍で済む。
+/// 上限との照合に `limbsForPow` だけを使う呼び出し側(4d、4e)は、2倍の分を見込むこと。
+///
+/// Why: 切り替えずに断ると、これまで計算できた累乗が、上限の近くで断られるようになる。
+/// 切り替えたときの時間は、これまでと同じである。切り替えは、上限までの残りだけで決まる。
+/// 回収できるごみが残っていて残りが足りないときも、GC を試さずに切り替わる(GC は、機械の
+/// ステップの境目だけで走る。ADR-0031)。既定の上限(256 MiB)では、結果の見積りが約5.3 MiB を
+/// 超えるときだけ起こりうる(計算上の値で、測っていない)。断られたら GC を要求して手続きを
+/// 呼び直す案は、機械の変更が要るので見送った(docs/design/open-questions.md)。切り替えたあとで
+/// ホストのメモリが尽きると、誤りは上限の超過(`HeapLimit`)として報告されることがある。
 pub fn pow(gpa: Allocator, base: Const, exponent: u64) Error!Managed {
     if (exponent == 0 or isUnit(base)) {
         // 0^0 = 1、0^n = 0、1^n = 1、(-1)^n = ±1。std の pow は指数を u32 で受け取る。
@@ -154,6 +203,76 @@ pub fn pow(gpa: Allocator, base: Const, exponent: u64) Error!Managed {
     }
     std.debug.assert(limbsForPow(base, exponent) != null);
     const e: u32 = @intCast(exponent);
+    const needed = std.math.big.int.calcPowLimbsBufferLen(base.bitCountAbs(), e);
+    if (needed > pow_split_limbs) {
+        const extra = if (base.limbs.len > karatsuba_threshold) needed else needed / 2;
+        if (ensureRoom(gpa, 2 * needed + extra + karatsuba_slack)) |_| {
+            return powByMul(gpa, base, e);
+        } else |_| {}
+    }
+    return powStandard(gpa, base, e);
+}
+
+/// `pow` by repeated squaring through `mul`, from the top bit of the exponent down.
+///
+/// 結果が `pow_split_limbs` に収まる間の、指数の上の桁の分は、標準ライブラリで計算する。
+fn powByMul(gpa: Allocator, base: Const, e: u32) Error!Managed {
+    const bits = base.bitCountAbs();
+    var rest: u5 = 0;
+    while (e >> rest > 1 and std.math.big.int.calcPowLimbsBufferLen(bits, e >> rest) > pow_split_limbs) rest += 1;
+    var r = try powStandard(gpa, base, e >> rest);
+    errdefer r.deinit();
+    while (rest > 0) {
+        rest -= 1;
+        const square = try mulForPow(gpa, r.toConst(), r.toConst());
+        r.deinit();
+        r = square;
+        if ((e >> rest) & 1 == 1) {
+            const product = try mulForPow(gpa, r.toConst(), base);
+            r.deinit();
+            r = product;
+        }
+    }
+    return r;
+}
+
+/// `a * b`, by the schoolbook method when most limbs of the shorter factor are zero.
+///
+/// Why: 標準ライブラリの学校式は、短い側の0の限界値を飛ばすので、`2^640000 + 1` のような0の
+/// 多い底の累乗では、Karatsuba 法より大幅に速い(30乗で約12ミリ秒対約250ミリ秒。2026-12-28)。
+///
+/// 4分の1は、測った値から選んだ。平方で2つの方法が同じ速さになる、0でない限界値の割合は、
+/// 60 限界値で約6割、200 から 1000 で約3分の1、5000 で約15%、25000 で約8%である。長い値では
+/// 4分の1でも学校式の方が遅い(25000 限界値で約2.6倍)。値は、0でない限界値を均等に散らして、
+/// 一般の学校式で測った。平方には、標準ライブラリの累乗と同じ、平方専用の学校式を使うので、
+/// 標準ライブラリの累乗だけで計算していたときより、平方が遅くなることはない。
+fn mulForPow(gpa: Allocator, a: Const, b: Const) Error!Managed {
+    const shorter = if (a.limbs.len < b.limbs.len) a.limbs else b.limbs;
+    const nonzero = shorter.len - std.mem.countScalar(Limb, shorter, 0);
+    return if (nonzero <= shorter.len / 4) schoolbook(gpa, a, b) else mul(gpa, a, b);
+}
+
+/// `a * b` by the schoolbook method alone.
+///
+/// Why: 同じ値どうしの積は、平方専用の計算にする。掛け算が約半分で済み、0でない限界値が上位に
+/// 固まっていると、さらに少ない(25000 限界値の上位の12分の1だけが0でない平方で、約20倍の差)。
+/// 専用の計算は、結果の領域が1限界値多く要る。
+fn schoolbook(gpa: Allocator, a: Const, b: Const) Error!Managed {
+    const square = a.limbs.ptr == b.limbs.ptr and a.limbs.len == b.limbs.len;
+    var r = try zeroed(gpa, a.limbs.len + b.limbs.len + @intFromBool(square));
+    var m = r.toMutable();
+    if (square) {
+        m.sqrNoAlias(a, null);
+        m.positive = a.positive == b.positive;
+    } else {
+        m.mulNoAlias(a, b, null);
+    }
+    finish(&r, m);
+    return r;
+}
+
+/// `pow` by the standard library.
+fn powStandard(gpa: Allocator, base: Const, e: u32) Error!Managed {
     const needed = std.math.big.int.calcPowLimbsBufferLen(base.bitCountAbs(), e);
     var r = try zeroed(gpa, @max(needed, base.limbs.len));
     errdefer r.deinit();
@@ -181,6 +300,13 @@ pub fn sqrt(gpa: Allocator, a: Const) Error!Managed {
     finish(&r, m);
     return r;
 }
+
+/// The number of limbs of a power up to which the standard library computes it.
+///
+/// Why: 7の累乗で測ると(2026-12-27)、350 限界値までは標準ライブラリの方が速く、700 限界値では
+/// 同じ速さで、それより長いと `mul` を通す方が速い。下位に0が並ぶ10の累乗では、境目がもっと長い
+/// (`10^50000` で約15%遅く、`10^100000` で速い。2026-12-28)が、差は0.1ミリ秒以下である。
+const pow_split_limbs = 350;
 
 /// 0、1、-1 のいずれか。
 fn isUnit(a: Const) bool {
@@ -585,6 +711,24 @@ fn subtractLimbs(r: []Limb, a: []const Limb) Limb {
     return borrow;
 }
 
+/// `r` に、`r` より長くない `a` を足す。和は `r` に収まる。
+fn addLimbs(r: []Limb, a: []const Limb) void {
+    var carry: Limb = 0;
+    for (r[0..a.len], a) |*x, y| {
+        const first = @addWithOverflow(x.*, y);
+        const second = @addWithOverflow(first[0], carry);
+        x.* = second[0];
+        carry = first[1] | second[1];
+    }
+    for (r[a.len..]) |*x| {
+        if (carry == 0) break;
+        const sum = @addWithOverflow(x.*, carry);
+        x.* = sum[0];
+        carry = sum[1];
+    }
+    std.debug.assert(carry == 0);
+}
+
 /// `limbs` を、`B^limbs.len` を法とする符号を替えた値に置き換える。
 fn negateLimbs(limbs: []Limb) void {
     var carry: Limb = 1;
@@ -658,6 +802,9 @@ pub fn limbsForPow(base: Const, exponent: u64) ?usize {
     if (exponent == 0 or isUnit(base)) return 1;
     if (exponent > std.math.maxInt(u32)) return null;
     const bits = std.math.mul(usize, base.bitCountAbs(), @intCast(exponent)) catch return null;
+    // `pow` が使う `calcPowLimbsBufferLen` は、限界値の数に切り上げるために `limb_bits - 1` を
+    // 足す。足してあふれる大きさは計算できない(32ビットの `usize` で `2^2147483647` が当たる)。
+    _ = std.math.add(usize, bits, limb_bits - 1) catch return null;
     return bits / limb_bits + 1;
 }
 
@@ -793,6 +940,94 @@ test "mul asks for the whole probe, and only when the shorter factor is long eno
         defer product.deinit();
         try std.testing.expectEqual(110, product.len());
     }
+}
+
+/// Random limbs, all bits set, or random limbs with zeros in the middle half.
+const Shape = enum { random, largest, gap };
+
+/// `limbs` を、`shape` の値で埋める。最上位の限界値は0でない。
+fn fillLimbs(rand: std.Random, limbs: []Limb, shape: Shape) void {
+    rand.bytes(std.mem.sliceAsBytes(limbs));
+    if (shape == .largest) @memset(limbs, std.math.maxInt(Limb));
+    if (shape == .gap) @memset(limbs[limbs.len / 4 .. limbs.len - limbs.len / 4], 0);
+    limbs[limbs.len - 1] |= 1;
+}
+
+/// 長さの組の全部で、積が学校式と一致し、試し取りの大きさがちょうど通る上限では、途中で一度も
+/// 断られない。
+fn unbalancedProductChecks(lengths: []const usize) !void {
+    var prng: std.Random.DefaultPrng = .init(0x14b_0001);
+    const rand = prng.random();
+    const storage = try tgpa.alloc(Limb, 2 * std.mem.max(usize, lengths));
+    defer tgpa.free(storage);
+    for (lengths) |m| for (lengths) |n| for (std.enums.values(Shape)) |shape| {
+        fillLimbs(rand, storage[0..m], shape);
+        fillLimbs(rand, storage[m..][0..n], shape);
+        const a: Const = .{ .limbs = storage[0..m], .positive = false };
+        const b: Const = .{ .limbs = storage[m..][0..n], .positive = true };
+        var expected = try schoolbook(tgpa, a, b);
+        defer expected.deinit();
+        var limited: Limited = .{ .limit = (2 * (m + n) + karatsuba_slack) * @sizeOf(Limb) };
+        var product = try mul(limited.allocator(), a, b);
+        defer product.deinit();
+        try expectNormalized(product);
+        try testing.expect(product.toConst().eql(expected.toConst()));
+        // 途中に0が並ぶ値では、標準ライブラリが、分けた値の上位の0を除くので、釣り合った積の
+        // 中でも長さが偏り、断られることがある。
+        if (shape != .gap) try testing.expectEqual(0, limited.refusals);
+        if (@min(m, n) > karatsuba_threshold) {
+            // 1バイトでも足りなければ、計算の前に断る。
+            var under: Limited = .{ .limit = limited.limit - 1 };
+            try testing.expectError(error.OutOfMemory, mul(under.allocator(), a, b));
+            // 結果、試し取り、控えのほかに、平衡な積のそれぞれが一時領域を確保する。学校式に
+            // 切り替わっていれば、確保はこれより少ない。
+            const blocks = @max(m, n) / @min(m, n);
+            if (shape != .gap) try testing.expect(limited.grants >= 2 + blocks + @intFromBool(m != n));
+        }
+    };
+}
+
+test "addLimbs carries through the limbs above the shorter number" {
+    const top = std.math.maxInt(Limb);
+    var r = [_]Limb{ top, top, top, top, 5, 6 };
+    addLimbs(&r, &.{ 1, 0 });
+    try testing.expectEqualSlices(Limb, &.{ 0, 0, 0, 0, 6, 6 }, &r);
+    // 桁上がりを足すだけで繰り上がる限界値と、2つの和で繰り上がる限界値。
+    var s = [_]Limb{ top, 0, 7 };
+    addLimbs(&s, &.{ top, top });
+    try testing.expectEqualSlices(Limb, &.{ top - 1, 0, 8 }, &s);
+}
+
+test "products of factors of unlike lengths agree with the schoolbook method, and stay in the room asked for" {
+    try unbalancedProductChecks(&.{ 1, 2, 47, 48, 49, 50, 73, 74, 75, 96, 97, 98, 99, 146, 147, 148, 200, 333 });
+}
+
+test "products of long factors of unlike lengths agree with the schoolbook method" {
+    try tier.slow();
+    try unbalancedProductChecks(&.{ 49, 500, 749, 750, 751, 999, 1000, 1001, 1499, 1500, 1501, 1999, 2000, 2001, 7300 });
+}
+
+test "a product refused at any point leaves nothing behind" {
+    var prng: std.Random.DefaultPrng = .init(0x14b_0002);
+    var storage: [400]Limb = undefined;
+    fillLimbs(prng.random(), storage[0..250], .random);
+    fillLimbs(prng.random(), storage[250..], .random);
+    const a: Const = .{ .limbs = storage[0..250], .positive = true };
+    const b: Const = .{ .limbs = storage[250..], .positive = true };
+    var expected = try schoolbook(tgpa, a, b);
+    defer expected.deinit();
+    var refused: usize = 0;
+    for (0..1000) |i| {
+        var failing = testing.FailingAllocator.init(tgpa, .{ .fail_index = i });
+        if (mul(failing.allocator(), a, b)) |p| {
+            var product = p;
+            defer product.deinit();
+            try testing.expect(product.toConst().eql(expected.toConst()));
+            if (!failing.has_induced_failure) break;
+        } else |_| refused += 1;
+    } else return error.TestUnexpectedResult;
+    // 結果、試し取り、足し込みの控え。
+    try testing.expect(refused >= 3);
 }
 
 test "add, sub, mul, divide and gcd agree with i128 on the edge values" {
@@ -1054,6 +1289,137 @@ test "pow of a multi-limb base equals repeated multiplication" {
     }
 }
 
+/// `base` to the power `e` by the standard library alone.
+fn standardPow(gpa: Allocator, base: Const, e: u32) !Managed {
+    const needed = std.math.big.int.calcPowLimbsBufferLen(base.bitCountAbs(), e);
+    var r = try zeroed(gpa, needed);
+    errdefer r.deinit();
+    const scratch = try gpa.alloc(Limb, needed);
+    defer gpa.free(scratch);
+    var m = r.toMutable();
+    m.pow(base, e, scratch);
+    finish(&r, m);
+    return r;
+}
+
+/// 標準ライブラリの累乗と一致する。標準ライブラリの方法で足りた上限なら計算でき、上限に余裕が
+/// あれば、長い結果は `mul` を通して作る。
+fn powChecks(base: Const, exponents: []const u32) !void {
+    for (exponents) |e| {
+        var standard: Limited = .{ .limit = std.math.maxInt(usize) };
+        var expected = try standardPow(standard.allocator(), base, e);
+        defer expected.deinit();
+        var free: Limited = .{ .limit = std.math.maxInt(usize) };
+        var tight: Limited = .{ .limit = standard.peak };
+        for ([_]*Limited{ &free, &tight }) |limited| {
+            var p = try pow(limited.allocator(), base, e);
+            defer p.deinit();
+            try expectNormalized(p);
+            try testing.expect(p.toConst().eql(expected.toConst()));
+        }
+        // 試し取りの大きさが、そのあとのピークに足りる。
+        if (free.grants > 2) try testing.expect(free.peak <= free.first);
+        try testing.expectEqual(expected.len() > 2 * pow_split_limbs, free.grants > 2);
+        // 短い底では、試し取りは標準ライブラリのピーク(結果の2倍)の約1.25倍までである。
+        // 大きすぎると、上限の近くで標準ライブラリの方法に戻る範囲が広がる。
+        if (free.grants > 2 and base.limbs.len <= karatsuba_threshold) {
+            try testing.expect(free.first <= standard.peak / 4 * 5 + 2 * karatsuba_slack * @sizeOf(Limb));
+            // 平方の Karatsuba 法は、段ごとに一時領域を確保する。学校式だけなら、確保は10回に届かない。
+            try testing.expect(free.grants > 30);
+        }
+    }
+}
+
+test "pow of a long result refused at any point leaves nothing behind" {
+    const seven = [_]Limb{7};
+    const base: Const = .{ .limbs = &seven, .positive = true };
+    const e = 4 * pow_split_limbs * limb_bits / 3 + 1;
+    var refused: usize = 0;
+    for (0..1000) |i| {
+        var failing = testing.FailingAllocator.init(tgpa, .{ .fail_index = i });
+        if (pow(failing.allocator(), base, e)) |p| {
+            var power = p;
+            power.deinit();
+            if (!failing.has_induced_failure) break;
+        } else |_| refused += 1;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(refused > 3);
+}
+
+test "pow of long results agrees with the standard library, in no more room than it took" {
+    for ([_]Limb{ 3, 7, 10, 255, std.math.maxInt(Limb) }) |v| {
+        const limbs = [_]Limb{v};
+        const per_limb = (limb_bits - 1) / @as(usize, std.math.log2_int(Limb, v));
+        const base: Const = .{ .limbs = &limbs, .positive = v != 7 };
+        const long: u32 = @intCast(3 * pow_split_limbs * per_limb);
+        try powChecks(base, &.{ 1, 2, 3, 100, long, long + 1, long | 0xff });
+    }
+    // 長い底では、底を掛ける積も Karatsuba 法になる。
+    var prng: std.Random.DefaultPrng = .init(0x14b_0003);
+    var storage: [pow_split_limbs + 60]Limb = undefined;
+    for ([_]usize{ 2, karatsuba_threshold, karatsuba_threshold + 1, 60, pow_split_limbs + 60 }) |len| {
+        fillLimbs(prng.random(), storage[0..len], .random);
+        const e: u32 = @intCast(3 * pow_split_limbs / len + 1);
+        try powChecks(.{ .limbs = storage[0..len], .positive = false }, &.{ 2, 3, e, e + 1 });
+    }
+    // 両端の限界値だけが0でない底。途中の値も0が多い。
+    @memset(storage[1..59], 0);
+    const sparse: Const = .{ .limbs = storage[0..60], .positive = true };
+    try powChecks(sparse, &.{ 2, 3, 40, 41 });
+    // 0の多い値は、平方も、底を掛ける積も学校式で計算する。Karatsuba 法なら、段ごとに確保する。
+    // 両端を1にするのは、途中の値の0を多く保つためである。
+    storage[0] = 1;
+    storage[59] = 1;
+    var limited: Limited = .{ .limit = std.math.maxInt(usize) };
+    var power = try pow(limited.allocator(), sparse, 41);
+    defer power.deinit();
+    try testing.expect(limited.grants < 10);
+}
+
+test "schoolbook squares and multiplies in the room of the result alone" {
+    var prng: std.Random.DefaultPrng = .init(0x14b_0004);
+    var storage: [140]Limb = undefined;
+    for ([_]Shape{ .random, .largest, .gap }) |shape| for ([_]usize{ 1, 2, 60, 70 }) |len| {
+        fillLimbs(prng.random(), storage[0..len], shape);
+        @memcpy(storage[70..][0..len], storage[0..len]);
+        const a: Const = .{ .limbs = storage[0..len], .positive = false };
+        // 同じ値の写しとの積は、平方専用の計算を通らない。
+        const copy: Const = .{ .limbs = storage[70..][0..len], .positive = false };
+        var expected = try schoolbook(tgpa, a, copy);
+        defer expected.deinit();
+        for ([_]Const{ a, a.negate() }) |b| {
+            // 標準ライブラリの整数は、少なくとも4限界値を確保する。
+            var limited: Limited = .{ .limit = @max(4, 2 * len + 1) * @sizeOf(Limb) };
+            var product = try schoolbook(limited.allocator(), a, b);
+            defer product.deinit();
+            try expectNormalized(product);
+            try testing.expectEqual(b.positive, !product.isPositive());
+            try testing.expect(product.toConst().eqlAbs(expected.toConst()));
+        }
+    };
+}
+
+test "mulForPow uses the schoolbook method only when a quarter of the shorter factor or less is not zero" {
+    var storage: [240]Limb = undefined;
+    for ([_]usize{ 1, 25, 26, 100 }) |nonzero| {
+        @memset(&storage, std.math.maxInt(Limb));
+        @memset(storage[0 .. 100 - nonzero], 0);
+        const sparse: Const = .{ .limbs = storage[0..100], .positive = true };
+        const dense: Const = .{ .limbs = storage[100..], .positive = false };
+        var expected = try mul(tgpa, sparse, dense);
+        defer expected.deinit();
+        for ([_][2]Const{ .{ sparse, dense }, .{ dense, sparse } }) |factors| {
+            var limited: Limited = .{ .limit = std.math.maxInt(usize) };
+            var product = try mulForPow(limited.allocator(), factors[0], factors[1]);
+            defer product.deinit();
+            try expectNormalized(product);
+            try testing.expect(product.toConst().eql(expected.toConst()));
+            // 学校式は、結果のほかに何も確保しない。
+            try testing.expectEqual(nonzero <= 25, limited.grants == 1);
+        }
+    }
+}
+
 fn refToString(buf: []u8, v: i128, radix: u8) []const u8 {
     var i: usize = buf.len;
     var rest: u128 = @abs(v);
@@ -1229,6 +1595,12 @@ test "limbsForPow is an upper bound and reports what pow cannot compute" {
     const max_exp = std.math.maxInt(u32);
     const expected: ?usize = if (@sizeOf(usize) == 8) 129 * max_exp / limb_bits + 1 else null;
     try testing.expectEqual(expected, limbsForPow(wide.toConst(), max_exp));
+
+    // 32ビットの `usize` では、ビット数 × 指数が収まっても、限界値の数への切り上げであふれる
+    // ことがある。2 のビット数は2なので、積は `2^32 - 32` と `2^32 - 30` である。
+    const two: Const = .{ .limbs = &.{2}, .positive = true };
+    try testing.expect(limbsForPow(two, (1 << 31) - 16) != null);
+    try testing.expectEqual(@sizeOf(usize) == 8, limbsForPow(two, (1 << 31) - 15) != null);
 
     var one = try fromInt(1);
     defer one.deinit();
