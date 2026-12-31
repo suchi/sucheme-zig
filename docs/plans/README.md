@@ -41,6 +41,7 @@
 | [0034-phase12-tui-for-daily-use.md](0034-phase12-tui-for-daily-use.md) | 段階12(TUI を日常の編集と評価に使える状態にする)の計画と、段階13以降(言語の残り、数の演算、性能、デバッガ、GUI)の見通しの順序: スライス、見積り、決定 7 点(合意済み) |
 | [0035-phase13-language-leftovers.md](0035-phase13-language-leftovers.md) | 段階13(言語の残り)の計画: 標準入力のプログラム、マクロが作る最上位の定義の衛生、位置の出ない誤り。スライス、見積り、決定 7 点(合意済み) |
 | [0036-phase14-numeric-costs-and-results.md](0036-phase14-numeric-costs-and-results.md) | 段階14(数の演算の費用と結果)の計画: 10 進の書き出しと読み取り、偏った積と `expt`、`rationalize`、複素数の除算。スライス、見積り、決定 9 点(合意済み) |
+| [0037-phase15-performance.md](0037-phase15-performance.md) | 段階15(性能)の計画: 測定の道具、引数の直接の読み出し、パラメータの読み出し、多くのデータが生きているときの回収、保留していた項目の判断。スライス、見積り、合意を求める点 7 点 |
 
 段階ごとの実装計画は、その段階の実装を始める前に手順2(Opus)で作成し、`NNNN-phaseN-title.md` として追加する。計画書のない段階の実装は始めない。
 
